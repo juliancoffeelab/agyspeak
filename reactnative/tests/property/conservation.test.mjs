@@ -88,6 +88,10 @@ const REACHED = {
   "closed on a continuation": 0,
   "composer unmounted while a recording's send waits, then given back": 0,
   "app closed in that window, reopened": 0,
+  // After a send's turn ended: the draft's save failed, or its photos
+  // couldn't be read after a refusal.
+  "draft unsaved after a send": 0,
+  "photos unread after a refusal": 0,
 };
 
 const action = fc.oneof(
@@ -128,6 +132,14 @@ const action = fc.oneof(
   { weight: 1, arbitrary: fc.constant({ t: "disk-full" }) },
   // In a new chat (see `fresh`), the disk fills and a message is sent.
   { weight: 1, arbitrary: fc.constant({ t: "write-fails" }) },
+  // In a new chat (see `fresh`), storage fails as a send's turn ends.
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      t: fc.constant("fails-after"),
+      fault: fc.constantFrom("flush", "list"),
+    }),
+  },
   { weight: 2, arbitrary: fc.constant({ t: "save-again" }) },
   {
     weight: 2,
@@ -211,6 +223,9 @@ class Run {
     this.marks = 0;
     this.byData = new Map();
     this.full = false;
+    // The draft's text can't be saved, or its photos read once.
+    this.draftFull = false;
+    this.listFails = false;
     // The composer's pending sends, by chat: what each message carried.
     this.pending = new Map();
     // The chats whose last message was retried since it was sent.
@@ -227,6 +242,17 @@ class Run {
         return Promise.reject(new Error("disk full"));
       }
       return write(...args);
+    };
+    const saveDraft = store.saveDraft.bind(store);
+    store.saveDraft = (...args) =>
+      this.draftFull
+        ? Promise.reject(new Error("disk full"))
+        : saveDraft(...args);
+    const readPhotoDraft = store.readPhotoDraft.bind(store);
+    store.readPhotoDraft = (...args) => {
+      if (!this.listFails) return readPhotoDraft(...args);
+      this.listFails = false;
+      return Promise.reject(new Error("unreadable"));
     };
     const port = replies();
     this.store = store;
@@ -650,6 +676,9 @@ class Run {
       case "away":
         await this.away(next);
         break;
+      case "fails-after":
+        await this.failsAfter(next);
+        break;
       case "restart":
         REACHED["a restart"]++;
         await this.restart();
@@ -687,6 +716,49 @@ class Run {
     await this.step({ t: end });
   }
 
+  // A message sent as the composer sends one; as its turn ends, something
+  // is typed and storage fails: the draft's save for "flush", or the read
+  // of its photos for "list", whose message is refused while the chat's
+  // first reply is written. The result still comes, the failure is told,
+  // and once the disk is back nothing is lost.
+  async failsAfter({ fault }) {
+    await this.fresh();
+    await this.step({ t: "type" });
+    if (fault === "list")
+      for (const t of ["send", "attach", "type"]) await this.step({ t });
+    const draft = this.draft;
+    const chatId = this.openId;
+    const photos = draft.getPhotos().length > 0;
+    const inputs = photos ? await draft.readPhotos() : [];
+    this.pending.set(chatId, { text: true, photos });
+    this.retried.delete(chatId);
+    const result = await draft.submit(
+      async (text) => {
+        const result = await this.controller.send(text, inputs);
+        await this.act({ t: "type" });
+        if (fault === "flush") this.draftFull = true;
+        else this.listFails = true;
+        return result;
+      },
+      () => {},
+      photos,
+    );
+    this.pending.delete(chatId);
+    assert.equal(result, fault === "flush" ? "saved" : "refused");
+    assert.match(
+      this.controller.state.getState().error ?? "",
+      /^Couldn’t save the message you were typing\./,
+    );
+    assert.equal(this.listFails, false);
+    REACHED[
+      fault === "flush"
+        ? "draft unsaved after a send"
+        : "photos unread after a refusal"
+    ]++;
+    this.draftFull = false;
+    await this.check("storage failed after a send, then came back");
+  }
+
   chats() {
     return this.sqlite
       .prepare("SELECT id FROM chats ORDER BY id")
@@ -714,6 +786,8 @@ class Run {
     await this.controller.dispose();
     this.sqlite.close();
     this.full = false;
+    this.draftFull = false;
+    this.listFails = false;
     this.pending.clear();
     this.retried.clear();
     await this.start(openAt);
