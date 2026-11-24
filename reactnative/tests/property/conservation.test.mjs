@@ -11,7 +11,6 @@ import {
   replies,
   tick,
   workspace,
-  draftPhotos,
 } from "../helpers/sqlite.mjs";
 import {
   chatBudget,
@@ -25,9 +24,7 @@ import { createAudioArbiter } from "../../src/device/audio.ts";
 // Nothing the person enters is lost or doubled. Whatever happens to a chat,
 // every text they typed and every photo or recording they attached is in
 // exactly one place: a chat's saved log, a chat's draft (its text, photos
-// and recording as saved, and what is typed while a message of it is being
-// sent, which the draft holds until the send is answered), or the
-// composer's unsent clip; or it was removed by their own action: clearing
+// and recording as saved), or the composer's unsent clip; or it was removed by their own action: clearing
 // or deleting text, removing a draft photo, dropping a clip or the draft's
 // recording, deleting the chat.
 //
@@ -37,7 +34,9 @@ import { createAudioArbiter } from "../../src/device/audio.ts";
 // two items: a text by a token typed into the draft, a photo or recording
 // by its bytes. After every step the items are counted where they are; a
 // restart disposes the workspace and opens the same database again, after
-// which only the disk is counted.
+// which only the disk is counted. The open draft shows exactly what it has
+// saved at every step, a message being sent from it included, and a message
+// written from a draft names exactly the photos that draft lists.
 
 const BUDGET = chatBudget(CONTEXT_FLOOR);
 const SUMMARY_ASKED = "Stop here and don’t reply";
@@ -72,10 +71,6 @@ const LONG_RECORDING = (() => {
 // What the person is told for each storage failure the harness injects.
 const DRAFT_UNSAVED =
   "Couldn’t save the message you were typing. Leaving the app will lose it.";
-const PHOTOS_UNSHOWN =
-  "Couldn’t show the photos given back to the message you were typing. They are still saved with it.";
-const RECORDING_UNSHOWN =
-  "Couldn’t show the recording given back to the message you were typing. It is still saved with it.";
 
 const directory = mkdtempSync(join(tmpdir(), "agyspeak-conservation-"));
 process.on("exit", () => rmSync(directory, { recursive: true, force: true }));
@@ -83,10 +78,14 @@ let databases = 0;
 
 // How often each path that moves something was taken, over every run.
 const REACHED = {
-  "Stop gives back with text typed since": 0,
+  "Stop gives back text": 0,
   "Stop gives back photos": 0,
-  "a failed compaction gives back with text typed since": 0,
+  "a failed compaction gives back text": 0,
   "a failed compaction gives back photos": 0,
+  // Edits made while a message of the draft is sent, which it refuses.
+  "typing refused while a message is sent": 0,
+  "a photo refused while a message is sent": 0,
+  "a recording sent with photos in the draft": 0,
   "a text message discarded": 0,
   "a photo message discarded": 0,
   "a recording discarded": 0,
@@ -98,11 +97,6 @@ const REACHED = {
   "closed on a continuation": 0,
   "composer unmounted while a recording's send waits, then given back": 0,
   "app closed in that window, reopened": 0,
-  // After a send's turn ended: the draft's save failed, or its photos or
-  // recording couldn't be read after a refusal.
-  "draft unsaved after a send": 0,
-  "photos unread after a refusal": 0,
-  "recording unread after a refusal": 0,
   "a send refused when its draft can't be saved": 0,
 };
 
@@ -144,14 +138,6 @@ const action = fc.oneof(
   { weight: 1, arbitrary: fc.constant({ t: "disk-full" }) },
   // In a new chat (see `fresh`), the disk fills and a message is sent.
   { weight: 1, arbitrary: fc.constant({ t: "write-fails" }) },
-  // In a new chat (see `fresh`), storage fails as a send's turn ends.
-  {
-    weight: 1,
-    arbitrary: fc.record({
-      t: fc.constant("fails-after"),
-      fault: fc.constantFrom("flush", "list", "recording"),
-    }),
-  },
   // In a new chat, the draft can't be saved as a message is sent.
   { weight: 1, arbitrary: fc.constant({ t: "fails-before" }) },
   { weight: 2, arbitrary: fc.constant({ t: "save-again" }) },
@@ -175,8 +161,8 @@ const action = fc.oneof(
     }),
   },
   // Two long messages answered in a row: the second, with a photo or
-  // not, waits for room, may have text typed after it, and is stopped or
-  // has its compaction fail.
+  // not, waits for room, may have text typed or a photo attached after it,
+  // which the draft refuses, and is stopped or has its compaction fail.
   {
     weight: 4,
     arbitrary: fc.record({
@@ -206,7 +192,7 @@ const crowd = ({ photo, typed, end }) =>
     ...(photo ? ["attach"] : []),
     "type-long",
     "send",
-    ...(typed ? ["type"] : []),
+    ...(typed ? ["type", "attach"] : []),
     end,
   ].map((t) => ({ t }));
 
@@ -224,8 +210,6 @@ const closeMidReply = ({ on }) =>
 const settle = async () => {
   for (let turn = 0; turn < 40; turn++) await tick();
 };
-// A message of the draft's text, not of its recording, is being sent.
-const sendingText = (draft) => draft.sending && !draft.sendingRecording;
 const base64 = (text) => Buffer.from(text).toString("base64");
 
 class Run {
@@ -237,11 +221,10 @@ class Run {
     this.marks = 0;
     this.byData = new Map();
     this.full = false;
-    // The draft's text can't be saved, or its photos or recording read
-    // once.
+    // The draft's text can't be saved.
     this.draftFull = false;
-    this.listFails = false;
-    this.recordingFails = false;
+    // Messages written naming other photos than their draft listed.
+    this.misnamed = [];
     // The last error storage was made to fail with.
     this.injected = null;
     // The composer's pending sends, by chat: what each message carried.
@@ -273,23 +256,25 @@ class Run {
         REACHED["a failed write"]++;
         return Promise.reject(new Error("disk full"));
       }
+      const [chatId, , , sent] = args;
+      const draft = [...this.held].find(
+        (held) => held.chatId === chatId && held.sending,
+      );
+      if (sent !== null && sent.audio === null) {
+        const named = sent.photos.map((photo) => photo.key).join();
+        const listed = draft
+          ?.getPhotos()
+          .map((photo) => photo.key)
+          .join();
+        if (named !== listed) this.misnamed.push({ chatId, named, listed });
+      }
+      if (sent?.audio && draft?.getPhotos().length)
+        REACHED["a recording sent with photos in the draft"]++;
       return write(...args);
     };
     const saveDraft = store.saveDraft.bind(store);
     store.saveDraft = (...args) =>
       this.draftFull ? this.inject("disk full") : saveDraft(...args);
-    const readPhotoDraft = store.readPhotoDraft.bind(store);
-    store.readPhotoDraft = (...args) => {
-      if (!this.listFails) return readPhotoDraft(...args);
-      this.listFails = false;
-      return this.inject("unreadable");
-    };
-    const readRecordingDraft = store.readRecordingDraft.bind(store);
-    store.readRecordingDraft = (...args) => {
-      if (!this.recordingFails) return readRecordingDraft(...args);
-      this.recordingFails = false;
-      return this.inject("unreadable");
-    };
     const port = replies();
     this.store = store;
     this.sqlite = sqlite;
@@ -345,7 +330,7 @@ class Run {
 
   // Where every item is now: a list of places by mark.
   async census() {
-    for (const draft of this.held) if (!sendingText(draft)) await draft.flush();
+    for (const draft of this.held) await draft.flush();
     await settle();
     const places = new Map();
     const at = (mark, place) => {
@@ -385,8 +370,6 @@ class Run {
       .prepare("SELECT chat_key, media_id FROM draft_recordings")
       .all())
       media(row.media_id, `draft:${row.chat_key}`);
-    for (const draft of this.held)
-      if (sendingText(draft)) tokens(draft.value.text, `typed:${draft.chatId}`);
     const clip = this.session.getSnapshot().clip;
     if (clip) at(clip.uri, "clip");
     return places;
@@ -407,18 +390,18 @@ class Run {
 
   async check(when) {
     const places = await this.census();
+    assert.deepEqual(this.misnamed, [], `${when}: a message names its photos`);
     // The open draft shows the photos it has saved.
-    if (!sendingText(this.draft))
-      assert.deepEqual(
-        this.draft.getPhotos().map((photo) => photo.key),
-        this.sqlite
-          .prepare(
-            "SELECT media_id FROM draft_photos WHERE chat_key = ? ORDER BY media_id",
-          )
-          .all(this.draft.chatId)
-          .map((row) => String(row.media_id)),
-        `${when}: the draft shows its saved photos`,
-      );
+    assert.deepEqual(
+      this.draft.getPhotos().map((photo) => photo.key),
+      this.sqlite
+        .prepare(
+          "SELECT media_id FROM draft_photos WHERE chat_key = ? ORDER BY media_id",
+        )
+        .all(this.draft.chatId)
+        .map((row) => String(row.media_id)),
+      `${when}: the draft shows its saved photos`,
+    );
     // And the recording it has saved, sent or not.
     assert.equal(
       this.draft.getRecording()?.key ?? null,
@@ -459,8 +442,7 @@ class Run {
     const pending = this.pending.get(this.openId);
     if (chat.phase.kind !== "making-room" || chat.phase.retry || !pending)
       return;
-    if (typed(this.draft.value.text) && pending.text)
-      REACHED[`${path} with text typed since`]++;
+    if (pending.text) REACHED[`${path} text`]++;
     if (pending.photos) REACHED[`${path} photos`]++;
   }
 
@@ -504,14 +486,7 @@ class Run {
     const photos = draft.getPhotos().length > 0;
     const text = typed(draft.value.text);
     this.pending.set(chatId, { text, photos });
-    void (async () => {
-      const inputs = photos ? await draftPhotos(draft) : [];
-      await draft.submit(
-        (typed) => this.controller.send(typed, inputs),
-        () => {},
-        photos,
-      );
-    })().finally(() => this.pending.delete(chatId));
+    void this.controller.send().finally(() => this.pending.delete(chatId));
   }
 
   async act(next) {
@@ -524,37 +499,46 @@ class Run {
         if (draft.suspended) break;
         const mark = this.mark("text");
         const words = next.t === "type" ? " words" : FILLER;
-        draft.edit(`${draft.value.text} ⟦${mark}⟧${words}`);
+        const before = draft.value.text;
+        draft.edit(`${before} ⟦${mark}⟧${words}`);
+        if (draft.sending) {
+          assert.equal(draft.value.text, before, "typing is refused");
+          this.items.get(mark).fate = "removed";
+          REACHED["typing refused while a message is sent"]++;
+        }
         break;
       }
       case "erase": {
         const found = draft.value.text.match(TOKEN) ?? [];
-        if (!found.length || draft.suspended) break;
+        if (!found.length || draft.suspended || draft.sending) break;
         const token = found[next.pick % found.length];
         draft.edit(draft.value.text.replace(token, ""));
         this.items.get(token.slice(1, -1)).fate = "removed";
         break;
       }
       case "clear":
-        if (draft.suspended) break;
+        if (draft.suspended || draft.sending) break;
         for (const token of draft.value.text.match(TOKEN) ?? [])
           this.items.get(token.slice(1, -1)).fate = "removed";
         draft.edit("");
         break;
       case "attach": {
         // Discarding the recording stands where adding a photo would.
-        if (draft.sending || draft.suspended || draft.getRecording()) break;
+        if (draft.suspended || draft.getRecording()) break;
         const mark = this.mark("photo");
         const data = base64(`photo ${mark}.`);
         this.byData.set(data, mark);
-        try {
-          await draft.addPhotos([
-            { data, thumbnail: "/9j/", width: 10, height: 10 },
-          ]);
-        } catch {
-          // Past the draft's limit: never entered.
-          this.items.get(mark).fate = "removed";
+        const shown = draft.getPhotos();
+        const sending = draft.sending;
+        const added = await draft.addPhotos([
+          { data, thumbnail: "/9j/", width: 10, height: 10 },
+        ]);
+        if (sending) {
+          assert.equal(draft.getPhotos(), shown, "a photo is refused");
+          REACHED["a photo refused while a message is sent"]++;
         }
+        // Past the draft's limit, or refused: never entered.
+        if (!added.ok || sending) this.items.get(mark).fate = "removed";
         break;
       }
       case "detach": {
@@ -564,8 +548,8 @@ class Run {
         const row = this.sqlite
           .prepare("SELECT data FROM media WHERE id = ?")
           .get(Number(photo.key));
-        await draft.removePhoto(photo.key);
-        if (row) this.items.get(this.byData.get(row.data)).fate = "removed";
+        if ((await draft.removePhoto(photo.key)).ok && row)
+          this.items.get(this.byData.get(row.data)).fate = "removed";
         break;
       }
       case "record": {
@@ -590,8 +574,8 @@ class Run {
           const row = this.sqlite
             .prepare("SELECT data FROM media WHERE id = ?")
             .get(Number(recording.key));
-          await draft.removeRecording();
-          this.items.get(this.byData.get(row.data)).fate = "removed";
+          if ((await draft.removeRecording()).ok)
+            this.items.get(this.byData.get(row.data)).fate = "removed";
           break;
         }
         const snapshot = this.session.getSnapshot();
@@ -724,9 +708,6 @@ class Run {
       case "away":
         await this.away(next);
         break;
-      case "fails-after":
-        await this.failsAfter(next);
-        break;
       case "fails-before":
         await this.failsBefore();
         break;
@@ -770,87 +751,6 @@ class Run {
     await this.step({ t: end });
   }
 
-  // A message sent as the composer sends one; as its turn ends, something
-  // is typed and storage fails: the draft's save for "flush", or the read
-  // of its photos for "list", whose message is refused while the chat's
-  // first reply is written. The result still comes, the failure is told,
-  // and once the disk is back nothing is lost. The draft is emptied first,
-  // so what is sent is no longer than the sequence means.
-  async failsAfter({ fault }) {
-    await this.fresh();
-    assert.ok(!this.draft.sending);
-    await this.step({ t: "clear" });
-    for (let left = this.draft.getPhotos().length; left > 0; left--)
-      await this.step({ t: "detach", pick: 0 });
-    if (fault === "recording") return await this.recordingFailsAfter();
-    await this.step({ t: "type" });
-    if (fault === "list")
-      for (const t of ["send", "attach", "type"]) await this.step({ t });
-    const draft = this.draft;
-    const chatId = this.openId;
-    const photos = draft.getPhotos().length > 0;
-    const inputs = photos ? await draftPhotos(draft) : [];
-    this.pending.set(chatId, { text: true, photos });
-    this.retried.delete(chatId);
-    const result = await draft.submit(
-      async (text) => {
-        const result = await this.controller.send(text, inputs);
-        await this.act({ t: "type" });
-        if (fault === "flush") this.draftFull = true;
-        else this.listFails = true;
-        return result;
-      },
-      () => {},
-      photos,
-    );
-    this.pending.delete(chatId);
-    assert.equal(result, fault === "flush" ? "saved" : "refused");
-    this.told(fault === "flush" ? DRAFT_UNSAVED : PHOTOS_UNSHOWN);
-    assert.equal(this.listFails, false);
-    REACHED[
-      fault === "flush"
-        ? "draft unsaved after a send"
-        : "photos unread after a refusal"
-    ]++;
-    this.draftFull = false;
-    await this.check("storage failed after a send, then came back");
-  }
-
-  // A long recording saved as the draft's waits for room to be made after
-  // a long exchange, and Stop gives it back; the draft's recording can't
-  // be read after: the one shown stays, which is the one saved, and the
-  // failure is told.
-  async recordingFailsAfter() {
-    for (const t of ["type-long", "send", "answer"]) await this.step({ t });
-    await this.step({ t: "record", long: true });
-    const draft = this.draft;
-    const staged = await this.session.send((clip) =>
-      this.controller.stageRecording({
-        data: this.clips.get(clip.uri),
-        format: clip.format,
-        durationMillis: clip.durationMillis,
-      }),
-    );
-    assert.ok(staged);
-    const recording = draft.getRecording();
-    assert.notEqual(recording, null);
-    const chatId = this.openId;
-    this.pending.set(chatId, { text: false, photos: false, recording: true });
-    const sent = this.controller.sendRecording();
-    await settle();
-    assert.equal(openChat(this.controller).phase.kind, "making-room");
-    this.recordingFails = true;
-    await this.act({ t: "stop" });
-    const result = await sent;
-    this.pending.delete(chatId);
-    assert.equal(result, "refused");
-    assert.equal(this.recordingFails, false);
-    assert.equal(draft.getRecording(), recording);
-    this.told(RECORDING_UNSHOWN);
-    REACHED["recording unread after a refusal"]++;
-    await this.check("a recording unread after a refusal, then read");
-  }
-
   // Typed in a new chat, the draft can't be saved as its message is sent:
   // nothing is sent, the text stays, and the failure is told.
   async failsBefore() {
@@ -865,18 +765,10 @@ class Run {
     assert.ok(draft.unsaved);
     const text = draft.value.text;
     const requests = this.requests.length;
+    const log = openChat(this.controller).log;
     this.draftFull = true;
-    let saved = false;
-    const result = await draft.submit(
-      async () => {
-        saved = true;
-        return "saved";
-      },
-      () => {},
-      false,
-    );
-    assert.equal(result, "refused");
-    assert.equal(saved, false, "nothing is sent");
+    assert.equal(await this.controller.send(), "refused");
+    assert.equal(openChat(this.controller).log, log, "nothing is sent");
     assert.equal(this.requests.length, requests);
     assert.equal(draft.value.text, text);
     this.told(DRAFT_UNSAVED);
@@ -913,8 +805,6 @@ class Run {
     this.sqlite.close();
     this.full = false;
     this.draftFull = false;
-    this.listFails = false;
-    this.recordingFails = false;
     this.pending.clear();
     this.retried.clear();
     await this.start(openAt);

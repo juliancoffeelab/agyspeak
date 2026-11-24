@@ -94,7 +94,7 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
     await controller.flushDraft();
     await controller.chooseModel("text");
     const before = await readLatest(store);
-    assert.equal(await controller.send("Follow-up", []), "refused");
+    assert.equal(await controller.send(), "refused");
     assert.match(
       controller.state.getState().error?.message,
       /doesn’t support audio/,

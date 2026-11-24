@@ -8,7 +8,7 @@ import {
   tick,
   workspace,
   sendAudio,
-  draftPhotos,
+  say,
 } from "../helpers/sqlite.mjs";
 import { completeReply } from "../../src/providers/openrouter/transport.ts";
 import {
@@ -233,7 +233,7 @@ async function sendTurn(controller, turn) {
   if (turn.kind === "audio") return sendAudio(controller, turn.audio);
   const draft = controller.state.getState().draft;
   if (turn.photos.length) await draft.addPhotos(turn.photos);
-  return controller.send(turn.text, await draftPhotos(draft));
+  return say(controller, turn.text);
 }
 
 const utf8 = (text) => Buffer.from(text, "utf8");

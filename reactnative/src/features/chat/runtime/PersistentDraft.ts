@@ -12,42 +12,49 @@ import {
   type Result,
 } from "../../../utils/result.ts";
 
-import {
-  editDraft,
-  submitDraft,
-  type Draft,
-  type TurnResult,
-} from "./draft.ts";
+import { editDraft, type Draft, type TurnResult } from "./draft.ts";
 
 // One composer session owns its native-input value and debounce timer. Writes
 // are supplied by the controller's SQLite queue, for the chat this draft
 // belongs to; edits never publish chat state.
 type PhotoStorage = {
   initial: PhotoAttachment[];
-  read: () => Promise<PhotoInput[]>;
+  // Each resolves with the draft's photos as saved after it.
   add: (photos: PhotoInput[]) => Promise<PhotoAttachment[]>;
   remove: (key: string) => Promise<PhotoAttachment[]>;
-  // The draft's photos as saved.
-  list: () => Promise<PhotoAttachment[]>;
 };
 // The draft's recording, saved for a message sending it (see
 // `ChatRepository.stageRecording`).
 type RecordingStorage = {
   initial: AudioRef | null;
-  read: () => Promise<AudioRef | null>;
   remove: () => Promise<void>;
 };
-// What the draft asks of storage: its text saved, its photos listed as
-// saved or read whole, or its recording read.
+// The draft's message as it is sent: its text and photos as saved.
+export type DraftMessage = {
+  text: string;
+  photos: readonly PhotoAttachment[];
+};
+// How the draft's messages are sent. Each resolves "saved" once the write
+// of the message commits, which takes what it sent from the saved draft,
+// or "refused" when it is refused or given back unsent.
+type Messages = {
+  send: (message: DraftMessage) => Promise<TurnResult>;
+  sendRecording: (recording: AudioRef) => Promise<TurnResult>;
+};
+// What the draft asks of storage.
 export type DraftOperation =
-  "save" | "list-photos" | "read-photos" | "read-recording";
+  "save" | "add-photos" | "remove-photo" | "remove-recording";
 // A storage operation of the draft that failed, and why.
 export type DraftFailure = { operation: DraftOperation; cause: Error };
 type Stored<T> = Result<T, DraftFailure>;
 
-// Every storage operation resolves with its result and never rejects. What
-// fails is told with `onError`, but for `flush`, whose caller is given the
-// failure to tell in its own words.
+// The draft holds its content once, as storage does: its text, its photos
+// and its recording change only when a storage call does, and show what it
+// returned. While a message is sent from the draft nothing is edited: the
+// saved draft holds the message until its write takes it, and a message
+// given back never left. Every storage operation resolves with its result
+// and never rejects; a save that fails in the background is told with
+// `onError`.
 export class PersistentDraft {
   readonly key: number;
   readonly value: Draft;
@@ -56,30 +63,31 @@ export class PersistentDraft {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private dirty = false;
   private closed = false;
-  private submitting = false;
-  // A message of the draft's recording is being sent.
-  private submittingRecording = false;
+  // What a message being sent from the draft takes from it, if one is.
+  private sent: "message" | "recording" | null = null;
   private pending: Promise<Stored<void>> = Promise.resolve(ok(undefined));
-  private submission: Promise<void> = Promise.resolve();
+  // The photo and recording edits begun so far, settled or not: a send
+  // waits for them, and sends what they left.
+  private edits: Promise<unknown> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
-  // What shows the draft's text, told when a message is given back to it.
-  private readonly restoredListeners = new Set<(text: string) => void>();
   private photoSnapshot: PhotoAttachment[];
   private summarized: DraftSummary = null;
   private readonly photoStorage: PhotoStorage;
   private recordingSnapshot: AudioRef | null;
   private readonly recordingStorage: RecordingStorage;
   private readonly persist: (text: string) => Promise<void>;
-  private readonly onError: (failure: DraftFailure) => void;
+  private readonly messages: Messages;
+  private readonly onError: (cause: Error) => void;
 
   constructor(
     key: number,
     chatId: string,
     text: string,
     persist: (text: string) => Promise<void>,
-    onError: (failure: DraftFailure) => void,
+    onError: (cause: Error) => void,
     photoStorage: PhotoStorage,
     recordingStorage: RecordingStorage,
+    messages: Messages,
   ) {
     this.recordingStorage = recordingStorage;
     this.recordingSnapshot = recordingStorage.initial;
@@ -89,6 +97,7 @@ export class PersistentDraft {
     this.chatId = chatId;
     this.value = { text, version: 0 };
     this.persist = persist;
+    this.messages = messages;
     this.onError = onError;
   }
   // Subscribers select small input booleans; native edits don't publish history.
@@ -102,21 +111,14 @@ export class PersistentDraft {
     this.listeners.forEach((listener) => listener());
   }
 
-  // Calls `listener` with the text a message given back puts in the draft.
-  onRestored(listener: (text: string) => void) {
-    this.restoredListeners.add(listener);
-    return () => {
-      this.restoredListeners.delete(listener);
-    };
-  }
-
-  // What the draft holds as shown, but for a message being sent from it:
-  // the same object until that changes.
+  // What the draft holds, but for a message being sent from it: the same
+  // object until that changes.
   get summary(): DraftSummary {
+    const message = this.sent === "message";
     const next = summarizeDraft({
-      text: this.value.text,
-      photos: this.photoSnapshot.length,
-      recording: this.recordingSnapshot !== null && !this.submittingRecording,
+      text: message ? "" : this.value.text,
+      photos: message ? 0 : this.photoSnapshot.length,
+      recording: this.recordingSnapshot !== null && this.sent !== "recording",
     });
     const last = this.summarized;
     if (
@@ -140,109 +142,76 @@ export class PersistentDraft {
       cause,
     }));
   }
-  private told<T>(result: Stored<T>): Stored<T> {
-    if (!result.ok) this.onError(result.error);
-    return result;
+  // `operation`, stored as an edit a send waits for.
+  private storedEdit<T>(
+    operation: DraftOperation,
+    run: () => Promise<T>,
+  ): Promise<Stored<T>> {
+    const edit = this.stored(operation, run);
+    this.edits = Promise.allSettled([this.edits, edit]);
+    return edit;
+  }
+  // Whether the draft takes edits now.
+  private get editable() {
+    return !this.closed && !this.suspended && this.sent === null;
   }
 
   getPhotos = () => this.photoSnapshot;
-  // A closed draft no longer owns its storage.
-  readPhotos(): Promise<Stored<PhotoInput[]>> {
-    if (this.closed) return Promise.resolve(ok([]));
-    return this.stored("read-photos", () => this.photoStorage.read()).then(
-      (read) => this.told(read),
+  // An edit the draft doesn't take now changes nothing, and succeeds.
+  async addPhotos(photos: PhotoInput[]): Promise<Stored<void>> {
+    if (!this.editable) return ok(undefined);
+    const added = await this.storedEdit("add-photos", () =>
+      this.photoStorage.add(photos),
     );
+    if (!added.ok) return added;
+    this.showPhotos(added.value);
+    return ok(undefined);
   }
-  // The photos of a message being sent stay the draft's until it is
-  // saved, so none are added or removed meanwhile.
-  async addPhotos(photos: PhotoInput[]) {
-    if (this.closed || this.suspended || this.submitting) return;
-    this.showPhotos(await this.photoStorage.add(photos));
-  }
-  async removePhoto(key: string) {
-    if (this.closed || this.suspended || this.submitting) return;
-    this.showPhotos(await this.photoStorage.remove(key));
+  async removePhoto(key: string): Promise<Stored<void>> {
+    if (!this.editable) return ok(undefined);
+    const removed = await this.storedEdit("remove-photo", () =>
+      this.photoStorage.remove(key),
+    );
+    if (!removed.ok) return removed;
+    this.showPhotos(removed.value);
+    return ok(undefined);
   }
   private showPhotos(saved: PhotoAttachment[]) {
     if (this.closed) return;
     this.photoSnapshot = saved;
     this.notify();
   }
-  consumePhotos() {
-    this.photoSnapshot = [];
-    this.notify();
-  }
 
-  // The draft's recording: one being sent shows until its message is
-  // written.
   getRecording = () => this.recordingSnapshot;
-  get sendingRecording() {
-    return this.submittingRecording;
-  }
   // The recording just saved as the draft's.
   showRecording(recording: AudioRef) {
     if (this.closed) return;
     this.recordingSnapshot = recording;
     this.notify();
   }
-  async removeRecording() {
-    if (this.closed || this.suspended || this.submittingRecording) return;
-    await this.recordingStorage.remove();
-    if (this.closed) return;
-    this.recordingSnapshot = null;
-    this.notify();
-  }
-  // Sends the draft's recording as a message with `save`. It stays saved as
-  // the draft's until the message's write takes it; one refused, or given
-  // back unsent, is the draft's still.
-  async submitRecording(
-    save: (recording: AudioRef) => Promise<TurnResult>,
-  ): Promise<TurnResult> {
-    const recording = this.recordingSnapshot;
-    if (this.submittingRecording || recording === null) return "refused";
-    this.submittingRecording = true;
-    this.notify();
-    const submission = (async () => {
-      let result: TurnResult = "refused";
-      try {
-        result = await save(recording);
-        return result;
-      } finally {
-        let shown: AudioRef | null = recording;
-        try {
-          // Unread, the recording shown stays, and the failure is told.
-          const read =
-            result === "saved"
-              ? ok(null)
-              : this.told(
-                  await this.stored("read-recording", () =>
-                    this.recordingStorage.read(),
-                  ),
-                );
-          if (read.ok) shown = read.value;
-        } finally {
-          this.submittingRecording = false;
-          if (!this.closed) this.recordingSnapshot = shown;
-          this.notify();
-        }
-      }
-    })();
-    this.submission = Promise.all([
-      this.submission,
-      submission.catch(() => {}),
-    ]).then(() => {});
-    return submission;
+  async removeRecording(): Promise<Stored<void>> {
+    if (!this.editable) return ok(undefined);
+    const removed = await this.storedEdit("remove-recording", () =>
+      this.recordingStorage.remove(),
+    );
+    if (removed.ok && !this.closed) {
+      this.recordingSnapshot = null;
+      this.notify();
+    }
+    return removed;
   }
 
   edit(text: string) {
-    if (this.closed || this.suspended || this.value.text === text) return;
+    if (!this.editable || this.value.text === text) return;
     editDraft(this.value, text);
     this.notify();
     this.dirty = true;
     this.cancelTimer();
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.flush().then((flushed) => this.told(flushed));
+      void this.flush().then((flushed) => {
+        if (!flushed.ok) this.onError(flushed.error.cause);
+      });
     }, 400);
   }
   private cancelTimer() {
@@ -253,22 +222,13 @@ export class PersistentDraft {
   get unsaved() {
     return this.dirty;
   }
-  // Whether a message submitted from the draft is still being sent.
+  // Whether a message is being sent from the draft.
   get sending() {
-    return this.submitting || this.submittingRecording;
+    return this.sent !== null;
   }
-  // Saves the text, except while a message is being sent: the saved draft
-  // holds that message until its write takes it, and what is typed
-  // meanwhile is saved after.
+  // Saves the text. Unsaved, the edits stay unsaved, to be saved by the
+  // next save.
   flush(): Promise<Stored<void>> {
-    if (this.submitting) {
-      this.cancelTimer();
-      return this.pending;
-    }
-    return this.save();
-  }
-  // Unsaved, the edits stay unsaved, to be saved by the next save.
-  private save(): Promise<Stored<void>> {
     this.cancelTimer();
     if (this.closed || !this.dirty) return this.pending;
     this.dirty = false;
@@ -286,79 +246,61 @@ export class PersistentDraft {
       if (!saved) this.dirty = true;
     }
   }
-  // Sends the draft as a message with `save`. A message refused, or given
-  // back unsent, is the draft's again (see `submitDraft`); its photos never
-  // left the saved draft, which shows them again. Unless the draft is
-  // saved first, nothing is sent: the turn is refused, the text stays, and
-  // the failure is told. It resolves with the turn's result; what fails to
-  // be saved or read after it is told with `onError`, so a message sent
-  // whose draft couldn't be saved after is still "saved".
-  submit(
-    save: (text: string) => Promise<TurnResult>,
-    clear: () => void,
-    allowEmpty: boolean,
-  ): Promise<TurnResult> {
-    if (this.submitting) return Promise.resolve("refused");
-    this.submitting = true;
-    const submission = this.send(save, clear, allowEmpty);
-    this.submission = Promise.all([
-      this.submission,
-      submission.catch(() => {}),
-    ]).then(() => {});
-    return submission;
-  }
-  // Resolves once a message being sent from the draft is answered and what
-  // the draft holds after it is saved or failed to.
-  settled() {
-    return this.submission;
-  }
-  private async send(
-    save: (text: string) => Promise<TurnResult>,
-    clear: () => void,
-    allowEmpty: boolean,
-  ): Promise<TurnResult> {
-    let sent = false;
-    try {
-      // The saved draft holds exactly the message sent.
-      const saved = this.told(await this.save());
-      if (!saved.ok) return "refused";
-      sent = true;
-      const result = await submitDraft(
-        this.value,
-        save,
-        () => {
-          this.notify();
-          clear();
-        },
-        (text) => {
-          this.notify();
-          this.restoredListeners.forEach((listener) => listener(text));
-        },
-        allowEmpty,
-      );
-      // Unread, the photos shown stay, and the failure is told.
-      if (result === "refused" && !this.closed) {
-        const listed = this.told(
-          await this.stored("list-photos", () => this.photoStorage.list()),
-        );
-        if (listed.ok) this.showPhotos(listed.value);
+
+  // Sends the draft's text and photos as a message. Unless the text is
+  // saved first, nothing is sent: the turn is refused, and the failure is
+  // told.
+  send(): Promise<TurnResult> {
+    return this.sendWith("message", async () => {
+      const saved = await this.flush();
+      if (!saved.ok) {
+        this.onError(saved.error.cause);
+        return "refused";
+      }
+      const result = await this.messages.send({
+        text: this.value.text,
+        photos: this.photoSnapshot,
+      });
+      // The write took the saved text and exactly the photos listed, and
+      // nothing was added since.
+      if (result === "saved" && !this.closed) {
+        editDraft(this.value, "");
+        this.photoSnapshot = [];
       }
       return result;
+    });
+  }
+  // Sends the draft's recording, saved already, as a message.
+  sendRecording(): Promise<TurnResult> {
+    return this.sendWith("recording", async () => {
+      const recording = this.recordingSnapshot;
+      if (recording === null) return "refused";
+      const result = await this.messages.sendRecording(recording);
+      if (result === "saved" && !this.closed) this.recordingSnapshot = null;
+      return result;
+    });
+  }
+  private async sendWith(
+    sent: "message" | "recording",
+    run: () => Promise<TurnResult>,
+  ): Promise<TurnResult> {
+    if (!this.editable) return "refused";
+    this.sent = sent;
+    this.notify();
+    try {
+      // What an edit begun before it leaves is what is sent.
+      await this.edits;
+      return await run();
     } finally {
-      this.submitting = false;
-      // The message's write took the saved draft, or it was given back:
-      // save what the draft holds now, typed meanwhile or given back.
-      if (sent) {
-        this.dirty = true;
-        if (!this.closed) this.told(await this.flush());
-      }
+      this.sent = null;
+      this.notify();
     }
   }
+
   close() {
     this.cancelTimer();
     this.closed = true;
     this.suspended = true;
     this.listeners.clear();
-    this.restoredListeners.clear();
   }
 }

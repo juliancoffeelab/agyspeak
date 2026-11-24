@@ -1,7 +1,13 @@
-import { validatePhotoPayloads } from "../../../providers/openrouter/transport.ts";
-import type { PhotoInput } from "../storage/contracts";
+import {
+  encodedLength,
+  megabytes,
+  MAX_PHOTOS,
+  MAX_PHOTO_BYTES,
+  validatePhotoPayloads,
+} from "../../../providers/openrouter/transport.ts";
+import type { PhotoAttachment, PhotoInput } from "../storage/contracts";
 
-// Submitted photos also need the preview data chat stores beside them.
+// Photos attached to a draft also need the preview data chat stores beside them.
 export function validatePhotos(photos: PhotoInput[]) {
   validatePhotoPayloads(photos);
   for (const photo of photos)
@@ -13,4 +19,13 @@ export function validatePhotos(photos: PhotoInput[]) {
       photo.height <= 0
     )
       throw new Error("Couldn’t read that photo. Choose it again.");
+}
+
+// Why a message can't take the draft's `photos`, as saved, or null.
+export function photosIssue(photos: readonly PhotoAttachment[]): string | null {
+  return photos.length > MAX_PHOTOS ||
+    photos.reduce((sum, photo) => sum + photo.encodedLength, 0) >
+      encodedLength(MAX_PHOTO_BYTES)
+    ? `Choose up to ${MAX_PHOTOS} photos under ${megabytes(MAX_PHOTO_BYTES)} combined.`
+    : null;
 }

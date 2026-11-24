@@ -239,8 +239,8 @@ test("a recording is kept by the entry or draft that names it; one neither names
       ]),
     );
     // The message's write took the recording from its draft.
-    assert.equal(await store.readRecordingDraft("voice"), null);
-    assert.deepEqual(await store.readRecordingDraft("other"), drafted);
+    assert.equal((await store.activate("voice")).draft.recording, null);
+    assert.deepEqual((await store.activate("other")).draft.recording, drafted);
     await assert.rejects(store.readMedia([unsent]), /no longer saved/);
   } finally {
     sqlite.close();
