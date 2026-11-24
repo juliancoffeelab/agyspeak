@@ -89,10 +89,11 @@ const REACHED = {
   "closed on a continuation": 0,
   "composer unmounted while a recording's send waits, then given back": 0,
   "app closed in that window, reopened": 0,
-  // After a send's turn ended: the draft's save failed, or its photos
-  // couldn't be read after a refusal.
+  // After a send's turn ended: the draft's save failed, or its photos or
+  // recording couldn't be read after a refusal.
   "draft unsaved after a send": 0,
   "photos unread after a refusal": 0,
+  "recording unread after a refusal": 0,
 };
 
 const action = fc.oneof(
@@ -138,7 +139,7 @@ const action = fc.oneof(
     weight: 1,
     arbitrary: fc.record({
       t: fc.constant("fails-after"),
-      fault: fc.constantFrom("flush", "list"),
+      fault: fc.constantFrom("flush", "list", "recording"),
     }),
   },
   { weight: 2, arbitrary: fc.constant({ t: "save-again" }) },
@@ -224,9 +225,11 @@ class Run {
     this.marks = 0;
     this.byData = new Map();
     this.full = false;
-    // The draft's text can't be saved, or its photos read once.
+    // The draft's text can't be saved, or its photos or recording read
+    // once.
     this.draftFull = false;
     this.listFails = false;
+    this.recordingFails = false;
     // The composer's pending sends, by chat: what each message carried.
     this.pending = new Map();
     // The chats whose last message was retried since it was sent.
@@ -253,6 +256,12 @@ class Run {
     store.readPhotoDraft = (...args) => {
       if (!this.listFails) return readPhotoDraft(...args);
       this.listFails = false;
+      return Promise.reject(new Error("unreadable"));
+    };
+    const readRecordingDraft = store.readRecordingDraft.bind(store);
+    store.readRecordingDraft = (...args) => {
+      if (!this.recordingFails) return readRecordingDraft(...args);
+      this.recordingFails = false;
       return Promise.reject(new Error("unreadable"));
     };
     const port = replies();
@@ -725,6 +734,7 @@ class Run {
   async failsAfter({ fault }) {
     await this.fresh();
     await this.step({ t: "type" });
+    if (fault === "recording") return await this.recordingFailsAfter();
     if (fault === "list")
       for (const t of ["send", "attach", "type"]) await this.step({ t });
     const draft = this.draft;
@@ -760,6 +770,44 @@ class Run {
     await this.check("storage failed after a send, then came back");
   }
 
+  // A long recording saved as the draft's waits for room to be made after
+  // a long exchange, and Stop gives it back; the draft's recording can't
+  // be read after: the one shown stays, which is the one saved, and the
+  // failure is told.
+  async recordingFailsAfter() {
+    for (const t of ["type-long", "send", "answer"]) await this.step({ t });
+    await this.step({ t: "record", long: true });
+    const draft = this.draft;
+    const staged = await this.session.send((clip) =>
+      this.controller.stageRecording({
+        data: this.clips.get(clip.uri),
+        format: clip.format,
+        durationMillis: clip.durationMillis,
+      }),
+    );
+    assert.ok(staged);
+    const recording = draft.getRecording();
+    assert.notEqual(recording, null);
+    const chatId = this.openId;
+    this.pending.set(chatId, { text: false, photos: false, recording: true });
+    const sent = this.controller.sendRecording();
+    await settle();
+    assert.equal(openChat(this.controller).phase.kind, "making-room");
+    this.recordingFails = true;
+    await this.act({ t: "stop" });
+    const result = await sent;
+    this.pending.delete(chatId);
+    assert.equal(result, "refused");
+    assert.equal(this.recordingFails, false);
+    assert.equal(draft.getRecording(), recording);
+    assert.match(
+      this.controller.state.getState().error ?? "",
+      /^Couldn’t save the message you were typing\./,
+    );
+    REACHED["recording unread after a refusal"]++;
+    await this.check("a recording unread after a refusal, then read");
+  }
+
   chats() {
     return this.sqlite
       .prepare("SELECT id FROM chats ORDER BY id")
@@ -789,6 +837,7 @@ class Run {
     this.full = false;
     this.draftFull = false;
     this.listFails = false;
+    this.recordingFails = false;
     this.pending.clear();
     this.retried.clear();
     await this.start(openAt);
