@@ -14,10 +14,19 @@ const words = fc
   .map((all) => all.join(" "));
 const block = fc.oneof(
   words,
-  // A heading always heads a paragraph, never another heading.
+  // A heading heads a paragraph, or another heading: a run of two or three.
   fc
-    .tuple(words, fc.constantFrom("\n", "\n\n"), words)
-    .map(([title, apart, text]) => `## ${title}${apart}${text}`),
+    .tuple(
+      fc.array(fc.tuple(words, fc.constantFrom("\n", "\n\n")), {
+        minLength: 1,
+        maxLength: 3,
+      }),
+      words,
+    )
+    .map(
+      ([titles, text]) =>
+        titles.map(([title, apart]) => `## ${title}${apart}`).join("") + text,
+    ),
   fc
     .array(fc.oneof(words, fc.constant("")), { minLength: 1, maxLength: 6 })
     .map((code) => ["```js", ...code, "```"].join("\n")),
@@ -59,6 +68,9 @@ function lineFacts(text) {
   return facts;
 }
 
+// How often the cut fell before a run of headings, over every run.
+let headingRuns = 0;
+
 test("a cut is the last block start the look-back reaches, else the last line end it reaches, never after a heading, else the end", () => {
   fc.assert(
     fc.property(
@@ -82,8 +94,20 @@ test("a cut is the last block start the look-back reaches, else the last line en
         assert.equal(at, expected);
         // What is kept is whole lines, and the cut whole lines too.
         assert.ok(at === text.length || text[at - 1] === "\n");
+        // The cut is before a heading that heads another.
+        const cut = facts.findIndex((line) => line.at === at);
+        const next = facts.findIndex(
+          (line, index) => index > cut && !line.blank,
+        );
+        if (cut >= 0 && next >= 0 && facts[next].afterHeading) {
+          const heading =
+            text.slice(at).startsWith("## ") && !facts[cut].fenced;
+          if (heading && text.slice(facts[next].at).startsWith("## "))
+            headingRuns++;
+        }
       },
     ),
     { numRuns: 2_000 },
   );
+  assert.ok(headingRuns > 0, "never reached: heading run before the cut");
 });
