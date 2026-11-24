@@ -248,9 +248,10 @@ class Run {
 
   // The failure told is `message`, caused by the error injected last.
   told(message) {
-    const { error } = this.controller.state.getState();
-    assert.equal(error?.message, message);
-    assert.equal(error.cause, this.injected);
+    const failure = this.tellings.at(-1);
+    assert.equal(failure?.kind, "failure");
+    assert.equal(failure.message, message);
+    assert.equal(failure.cause, this.injected);
   }
 
   async start(openAt) {
@@ -285,11 +286,14 @@ class Run {
     this.store = store;
     this.sqlite = sqlite;
     this.requests = port.requests;
+    // What the workspace told, oldest first.
+    this.tellings = [];
     this.controller = await workspace({
       store,
       openAt: null,
       reply: port.reply,
       models: { contextLength: () => CONTEXT_FLOOR },
+      tell: (told) => this.tellings.push(told),
     });
     if (openAt !== null) await this.controller.select(openAt);
     this.held = new Set();

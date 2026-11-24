@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, type ComponentType, type ReactNode } from "react";
 import {
   Platform,
   Pressable,
@@ -13,33 +13,40 @@ import Check from "lucide-react-native/icons/check";
 import CircleAlert from "lucide-react-native/icons/circle-alert";
 import Copy from "lucide-react-native/icons/copy";
 import RotateCw from "lucide-react-native/icons/rotate-cw";
+import Trash from "lucide-react-native/icons/trash";
 import X from "lucide-react-native/icons/x";
 
-import { formatError } from "./formatError";
-import { useColors } from "./theme";
+import { failureDetails } from "./details";
+import { useColors } from "../theme";
+
+// What a refusal was decided from: limits, sizes, the model.
+export type Facts = Readonly<Record<string, string | number>>;
+
+// What is behind a failure. There is always something, and it says which.
+export type Behind =
+  | { kind: "thrown"; cause: Error }
+  | { kind: "refused"; reason: string; facts: Facts };
+
+type Icon = ComponentType<{ size: number; color: string }>;
 
 // A failure where it happened, as one card in the danger colour: what went
-// wrong, an optional line on what it means, then its actions. Retry and
-// dismiss appear where the caller can do them. The bug opens the error's
-// full details, which can be copied from there. The card has no outer
-// margin; the region it sits in pads it like its other content.
+// wrong, then what its children add, in order: a line on what it means
+// (`Hint`), first, and the actions the caller can do. The bug after them
+// opens what is behind it in full, which can be copied from there. The card
+// has no outer margin; the region it sits in pads it like its other content.
 export function Failure({
   message,
-  hint,
-  error,
-  onRetry,
-  onDismiss,
+  behind,
+  children,
 }: {
   message: string;
-  hint: string | null;
-  error: unknown;
-  onRetry: (() => void) | null;
-  onDismiss: (() => void) | null;
+  behind: Behind;
+  children?: ReactNode;
 }) {
   const colors = useColors();
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
-  const details = formatError(error);
+  const details = failureDetails(behind);
   return (
     <View
       style={[
@@ -56,27 +63,15 @@ export function Failure({
           {message}
         </Text>
       </View>
-      {hint !== null && (
-        <Text style={[styles.hint, { color: colors.muted }]}>{hint}</Text>
-      )}
+      {/* A hint takes a line of its own; the actions wrap after it. */}
       <View style={styles.actions}>
-        {onRetry && (
-          <Action label="Try again" expanded={null} onPress={onRetry}>
-            <RotateCw size={20} color={colors.text} />
-          </Action>
-        )}
-        <Action
-          label={open ? "Hide error details" : "Show error details"}
+        {children}
+        <Button
+          icon={Bug}
+          label={open ? "Hide details" : "Show details"}
           expanded={open}
           onPress={() => setOpen((value) => !value)}
-        >
-          <Bug size={20} color={colors.text} />
-        </Action>
-        {onDismiss && (
-          <Action label="Dismiss" expanded={null} onPress={onDismiss}>
-            <X size={20} color={colors.text} />
-          </Action>
-        )}
+        />
       </View>
       {open && (
         <View style={[styles.box, { borderColor: colors.line }]}>
@@ -86,21 +81,16 @@ export function Failure({
             </Text>
           </ScrollView>
           <View style={[styles.copy, { borderTopColor: colors.line }]}>
-            <Action
-              label={copied ? "Error details copied" : "Copy error details"}
+            <Button
+              icon={copied ? Check : Copy}
+              label={copied ? "Details copied" : "Copy details"}
               expanded={null}
               onPress={() => {
                 void Clipboard.setStringAsync(details).then(() =>
                   setCopied(true),
                 );
               }}
-            >
-              {copied ? (
-                <Check size={20} color={colors.text} />
-              ) : (
-                <Copy size={20} color={colors.text} />
-              )}
-            </Action>
+            />
           </View>
         </View>
       )}
@@ -108,17 +98,59 @@ export function Failure({
   );
 }
 
+// What the failure means for the person, usually that their data is safe.
+function Hint({ children }: { children: string }) {
+  const colors = useColors();
+  return <Text style={[styles.hint, { color: colors.muted }]}>{children}</Text>;
+}
+function Retry({ onPress }: { onPress: () => void }) {
+  return (
+    <Button
+      icon={RotateCw}
+      label="Try again"
+      expanded={null}
+      onPress={onPress}
+    />
+  );
+}
+// Gives up what failed, losing it: a failed reply.
+function Discard({ onPress }: { onPress: () => void }) {
+  return (
+    <Button icon={Trash} label="Discard" expanded={null} onPress={onPress} />
+  );
+}
+// Puts the failure away; nothing is lost.
+function Close({ onPress }: { onPress: () => void }) {
+  return <Button icon={X} label="Close" expanded={null} onPress={onPress} />;
+}
 function Action({
+  icon,
+  label,
+  onPress,
+}: {
+  icon: Icon;
+  label: string;
+  onPress: () => void;
+}) {
+  return <Button icon={icon} label={label} expanded={null} onPress={onPress} />;
+}
+Failure.Hint = Hint;
+Failure.Retry = Retry;
+Failure.Discard = Discard;
+Failure.Close = Close;
+Failure.Action = Action;
+
+function Button({
+  icon: Shown,
   label,
   expanded,
   onPress,
-  children,
 }: {
+  icon: Icon;
   label: string;
   // Whether what it opens is open; null for an action that opens nothing.
   expanded: boolean | null;
   onPress: () => void;
-  children: ReactNode;
 }) {
   const colors = useColors();
   return (
@@ -132,7 +164,7 @@ function Action({
         { backgroundColor: expanded || pressed ? colors.bubble : undefined },
       ]}
     >
-      {children}
+      <Shown size={20} color={colors.text} />
     </Pressable>
   );
 }
@@ -148,9 +180,16 @@ const styles = StyleSheet.create({
   },
   heading: { flexDirection: "row", alignItems: "flex-start", gap: 10 },
   message: { flex: 1, fontSize: 15, lineHeight: 20, fontWeight: "600" },
-  hint: { fontSize: 14, lineHeight: 21 },
+  // The row reaches past the card's padding (below), and the hint back in.
+  hint: { width: "100%", paddingLeft: 12, fontSize: 14, lineHeight: 21 },
   // The touch areas are larger than the icons, which line up with the text.
-  actions: { flexDirection: "row", gap: 4, marginLeft: -12 },
+  actions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    rowGap: 6,
+    columnGap: 4,
+    marginLeft: -12,
+  },
   action: {
     width: 44,
     height: 44,

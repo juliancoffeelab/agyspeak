@@ -75,6 +75,7 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
   const { store, sqlite } = connect();
   await store.initialize();
   const port = replies();
+  const told = [];
   const controller = await workspace({
     store,
     openAt: null,
@@ -82,6 +83,7 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
     models: {
       audioIssue: (model) => audioInputIssue(model, MOCK_TEXT_AND_AUDIO_MODELS),
     },
+    tell: (shown) => told.push(shown),
   });
   try {
     await controller.chooseModel("audio");
@@ -95,10 +97,7 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
     await controller.chooseModel("text");
     const before = await readLatest(store);
     assert.equal(await controller.send(), "refused");
-    assert.match(
-      controller.state.getState().error?.message,
-      /doesn’t support audio/,
-    );
+    assert.match(told.at(-1)?.reason, /doesn’t support audio/);
     assert.equal(
       await sendAudio(controller, MOCK_RECORDING_TO_SEND),
       "refused",

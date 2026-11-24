@@ -3,7 +3,7 @@ import { Pressable, Text, View } from "react-native";
 import { useStore } from "zustand";
 import type { PreferencesOwner } from "../../preferences/preferences";
 import { useModelCatalog } from "../../providers/openrouter/hooks";
-import { Failure } from "../../ui/Failure";
+import { Failure } from "../../ui/notice/Failure";
 import { ModelPicker } from "../../ui/ModelPicker";
 import { settingsStyles as styles } from "../../ui/settingsStyles";
 import { useColors } from "../../ui/theme";
@@ -38,20 +38,20 @@ export function DefaultModelSetting({
       <Text numberOfLines={1} style={[styles.hint, { color: colors.muted }]}>
         {summary}
       </Text>
-      {!selected && catalog.error !== null && (
+      {!selected && catalog.failure !== null && (
         <Failure
-          message={catalog.error}
-          hint={null}
-          error={catalog.failure}
-          onRetry={null}
-          onDismiss={null}
+          message={catalog.failure.message}
+          behind={{ kind: "thrown", cause: catalog.failure.cause }}
         />
       )}
       {choosing && (
         <ModelPicker
           title="Default model"
           selected={model}
-          onSelect={(id) => preferences.saveDefaultModel(id)}
+          onSelect={async (id) => {
+            await preferences.saveDefaultModel(id);
+            return true;
+          }}
           onClose={() => setChoosing(false)}
         />
       )}

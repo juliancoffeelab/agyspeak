@@ -300,10 +300,12 @@ test("a draft whose save fails is kept across navigation and reused on return", 
   const { store, sqlite } = connect();
   await store.initialize();
   await appendTurn(store, "existing", "hello", "hi", 1);
+  const told = [];
   const controller = await workspace({
     store,
     openAt: null,
     reply: replies().reply,
+    tell: (shown) => told.push(shown),
   });
   const save = store.saveDraft.bind(store);
   try {
@@ -314,8 +316,9 @@ test("a draft whose save fails is kept across navigation and reused on return", 
     };
     assert.equal(await controller.select("existing"), true);
     let state = controller.state.getState();
-    assert.match(state.error.message, /typing in that chat/);
-    assert.equal(state.error.cause.message, "disk");
+    assert.equal(told.at(-1)?.kind, "failure");
+    assert.match(told.at(-1)?.message, /typing in that chat/);
+    assert.equal(told.at(-1)?.cause.message, "disk");
     assert.equal(state.open.getState().id, "existing");
     store.saveDraft = save;
     assert.equal(await controller.select(null), true);

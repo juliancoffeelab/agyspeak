@@ -1,27 +1,30 @@
 import { StyleSheet, View } from "react-native";
 
-import { Failure } from "../../ui/Failure";
+import { Failure } from "../../ui/notice/Failure";
 
 // A chat that couldn't be opened: the chat shown before stays open. Shows
 // the error's details, a retry and a way back.
 export function OpenFailure({
   error,
   onRetry,
-  onDismiss,
+  onClose,
 }: {
-  error: unknown;
+  error: Error;
   onRetry: () => void;
-  onDismiss: () => void;
+  onClose: () => void;
 }) {
   return (
     <View style={styles.failure}>
       <Failure
         message="Couldn’t open this chat."
-        hint="It couldn’t be read. Your saved chats are kept."
-        error={error}
-        onRetry={onRetry}
-        onDismiss={onDismiss}
-      />
+        behind={{ kind: "thrown", cause: error }}
+      >
+        <Failure.Hint>
+          It couldn’t be read. Your saved chats are kept.
+        </Failure.Hint>
+        <Failure.Retry onPress={onRetry} />
+        <Failure.Close onPress={onClose} />
+      </Failure>
     </View>
   );
 }

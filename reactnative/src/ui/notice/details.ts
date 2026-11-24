@@ -1,14 +1,20 @@
-// What the person is told went wrong, and the error behind it, which they
-// can open in full; null when nothing was thrown, as when a command is
-// refused for a reason the message says.
-export type Failed = { message: string; cause: Error | null };
+import type { Behind } from "./Failure";
 
-// The full failure for a bug report: every error in the cause chain with its
-// stack. Messages are the errors' own; callers keep credentials out of them.
-export function formatError(error: unknown): string {
+// A failure's details for a bug report. A thrown one is every error in its
+// cause chain with its stack; messages are the errors' own, and callers keep
+// credentials out of them. A refused one is its reason, then each fact it
+// was decided from on a line of its own.
+export function failureDetails(behind: Behind): string {
+  if (behind.kind === "refused")
+    return [
+      behind.reason,
+      ...Object.entries(behind.facts).map(
+        ([name, value]) => `${name}: ${value}`,
+      ),
+    ].join("\n");
   const parts: string[] = [];
   const seen = new Set<unknown>();
-  let current = error;
+  let current: unknown = behind.cause;
   while (!seen.has(current)) {
     seen.add(current);
     const prefix = parts.length ? "Caused by: " : "";

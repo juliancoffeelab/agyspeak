@@ -46,7 +46,8 @@ import { catalogStorage } from "../providers/openrouter/catalogFile";
 import { completeReply } from "../providers/openrouter/transport";
 import { openHistory } from "../storage/historyMigration";
 import { systemLanguage } from "../device/locale";
-import { notify } from "../ui/notice";
+import { notify } from "../ui/notice/ConfirmDialog";
+import { showToast } from "../ui/notice/Toast";
 
 export type AppResources = {
   connection: OpenRouterConnection;
@@ -133,6 +134,11 @@ export async function openResources(
         audioIssue: (model) => audioInputIssue(model, catalog()),
         imageIssue: (model) => imageInputIssue(model, catalog()),
       },
+      tell: (told) => {
+        if (told.kind === "notice")
+          notify({ title: told.title, reason: told.reason });
+        else showToast(told);
+      },
       now: Date.now,
     });
     // The saved chats are listed after the new chat opens; History shows
@@ -147,12 +153,14 @@ export async function openResources(
           queryKey: speechVoicesQuery.queryKey,
           refetchType: "none",
         }),
-      onError: (message) => notify("Read aloud", message),
+      refused: (text) => showToast({ kind: "note", text }),
+      failed: (message, cause) =>
+        showToast({ kind: "failure", message, cause }),
     });
     const responseSpeech = createResponseSpeech({
       speech,
       defaultLanguage: () => preferences.state.getState().speechLanguage,
-      onError: (message) => notify("Read aloud", message),
+      refused: (text) => showToast({ kind: "note", text }),
     });
     queryClient.query(speechVoicesQuery).catch(() => undefined);
     const resources: AppResources = {

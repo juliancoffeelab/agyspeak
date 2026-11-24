@@ -66,9 +66,6 @@ export type ChatView = {
   thumbnails: Readonly<Record<string, string>>;
 };
 
-const errorText = (cause: unknown) =>
-  cause instanceof Error ? cause.message : String(cause);
-
 // The provider messages of `messages`, their media read from storage.
 export async function providerMessages(
   messages: readonly RequestMessage[],
@@ -186,6 +183,8 @@ export class ChatRuntime {
           (cause: unknown) => {
             if (this.disposed) return;
             console.error("Couldn’t save the chat.", cause);
+            // Anything else thrown is a bug, and escapes.
+            if (!(cause instanceof Error)) throw cause;
             this.dispatch({ kind: "save-failed", cause });
           },
         );
@@ -240,10 +239,12 @@ export class ChatRuntime {
       // A stopped request was settled by the machine when it was stopped.
       if (abort.signal.aborted || this.disposed) return;
       console.error(`OpenRouter ${effect.purpose} failed.`, cause);
+      // Anything else thrown is a bug, and escapes.
+      if (!(cause instanceof Error)) throw cause;
       this.dispatch({
         kind: "request-failed",
         request: effect.id,
-        error: errorText(cause),
+        error: cause.message,
         providerError:
           cause instanceof ProviderError
             ? { message: cause.providerMessage }

@@ -31,7 +31,7 @@ let lifetimes = 0;
 // credential is replaced or removed.
 export type KeyStatus =
   | { status: "reading" }
-  | { status: "failed"; failure: unknown }
+  | { status: "failed"; failure: Error }
   | { status: "ready"; connected: boolean };
 export type ConnectionState = KeyStatus & { revision: number };
 export type Credential = { apiKey: string; lifetime: number; revision: number };
@@ -61,13 +61,9 @@ export function createOpenRouterConnection(secure: SecretStore) {
       },
       (failure: unknown) => {
         if (retired) return;
-        publish(
-          {
-            status: "failed",
-            failure: failure ?? new Error("Unknown failure."),
-          },
-          revision(),
-        );
+        // Anything else thrown is a bug, and escapes.
+        if (!(failure instanceof Error)) throw failure;
+        publish({ status: "failed", failure }, revision());
       },
     );
   let reading = read();

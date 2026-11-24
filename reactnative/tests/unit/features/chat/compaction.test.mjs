@@ -57,11 +57,14 @@ async function setup(models = {}) {
   const { store, sqlite } = connect();
   await store.initialize();
   const port = replies();
+  // What the workspace told, oldest first.
+  const told = [];
   const controller = await workspace({
     store,
     openAt: null,
     reply: port.reply,
     models,
+    tell: (shown) => told.push(shown),
   });
   // The requests not yet answered.
   const open = () =>
@@ -76,7 +79,15 @@ async function setup(models = {}) {
     await tick();
     return request;
   };
-  return { store, sqlite, controller, requests: port.requests, open, answer };
+  return {
+    store,
+    sqlite,
+    controller,
+    told,
+    requests: port.requests,
+    open,
+    answer,
+  };
 }
 
 test("a model whose window the catalog doesn't give is sized within the cap", () => {
@@ -85,13 +96,13 @@ test("a model whose window the catalog doesn't give is sized within the cap", ()
 });
 
 test("a message or recording over its share is refused before it is saved, as is a chat below the floor", async () => {
-  const { store, sqlite, controller, requests } = await setup({
+  const { store, sqlite, controller, told, requests } = await setup({
     contextLength: (model) =>
       model === "small" ? CONTEXT_FLOOR - 1 : CONTEXT_FLOOR,
   });
   try {
     assert.equal(await say(controller, words(BUDGET.message + 1)), "refused");
-    assert.equal(controller.state.getState().error?.message, MESSAGE_TOO_LONG);
+    assert.equal(told.at(-1)?.reason, MESSAGE_TOO_LONG);
     // A recording's size is its duration's.
     let seconds = 1;
     const recording = (seconds) => ({
@@ -104,13 +115,10 @@ test("a message or recording over its share is refused before it is saved, as is
     )
       seconds++;
     assert.equal(await sendAudio(controller, recording(seconds)), "refused");
-    assert.equal(
-      controller.state.getState().error?.message,
-      RECORDING_TOO_LONG,
-    );
+    assert.equal(told.at(-1)?.reason, RECORDING_TOO_LONG);
     await controller.chooseModel("small");
     assert.equal(await say(controller, "hi"), "refused");
-    assert.equal(controller.state.getState().error?.message, CONTEXT_TOO_SMALL);
+    assert.equal(told.at(-1)?.reason, CONTEXT_TOO_SMALL);
     assert.deepEqual(await savedChats(store), []);
     assert.equal(
       sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n,

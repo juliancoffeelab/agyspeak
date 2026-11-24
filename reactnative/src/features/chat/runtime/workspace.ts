@@ -37,7 +37,6 @@ import {
   validateAudioPayload,
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
-import type { Failed } from "../../../ui/formatError.ts";
 import { captureAsync } from "../../../utils/result.ts";
 
 // The chats this session works with: the list, the open chat and its draft,
@@ -52,6 +51,7 @@ const KEPT_DRAFT_UNSAVED =
   "Couldn’t save the message you were typing in that chat. Leaving the app will lose it.";
 const NOT_REMOVED = "Couldn’t delete that chat. Please try again.";
 const BUSY = "Another change is still being saved.";
+const NOT_SENT = "Couldn’t send";
 
 export type WorkspaceState = {
   // Null until the chats are first read.
@@ -64,13 +64,19 @@ export type WorkspaceState = {
   // The chats whose machine is running a request.
   running: readonly string[];
   // Why the saved chats couldn't be listed, until they are.
-  chatsFailure: unknown;
+  chatsFailure: Error | null;
   // The chat that couldn’t be opened (null: the new chat) and why, until
-  // another is asked for.
-  openFailure: { id: string | null; error: unknown } | null;
-  // What the last command or the draft couldn't do, until dismissed.
-  error: Failed | null;
+  // another is asked for or it is closed.
+  openFailure: { id: string | null; error: Error } | null;
 };
+
+// What the workspace tells the person, which has no place of its own on
+// screen: a refusal in passing (a note), a refusal they must not miss (a
+// notice), or a failure with the error behind it.
+export type Told =
+  | { kind: "note"; text: string }
+  | { kind: "notice"; title: string; reason: string }
+  | { kind: "failure"; message: string; cause: Error };
 
 export type ModelInfo = {
   // The model that answers requests to it now (see `answeringModel`).
@@ -89,6 +95,7 @@ export type WorkspaceOptions = {
   defaultModel: () => string;
   models: ModelInfo;
   now: () => number;
+  tell: (told: Told) => void;
 };
 
 // A draft's photo as a message sending it names it.
@@ -137,7 +144,6 @@ export class ChatWorkspace {
       running: [],
       chatsFailure: null,
       openFailure: null,
-      error: null,
     }));
   }
 
@@ -287,13 +293,14 @@ export class ChatWorkspace {
     return step(chat, command, this.options.now()).refused;
   }
 
+  // Tells why a message wasn't sent: it stays in the draft.
   private reject(issue: string): SendOutcome {
-    this.publish({ error: { message: issue, cause: null } });
+    this.options.tell({ kind: "notice", title: NOT_SENT, reason: issue });
     return REFUSED;
   }
   // Tells that something couldn't be done, with the error behind it.
   private failed(message: string, cause: Error) {
-    this.publish({ error: { message, cause } });
+    this.options.tell({ kind: "failure", message, cause });
   }
 
   // Runs a command that makes requests in the open chat; its refusal, or
@@ -404,15 +411,16 @@ export class ChatWorkspace {
       : this.answered(runtime.view.getState().id);
   }
 
-  // Saves the open chat's model and gives it to its machine. Rejects with
-  // why when it can't be changed; the caller shows that.
-  async chooseModel(model: string) {
-    if (this.disposed || this.current.busy) throw new Error(BUSY);
+  // Saves the open chat's model and gives it to its machine: false when it
+  // can't be changed now, which is told. A failed save rejects; the caller
+  // shows that.
+  async chooseModel(model: string): Promise<boolean> {
+    if (this.disposed || this.current.busy) return this.refuse(BUSY);
     const runtime = this.openRuntime;
     const reason = refusal(runtime.chat, "change-model");
-    if (reason) throw new Error(reason);
+    if (reason) return this.refuse(reason);
     const chatId = runtime.view.getState().id;
-    this.publish({ busy: true, error: null });
+    this.publish({ busy: true });
     try {
       await this.options.store.setSelectedModel(chatId, model);
     } finally {
@@ -423,7 +431,11 @@ export class ChatWorkspace {
       kind: "change-model",
       model: this.facts(model),
     });
-    if (refused) throw new Error(refused);
+    return refused ? this.refuse(refused) : true;
+  }
+  private refuse(text: string) {
+    this.options.tell({ kind: "note", text });
+    return false;
   }
 
   // What a model takes may have changed: the catalog loaded, or the default
@@ -486,7 +498,7 @@ export class ChatWorkspace {
     if (this.disposed || this.current.busy) return false;
     const previous = this.current.draft;
     previous.suspended = true;
-    this.publish({ busy: true, error: null, openFailure: null });
+    this.publish({ busy: true, openFailure: null });
     try {
       // A failed draft save does not block navigation; the draft is kept, as
       // one whose message is being sent is.
@@ -505,9 +517,8 @@ export class ChatWorkspace {
     } catch (error) {
       console.error("Couldn’t open the chat.", error);
       previous.suspended = false;
-      this.publish({
-        openFailure: { id, error: error ?? new Error("Unknown failure.") },
-      });
+      if (!(error instanceof Error)) throw error;
+      this.publish({ openFailure: { id, error } });
       return false;
     } finally {
       this.publish({ busy: false });
@@ -522,20 +533,21 @@ export class ChatWorkspace {
       const list = await this.options.store.readChats();
       if (!this.disposed) this.applyList(list);
     } catch (cause) {
-      if (!this.disposed)
-        this.publish({ chatsFailure: cause ?? new Error("Unknown failure.") });
+      if (!(cause instanceof Error)) throw cause;
+      if (!this.disposed) this.publish({ chatsFailure: cause });
     }
   }
 
-  dismissError() {
-    this.publish({ error: null, openFailure: null });
+  // Puts away the chat that couldn't be opened; the open chat stays.
+  closeOpenFailure() {
+    this.publish({ openFailure: null });
   }
 
   // Deletes a chat once its runtime has stopped, so nothing it was doing
   // can write it again.
   async remove(id: string) {
     if (this.disposed || this.current.busy) return false;
-    this.publish({ busy: true, error: null });
+    this.publish({ busy: true });
     const previous = this.current.draft;
     const deletingCurrent = previous.chatId === id;
     if (deletingCurrent) previous.suspended = true;

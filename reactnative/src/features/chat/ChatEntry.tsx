@@ -141,7 +141,7 @@ export function ChatEntry({ status }: { status: ReactNode }) {
             <OpenFailure
               error={failure.error}
               onRetry={() => open(failure.id)}
-              onDismiss={() => commands.dismissError()}
+              onClose={() => commands.closeOpenFailure()}
             />
           </AboveDock>
         ) : (
