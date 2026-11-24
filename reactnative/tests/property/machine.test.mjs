@@ -199,10 +199,26 @@ const crowd = fc
     { t: "send", tokens: last, seed: seed + 2, photos: [] },
     ...answered(0.5),
   ]);
+// From a settled chat (see `settle`), a reply cut and the app closed twice
+// while it goes on; or a photo answered, its compaction failed and the model
+// then refusing photos.
+const closeTwice = fc.record({
+  t: fc.constant("close-twice"),
+  tokens: fc.integer({ min: 5, max: 1_000 }),
+  seed: fc.nat(),
+});
+const photoBlocks = fc.record({
+  t: fc.constant("photo-blocks"),
+  photo,
+  how: fc.integer({ min: 0, max: 2 }),
+  seed: fc.nat(),
+});
 // A run starts so now and then; the rest of it comes as it may.
 const start = fc.oneof(
-  { weight: 2, arbitrary: fc.constant([]) },
-  { weight: 1, arbitrary: crowd },
+  { weight: 4, arbitrary: fc.constant([]) },
+  { weight: 3, arbitrary: crowd },
+  { weight: 1, arbitrary: closeTwice.map((next) => [next]) },
+  { weight: 1, arbitrary: photoBlocks.map((next) => [next]) },
 );
 
 test("the chat machine keeps its invariants whatever happens", () => {
