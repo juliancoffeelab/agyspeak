@@ -9,6 +9,7 @@ import {
   startAt,
   tick,
   workspace,
+  draftPhotos,
 } from "../../../helpers/sqlite.mjs";
 import { requestMessages } from "../../../../src/providers/openrouter/transport.ts";
 import { validatePhotos } from "../../../../src/features/chat/runtime/inputLimits.ts";
@@ -48,7 +49,7 @@ async function setup() {
 // Sends `text` with the draft's photos, as the composer does.
 async function sendWithPhotos(controller, text) {
   const draft = controller.state.getState().draft;
-  const photos = await draft.readPhotos();
+  const photos = await draftPhotos(draft);
   return draft.submit(
     () => controller.send(text, photos),
     () => {},
@@ -105,7 +106,7 @@ test("photos that fail to be saved for a message stay in the draft, and nothing 
     await draft.addPhotos([MOCK_JPEG_PHOTO]);
     draft.edit("keep me");
     await draft.flush();
-    const photos = await draft.readPhotos();
+    const photos = await draftPhotos(draft);
     failRead();
     assert.equal(await controller.send("keep me", photos), "refused");
     await tick();
@@ -241,7 +242,10 @@ test("photo sends a model can't take are refused with the draft kept; once photo
       await controller.send("caption", [MOCK_JPEG_PHOTO]),
       "refused",
     );
-    assert.equal(controller.state.getState().error, "No image support");
+    assert.equal(
+      controller.state.getState().error?.message,
+      "No image support",
+    );
     assert.deepEqual(openChat(controller).log, []);
     assert.equal(draft.value.text, "draft");
     assert.equal(draft.getPhotos().length, 1);

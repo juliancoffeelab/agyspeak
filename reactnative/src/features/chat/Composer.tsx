@@ -39,6 +39,7 @@ import {
 import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
+import { ok } from "../../utils/result";
 import { LiveAudioWaveform, audioTime } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
@@ -267,7 +268,10 @@ function DraftComposer({
     else if (hasAudio) {
       if (await recording.send()) await sendRecording();
     } else {
-      const photos = images.photos.length ? await images.read() : [];
+      // Unread, nothing is sent; the draft tells why.
+      const read = images.photos.length ? await images.read() : ok([]);
+      if (!read.ok) return;
+      const photos = read.value;
       if (!aliveRef.current || draft.suspended || !images.isActive()) return;
       await draft.submit(
         (text) => onSendText(text, photos),

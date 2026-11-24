@@ -115,7 +115,10 @@ test("failed writes retain a dirty draft for retry; closed sessions cannot write
     noRecording,
   );
   draft.edit("kept");
-  await assert.rejects(draft.flush(), /disk/);
+  const failed = await draft.flush();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.operation, "save");
+  assert.match(failed.error.cause.message, /disk/);
   fail = false;
   await draft.flush();
   draft.close();
@@ -325,7 +328,8 @@ test("a draft whose save fails is kept across navigation and reused on return", 
     };
     assert.equal(await controller.select("existing"), true);
     let state = controller.state.getState();
-    assert.match(state.error, /typing in that chat/);
+    assert.match(state.error.message, /typing in that chat/);
+    assert.equal(state.error.cause.message, "disk");
     assert.equal(state.open.getState().id, "existing");
     store.saveDraft = save;
     assert.equal(await controller.select(null), true);
