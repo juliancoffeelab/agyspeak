@@ -41,6 +41,8 @@ const voice = (key, audio) => ({
   postedAt: 1,
 });
 
+const MOCK_CLIP = { format: "wav", durationMillis: null, levels: null };
+
 test("history persists across reopening; switching and new chat preserve messages", async () => {
   const dir = await mkdtemp(join(tmpdir(), "agyspeak-history-"));
   let connection = connect(join(dir, "history.db"));
@@ -110,7 +112,7 @@ test("deleting a chat deletes its entries and media, and the new chat stays", as
     await store.initialize();
     await appendTurn(store, "first", "Keep", "Reply", 1);
     await appendTurn(store, "second", "Delete", "Reply", 2);
-    await store.addRecording("first", "UklGRg==");
+    await store.stageRecording("first", "UklGRg==", MOCK_CLIP);
     await store.remove("first");
     assert.deepEqual(
       (await readHistory(store)).chats.map((chat) => chat.id),
@@ -204,19 +206,25 @@ for (const existingChat of [false, true]) {
   });
 }
 
-test("a recording is kept by the entry that names it; one no entry names is deleted at startup", async () => {
+test("a recording is kept by the entry or draft that names it; one neither names is deleted at startup", async () => {
   const { store, sqlite } = connect();
   try {
     await store.initialize();
     const audio = { data: "UklGRg==", format: "wav" };
     await store.seedChat("voice");
-    const key = await store.addRecording("voice", audio.data);
-    const unsent = await store.addRecording("voice", "AAAA");
+    await store.seedChat("other");
+    const { key } = await store.stageRecording("voice", audio.data, MOCK_CLIP);
+    const unsent = String(
+      sqlite
+        .prepare("INSERT INTO media (chat_id, data) VALUES ('voice', 'AAAA')")
+        .run().lastInsertRowid,
+    );
+    const drafted = await store.stageRecording("other", "BBBB", MOCK_CLIP);
     await store.writeLog(
       "voice",
       0,
       [voice(key, audio), reply("Hello")],
-      null,
+      voice(key, audio),
       "google/gemini-3.8-flash",
       2,
     );
@@ -224,9 +232,15 @@ test("a recording is kept by the entry that names it; one no entry names is dele
     assert.equal(chats[0].title, "Voice message");
     await store.initialize();
     assert.deepEqual(
-      await store.readMedia([key]),
-      new Map([[key, audio.data]]),
+      await store.readMedia([key, drafted.key]),
+      new Map([
+        [key, audio.data],
+        [drafted.key, "BBBB"],
+      ]),
     );
+    // The message's write took the recording from its draft.
+    assert.equal(await store.readRecordingDraft("voice"), null);
+    assert.deepEqual(await store.readRecordingDraft("other"), drafted);
     await assert.rejects(store.readMedia([unsent]), /no longer saved/);
   } finally {
     sqlite.close();
@@ -241,13 +255,17 @@ test("opening a chat never reads its recordings' or photos' bytes; a request rea
     await store.seedChat("voice");
     const keys = [];
     for (let i = 0; i < 4; i++) {
-      const key = await store.addRecording("voice", audio.data);
+      const { key } = await store.stageRecording(
+        "voice",
+        audio.data,
+        MOCK_CLIP,
+      );
       keys.push(key);
       await store.writeLog(
         "voice",
         i * 2,
         [voice(key, audio), reply("Reply")],
-        null,
+        voice(key, audio),
         "selected/model",
         1,
       );
@@ -306,7 +324,7 @@ test("drafts survive reopening alongside existing conversations", async () => {
     assert.deepEqual(await third.store.readNewChat(), {
       id: fresh,
       selectedModel: null,
-      draft: { text: "new unfinished", photos: [] },
+      draft: { text: "new unfinished", photos: [], recording: null },
     });
     assert.equal((await readLatest(third.store)).log.length, 2);
     third.sqlite.close();

@@ -12,6 +12,7 @@ import {
   replies,
   tick,
   workspace,
+  sendAudio,
 } from "../../../helpers/sqlite.mjs";
 
 const MOCK_TEXT_AND_AUDIO_MODELS = [
@@ -84,7 +85,7 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
   });
   try {
     await controller.chooseModel("audio");
-    assert.equal(await controller.sendAudio(MOCK_RECORDING_TO_SEND), "saved");
+    assert.equal(await sendAudio(controller, MOCK_RECORDING_TO_SEND), "saved");
     await tick();
     port.requests[0].answer("Heard you");
     await tick();
@@ -95,7 +96,10 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
     const before = await readLatest(store);
     assert.equal(await controller.send("Follow-up", []), "refused");
     assert.match(controller.state.getState().error, /doesn’t support audio/);
-    assert.equal(await controller.sendAudio(MOCK_RECORDING_TO_SEND), "refused");
+    assert.equal(
+      await sendAudio(controller, MOCK_RECORDING_TO_SEND),
+      "refused",
+    );
     assert.match(controller.command({ kind: "retry" }), /support audio/);
     assert.equal(port.requests.length, 1);
     assert.deepEqual(await readLatest(store), before);

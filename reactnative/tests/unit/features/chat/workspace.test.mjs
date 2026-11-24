@@ -9,6 +9,7 @@ import {
   startAt,
   tick,
   workspace as startWorkspace,
+  sendAudio,
 } from "../../../helpers/sqlite.mjs";
 import { NOT_CONNECTED } from "../../../../src/features/chat/runtime/chatRuntime.ts";
 import {
@@ -291,7 +292,7 @@ test("a recording and its levels are sent and survive a failure and its retry", 
   };
   const { store, sqlite, requests, workspace } = await setup();
   try {
-    assert.equal(await workspace.sendAudio(audio), "saved");
+    assert.equal(await sendAudio(workspace, audio), "saved");
     await tick();
     assert.deepEqual(requests[0].messages[0].media, [
       { kind: "audio", data: audio.data, format: audio.format },
@@ -515,7 +516,7 @@ test("a discarded reply to a recording leaves the recording in the log, its medi
     const draft = workspace.state.getState().draft;
     draft.edit("typed since");
     assert.equal(
-      await workspace.sendAudio({
+      await sendAudio(workspace, {
         data: "UklGRg==",
         format: "m4a",
         durationMillis: 2300,

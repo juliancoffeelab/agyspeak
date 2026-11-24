@@ -63,7 +63,7 @@ test("each chat keeps its own model; a new chat starts without one and keeps its
     assert.deepEqual(await store.readNewChat(), {
       id: third.id,
       selectedModel: "scratch",
-      draft: { text: "", photos: [] },
+      draft: { text: "", photos: [], recording: null },
     });
   } finally {
     sqlite.close();

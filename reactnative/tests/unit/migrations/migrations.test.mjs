@@ -153,6 +153,8 @@ function upgradedCells(before) {
       },
       { id: 2, chat_id: "chat-a", data: "UklGRiQAAABXQVZF", thumbnail: null },
     ],
+    // Version 17: no draft holds a recording yet.
+    draft_recordings: [],
   };
 }
 
@@ -197,7 +199,7 @@ test("the baseline database upgrades with only the declared change, after a copy
   assert.deepEqual(await store.readNewChat(), {
     id: "d040f704c42df3fe7154f42b3a647daf",
     selectedModel: "draft/model",
-    draft: { text: "  new chat draft\n", photos: [] },
+    draft: { text: "  new chat draft\n", photos: [], recording: null },
   });
   assert.deepEqual(cells(sqlite), stored, "opening it creates nothing");
 });
@@ -364,7 +366,7 @@ test("version 16's chats ending on a message upgrade with their reply failed as 
   );
   assert.deepEqual(
     { ...after, entries: after.entries.filter((row) => !added.includes(row)) },
-    before,
+    { ...before, draft_recordings: [] },
   );
   assertRowTypes(sqlite);
 });
@@ -382,11 +384,31 @@ test("the undo takes the upgraded baseline and version 16's logs back to version
   const { store, sqlite } = atVersion16();
   writeLogs(sqlite, V16_LOGS);
   await store.initialize();
+  const { key } = await store.stageRecording("empty", "UklGRg==", {
+    format: "wav",
+    durationMillis: 1200,
+    levels: [0.5, 1],
+  });
+  assertRowTypes(sqlite);
   sqlite.exec(undo);
   assert.equal(version(sqlite), 16);
   assert.equal(schema(sqlite), schema(fixture.sqlite));
   assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
-  assert.deepEqual(cells(sqlite), cells(fixture.sqlite));
+  // The declared loss: the draft's recording, its bytes left for version
+  // 16 to delete at its next start.
+  const expected = cells(fixture.sqlite);
+  assert.deepEqual(cells(sqlite), {
+    ...expected,
+    media: [
+      ...expected.media,
+      {
+        id: Number(key),
+        chat_id: "empty",
+        data: "UklGRg==",
+        thumbnail: null,
+      },
+    ],
+  });
 });
 
 test("a log the app wrote goes back to version 16 and upgrades again, its discarded reply failed as the app closed on it", async () => {

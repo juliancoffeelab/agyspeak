@@ -2,7 +2,13 @@ import type { SQLiteDatabase } from "expo-sqlite";
 
 import { historyEntry, type HistoryRows } from "../../../migrations/index.ts";
 import type { Connection, OrderedDatabase } from "../../../storage/database.ts";
-import type { Entry, Log, PhotoRef, UserEntry } from "../runtime/log.ts";
+import type {
+  AudioRef,
+  Entry,
+  Log,
+  PhotoRef,
+  UserEntry,
+} from "../runtime/log.ts";
 import type {
   PhotoInput,
   PhotoAttachment,
@@ -36,6 +42,27 @@ const toAttachment = (row: PhotoRow): PhotoAttachment => ({
   encodedLength: row.encoded_length,
 });
 
+type RecordingRow = Row<
+  "draft_recordings",
+  "media_id" | "format" | "encoded_length" | "duration_millis" | "levels"
+>;
+const toRecording = (row: RecordingRow): AudioRef => ({
+  key: String(row.media_id),
+  format: row.format,
+  encodedLength: row.encoded_length,
+  durationMillis: row.duration_millis,
+  levels: row.levels === null ? null : (JSON.parse(row.levels) as number[]),
+});
+
+// What a chat's draft holds: its text, its photos, and the recording a
+// message sending it is made of until that message is written, or that was
+// given back unsent.
+export type DraftContents = {
+  text: string;
+  photos: PhotoAttachment[];
+  recording: AudioRef | null;
+};
+
 // One chat as storage committed it: its log, checked against the stored
 // format, and the thumbnails of the photos it holds, by key.
 export type Conversation = {
@@ -50,11 +77,11 @@ export type ChatList = { seq: number; chats: ChatSummary[] };
 export type NewChat = {
   id: string;
   selectedModel: string | null;
-  draft: { text: string; photos: PhotoAttachment[] };
+  draft: DraftContents;
 };
 export type Workspace = ChatList & {
   chat: Conversation;
-  draft: { text: string; photos: PhotoAttachment[] };
+  draft: DraftContents;
 };
 // Media saved for a message about to be sent, by the key its entry names.
 export type StagedPhotos = {
@@ -100,8 +127,9 @@ export class ChatRepository {
     return id;
   }
 
-  // Runs after the database upgrade: deletes media no entry names, saved
-  // for a message that was never sent or whose entry was dropped.
+  // Runs after the database upgrade: deletes media no entry or draft
+  // names, saved for a message that was never sent or whose entry was
+  // dropped.
   initialize() {
     return this.db.run(async (db) => {
       await db.runAsync(
@@ -111,6 +139,8 @@ export class ChatRepository {
           UNION ALL
           SELECT json_extract(photo.value, '$.key')
             FROM entries, json_each(entries.body, '$.photos') AS photo
+          UNION ALL
+          SELECT CAST(media_id AS TEXT) FROM draft_recordings
         )`,
       );
     });
@@ -128,10 +158,7 @@ export class ChatRepository {
       return {
         id,
         selectedModel: chat?.selected_model ?? null,
-        draft: {
-          text: await this.readDraftFrom(tx, id),
-          photos: await this.readPhotoDraftFrom(tx, id),
-        },
+        draft: await this.readDraftContents(tx, id),
       };
     });
   }
@@ -264,6 +291,13 @@ export class ChatRepository {
           "DELETE FROM draft_photos WHERE chat_key = ?",
           chatId,
         );
+      // The message is the recording's place now, and its draft's no more.
+      if (sent?.audio)
+        await tx.runAsync(
+          "DELETE FROM draft_recordings WHERE chat_key = ? AND media_id = ?",
+          chatId,
+          Number(sent.audio.key),
+        );
       const first = entries.find((entry) => entry.kind === "user");
       if (chat.count === 0 && first?.kind === "user")
         await tx.runAsync(
@@ -286,8 +320,14 @@ export class ChatRepository {
     });
   }
 
-  // Saves a recording for a message about to be sent; its key.
-  addRecording(chatId: string, data: string): Promise<string> {
+  // Saves a recording as the draft's, for a message about to send it; it
+  // stays the draft's until the message's write takes it (see `writeLog`).
+  // A draft holds one recording.
+  stageRecording(
+    chatId: string,
+    data: string,
+    audio: Omit<AudioRef, "key" | "encodedLength">,
+  ): Promise<AudioRef> {
     return this.transaction(async (tx) => {
       const result = await tx.runAsync(
         `INSERT INTO media (chat_id, data, thumbnail)
@@ -297,7 +337,38 @@ export class ChatRepository {
         chatId,
       );
       if (result.changes !== 1) throw new MissingChatError();
-      return String(result.lastInsertRowId);
+      await tx.runAsync(
+        `INSERT INTO draft_recordings
+          (chat_key, media_id, format, encoded_length, duration_millis, levels)
+          VALUES (?, ?, ?, ?, ?, ?)`,
+        chatId,
+        result.lastInsertRowId,
+        audio.format,
+        data.length,
+        audio.durationMillis,
+        audio.levels === null ? null : JSON.stringify(audio.levels),
+      );
+      const recording = await this.readRecordingDraftFrom(tx, chatId);
+      if (!recording) throw new Error("The recording wasn’t saved.");
+      return recording;
+    });
+  }
+
+  readRecordingDraft(chatId: string): Promise<AudioRef | null> {
+    return this.db.run((db) => this.readRecordingDraftFrom(db, chatId));
+  }
+  // Removes the draft's recording and its bytes.
+  removeRecordingDraft(chatId: string): Promise<void> {
+    return this.transaction(async (tx) => {
+      await tx.runAsync(
+        `DELETE FROM media WHERE id IN
+          (SELECT media_id FROM draft_recordings WHERE chat_key = ?)`,
+        chatId,
+      );
+      await tx.runAsync(
+        "DELETE FROM draft_recordings WHERE chat_key = ?",
+        chatId,
+      );
     });
   }
 
@@ -386,6 +457,13 @@ export class ChatRepository {
       chatId,
     );
     return rows.map(toAttachment);
+  }
+  private async readRecordingDraftFrom(db: Reader, chatId: string) {
+    const row = await db.getFirstAsync<RecordingRow>(
+      "SELECT media_id, format, encoded_length, duration_millis, levels FROM draft_recordings WHERE chat_key = ?",
+      chatId,
+    );
+    return row ? toRecording(row) : null;
   }
   private async readDraftFrom(db: Reader, chatId: string) {
     const row = await db.getFirstAsync<Row<"drafts", "text">>(
@@ -490,10 +568,18 @@ export class ChatRepository {
     return {
       ...(await this.readList(db)),
       chat: await this.readConversation(db, id),
-      draft: {
-        text: await this.readDraftFrom(db, id),
-        photos: await this.readPhotoDraftFrom(db, id),
-      },
+      draft: await this.readDraftContents(db, id),
+    };
+  }
+
+  private async readDraftContents(
+    db: Reader,
+    id: string,
+  ): Promise<DraftContents> {
+    return {
+      text: await this.readDraftFrom(db, id),
+      photos: await this.readPhotoDraftFrom(db, id),
+      recording: await this.readRecordingDraftFrom(db, id),
     };
   }
 
@@ -516,6 +602,7 @@ export class ChatRepository {
       // key pragma is independent. Delete dependent rows explicitly here.
       await tx.runAsync("DELETE FROM drafts WHERE chat_key = ?", id);
       await tx.runAsync("DELETE FROM draft_photos WHERE chat_key = ?", id);
+      await tx.runAsync("DELETE FROM draft_recordings WHERE chat_key = ?", id);
       await tx.runAsync("DELETE FROM entries WHERE chat_id = ?", id);
       await tx.runAsync("DELETE FROM media WHERE chat_id = ?", id);
       await tx.runAsync("DELETE FROM chats WHERE id = ?", id);

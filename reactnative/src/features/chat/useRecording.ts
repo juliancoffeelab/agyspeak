@@ -12,7 +12,6 @@ import { getDocumentAsync } from "expo-document-picker";
 import { File } from "expo-file-system";
 
 import { useChatScope } from "./chatContext";
-import type { TurnResult } from "./runtime/draft";
 import { removeFile } from "../../device/files";
 import type { AudioInput } from "./storage/contracts";
 import {
@@ -49,7 +48,8 @@ const RECORDING_OPTIONS = {
 
 export function useRecording(
   active: boolean,
-  submit: (audio: AudioInput) => Promise<TurnResult>,
+  // Saves a clip as the draft's recording: whether it took it.
+  stage: (audio: AudioInput) => Promise<boolean>,
 ) {
   const { speech: replySpeech, audio } = useChatScope();
   const recorder = useAudioRecorder(RECORDING_OPTIONS);
@@ -111,6 +111,8 @@ export function useRecording(
     return () => clearInterval(timer);
   }, [session, state.phase]);
 
+  // Hands the clip to the draft, whose recording it is then: whether it
+  // was taken.
   function send() {
     return session.send(async (clip, signal) => {
       const file = new File(clip.uri);
@@ -120,13 +122,12 @@ export function useRecording(
         );
       const data = await file.base64();
       if (signal.aborted) return false;
-      const result = await submit({
+      return stage({
         data,
         format: clip.format,
         durationMillis: clip.durationMillis,
         levels: clip.levels,
       });
-      return result === "saved";
     });
   }
   async function attach() {
@@ -154,7 +155,7 @@ export function useRecording(
         return { uri: asset.uri, format };
       },
     );
-    if (selected) await send();
+    return selected ? send() : false;
   }
   return {
     state,

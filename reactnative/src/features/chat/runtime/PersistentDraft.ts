@@ -1,4 +1,5 @@
 import type { PhotoAttachment, PhotoInput } from "../storage/contracts";
+import type { AudioRef } from "./log.ts";
 
 import {
   editDraft,
@@ -18,6 +19,13 @@ type PhotoStorage = {
   // The draft's photos as saved.
   list: () => Promise<PhotoAttachment[]>;
 };
+// The draft's recording, saved for a message sending it (see
+// `ChatRepository.stageRecording`).
+type RecordingStorage = {
+  initial: AudioRef | null;
+  read: () => Promise<AudioRef | null>;
+  remove: () => Promise<void>;
+};
 export class PersistentDraft {
   readonly key: number;
   readonly value: Draft;
@@ -27,6 +35,8 @@ export class PersistentDraft {
   private dirty = false;
   private closed = false;
   private submitting = false;
+  // A message of the draft's recording is being sent.
+  private submittingRecording = false;
   private pending: Promise<void> = Promise.resolve();
   private submission: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
@@ -34,6 +44,8 @@ export class PersistentDraft {
   private readonly restoredListeners = new Set<(text: string) => void>();
   private photoSnapshot: PhotoAttachment[];
   private readonly photoStorage: PhotoStorage;
+  private recordingSnapshot: AudioRef | null;
+  private readonly recordingStorage: RecordingStorage;
   private readonly persist: (text: string) => Promise<void>;
   private readonly onError: () => void;
 
@@ -44,7 +56,10 @@ export class PersistentDraft {
     persist: (text: string) => Promise<void>,
     onError: () => void,
     photoStorage: PhotoStorage,
+    recordingStorage: RecordingStorage,
   ) {
+    this.recordingStorage = recordingStorage;
+    this.recordingSnapshot = recordingStorage.initial;
     this.photoStorage = photoStorage;
     this.photoSnapshot = photoStorage.initial;
     this.key = key;
@@ -97,6 +112,58 @@ export class PersistentDraft {
     this.notify();
   }
 
+  // The draft's recording: one being sent shows until its message is
+  // written.
+  getRecording = () => this.recordingSnapshot;
+  get sendingRecording() {
+    return this.submittingRecording;
+  }
+  // The recording just saved as the draft's.
+  showRecording(recording: AudioRef) {
+    if (this.closed) return;
+    this.recordingSnapshot = recording;
+    this.notify();
+  }
+  async removeRecording() {
+    if (this.closed || this.suspended || this.submittingRecording) return;
+    await this.recordingStorage.remove();
+    if (this.closed) return;
+    this.recordingSnapshot = null;
+    this.notify();
+  }
+  // Sends the draft's recording as a message with `save`. It stays saved as
+  // the draft's until the message's write takes it; one refused, or given
+  // back unsent, is the draft's still.
+  async submitRecording(
+    save: (recording: AudioRef) => Promise<TurnResult>,
+  ): Promise<TurnResult> {
+    const recording = this.recordingSnapshot;
+    if (this.submittingRecording || recording === null) return "refused";
+    this.submittingRecording = true;
+    this.notify();
+    const submission = (async () => {
+      let result: TurnResult = "refused";
+      try {
+        result = await save(recording);
+        return result;
+      } finally {
+        // Unread, it shows when the draft is opened again.
+        const shown =
+          result === "saved"
+            ? null
+            : await this.recordingStorage.read().catch(() => null);
+        this.submittingRecording = false;
+        if (!this.closed) this.recordingSnapshot = shown;
+        this.notify();
+      }
+    })();
+    this.submission = Promise.all([
+      this.submission,
+      submission.catch(() => {}),
+    ]).then(() => {});
+    return submission;
+  }
+
   edit(text: string) {
     if (this.closed || this.suspended || this.value.text === text) return;
     editDraft(this.value, text);
@@ -118,7 +185,7 @@ export class PersistentDraft {
   }
   // Whether a message submitted from the draft is still being sent.
   get sending() {
-    return this.submitting;
+    return this.submitting || this.submittingRecording;
   }
   // Saves the text, except while a message is being sent: the saved draft
   // holds that message until its write takes it, and what is typed
@@ -151,10 +218,10 @@ export class PersistentDraft {
     if (this.submitting) return Promise.resolve("refused");
     this.submitting = true;
     const submission = this.send(save, clear, allowEmpty);
-    this.submission = submission.then(
-      () => {},
-      () => {},
-    );
+    this.submission = Promise.all([
+      this.submission,
+      submission.catch(() => {}),
+    ]).then(() => {});
     return submission;
   }
   // Resolves once a message being sent from the draft is answered and what

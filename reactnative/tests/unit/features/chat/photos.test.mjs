@@ -310,11 +310,15 @@ test("photo drafts survive reopening, stay with their chat, and go with it", asy
     assert.deepEqual(await store.readNewChat(), {
       id,
       selectedModel: null,
-      draft: { text: "caption", photos: metadata },
+      draft: { text: "caption", photos: metadata, recording: null },
     });
     assert.deepEqual(await store.readPhotoDraftData(id), [MOCK_JPEG_PHOTO]);
     // A voice message saves the chat and leaves its draft with it.
-    const key = await store.addRecording(id, "UklGRg==");
+    const { key } = await store.stageRecording(id, "UklGRg==", {
+      format: "wav",
+      durationMillis: null,
+      levels: null,
+    });
     await store.writeLog(
       id,
       0,

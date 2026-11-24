@@ -8,6 +8,7 @@ import {
   savedChats,
   replies,
   tick,
+  sendAudio,
 } from "../../../helpers/sqlite.mjs";
 
 // These drafts hold text only.
@@ -17,6 +18,11 @@ const noPhotos = {
   add: async () => [],
   remove: async () => [],
   list: async () => [],
+};
+const noRecording = {
+  initial: null,
+  read: async () => null,
+  remove: async () => {},
 };
 
 test("typing saves once it pauses; explicit flush persists the latest text without trimming", (t) => {
@@ -31,6 +37,7 @@ test("typing saves once it pauses; explicit flush persists the latest text witho
     },
     () => assert.fail("write failed"),
     noPhotos,
+    noRecording,
   );
   try {
     // Each edit restarts the wait: one write, 400 ms after the last.
@@ -70,6 +77,7 @@ test("a send saves the message as the draft first, and nothing clears it before 
     },
     () => {},
     noPhotos,
+    noRecording,
   );
   try {
     draft.edit("original edited");
@@ -104,6 +112,7 @@ test("failed writes retain a dirty draft for retry; closed sessions cannot write
     },
     () => {},
     noPhotos,
+    noRecording,
   );
   draft.edit("kept");
   await assert.rejects(draft.flush(), /disk/);
@@ -196,7 +205,7 @@ for (const kind of ["text", "audio"])
             false,
           );
         } else {
-          sending = controller.sendAudio({ data: "UklGRg==", format: "wav" });
+          sending = sendAudio(controller, { data: "UklGRg==", format: "wav" });
         }
         let result = null;
         sending.then((value) => (result = value));
@@ -205,7 +214,7 @@ for (const kind of ["text", "audio"])
         assert.equal(
           await (kind === "text"
             ? controller.send("refused", [])
-            : controller.sendAudio({ data: "UklGRg==", format: "wav" })),
+            : sendAudio(controller, { data: "UklGRg==", format: "wav" })),
           "refused",
         );
         const sent = kind === "text" ? "message to send" : "";
@@ -262,7 +271,7 @@ test("audio Send keeps a text draft instead of consuming it", async () => {
     const draft = controller.state.getState().draft;
     draft.edit("text for later");
     await draft.flush();
-    await controller.sendAudio({ data: "UklGRg==", format: "wav" });
+    await sendAudio(controller, { data: "UklGRg==", format: "wav" });
     assert.deepEqual(
       (await savedChats(store)).map((chat) => chat.id),
       [draft.chatId],

@@ -11,6 +11,7 @@ import { validatePhotos } from "./inputLimits.ts";
 import {
   replyRequest,
   summarizeLevels,
+  type AudioRef,
   type Log,
   type ModelFacts,
   type PhotoRef,
@@ -22,6 +23,7 @@ import type {
   ChatList,
   ChatRepository,
   Conversation,
+  DraftContents,
   NewChat,
   Workspace,
 } from "../storage/repository.ts";
@@ -119,11 +121,7 @@ export class ChatWorkspace {
     this.state = createStore<WorkspaceState>()(() => ({
       chats: null,
       open: runtime.view,
-      draft: this.createDraft(
-        newChat.id,
-        newChat.draft.text,
-        newChat.draft.photos,
-      ),
+      draft: this.createDraft(newChat.id, newChat.draft),
       busy: false,
       running: [],
       chatsFailure: null,
@@ -185,9 +183,8 @@ export class ChatWorkspace {
         store.writeLog(id, keep, entries, sent, model, now),
       onList: (list) => this.applyList(list),
       onSaved: () => this.answer(id, "saved"),
-      // The message is the draft's again (see `PersistentDraft.submit`). A
-      // recording has no place in the draft: the composer keeps one until
-      // its send is answered.
+      // The message is the draft's again (see `PersistentDraft.submit`); a
+      // recording never left the saved draft.
       onReturned: () => this.answer(id, "refused"),
       now: this.options.now,
     });
@@ -219,20 +216,25 @@ export class ChatWorkspace {
     this.publish({ chats: list.chats, chatsFailure: null });
   }
 
-  private createDraft(chatId: string, text: string, photos: PhotoAttachment[]) {
+  private createDraft(chatId: string, draft: DraftContents) {
     const { store } = this.options;
     return new PersistentDraft(
       ++this.draftKey,
       chatId,
-      text,
+      draft.text,
       (value) => store.saveDraft(chatId, value),
       () => this.publish({ error: DRAFT_UNSAVED }),
       {
-        initial: photos,
+        initial: draft.photos,
         read: () => store.readPhotoDraftData(chatId),
         add: (inputs) => store.addPhotoDraft(chatId, inputs),
         remove: (id) => store.removePhotoDraft(chatId, id),
         list: () => store.readPhotoDraft(chatId),
+      },
+      {
+        initial: draft.recording,
+        read: () => store.readRecordingDraft(chatId),
+        remove: () => store.removeRecordingDraft(chatId),
       },
     );
   }
@@ -341,14 +343,54 @@ export class ChatWorkspace {
     return this.answered(chatId);
   }
 
-  // Sends a recording in the open chat.
-  async sendAudio(audio: AudioInput): Promise<TurnResult> {
-    if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
+  // Saves a recording as the open draft's, to be sent with
+  // `sendRecording`: false when the chat wouldn't take it or it couldn't
+  // be saved, which is published.
+  async stageRecording(audio: AudioInput): Promise<boolean> {
+    if (this.options.apiKey() === null) {
+      this.reject(NOT_CONNECTED);
+      return false;
+    }
     try {
       validateAudioPayload(audio);
     } catch (cause) {
-      return this.reject(errorText(cause));
+      this.reject(errorText(cause));
+      return false;
     }
+    const issue = this.sendIssue({
+      kind: "recording",
+      durationMillis: audio.durationMillis ?? 0,
+      format: audio.format,
+    });
+    if (issue) {
+      this.reject(issue);
+      return false;
+    }
+    const draft = this.current.draft;
+    try {
+      draft.showRecording(
+        await this.options.store.stageRecording(draft.chatId, audio.data, {
+          format: audio.format,
+          durationMillis: audio.durationMillis ?? null,
+          levels: audio.levels ? summarizeLevels(audio.levels) : null,
+        }),
+      );
+      return true;
+    } catch (cause) {
+      console.error("Couldn’t save the recording.", cause);
+      this.reject(errorText(cause));
+      return false;
+    }
+  }
+
+  // Sends the open draft's recording, saved already, so its bytes are
+  // stored once however often it is sent.
+  sendRecording(): Promise<TurnResult> {
+    const draft = this.current.draft;
+    return draft.submitRecording((audio) => this.dispatchRecording(audio));
+  }
+  private async dispatchRecording(audio: AudioRef): Promise<TurnResult> {
+    if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
     const runtime = this.openRuntime;
     const issue = this.sendIssue({
       kind: "recording",
@@ -356,26 +398,7 @@ export class ChatWorkspace {
       format: audio.format,
     });
     if (issue) return this.reject(issue);
-    let key: string;
-    try {
-      key = await this.options.store.addRecording(
-        runtime.view.getState().id,
-        audio.data,
-      );
-    } catch (cause) {
-      console.error("Couldn’t save the recording.", cause);
-      return this.reject(errorText(cause));
-    }
-    const refused = runtime.dispatch({
-      kind: "send-recording",
-      audio: {
-        key,
-        format: audio.format,
-        encodedLength: audio.data.length,
-        durationMillis: audio.durationMillis ?? null,
-        levels: audio.levels ? summarizeLevels(audio.levels) : null,
-      },
-    });
+    const refused = runtime.dispatch({ kind: "send-recording", audio });
     return refused
       ? this.reject(refused)
       : this.answered(runtime.view.getState().id);
@@ -454,13 +477,7 @@ export class ChatWorkspace {
     }
     this.publish({
       open: runtime.view,
-      draft:
-        kept ??
-        this.createDraft(
-          workspace.chat.id,
-          workspace.draft.text,
-          workspace.draft.photos,
-        ),
+      draft: kept ?? this.createDraft(workspace.chat.id, workspace.draft),
       chats: workspace.chats,
       chatsFailure: null,
     });
