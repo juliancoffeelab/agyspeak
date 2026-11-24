@@ -7,6 +7,7 @@ import {
   openChat,
   tick,
   workspace,
+  sendAudio,
 } from "../helpers/sqlite.mjs";
 import { completeReply } from "../../src/providers/openrouter/transport.ts";
 import {
@@ -228,7 +229,7 @@ async function settled(controller, phase) {
 
 // Sends one turn as the composer does: photos through the draft.
 async function sendTurn(controller, turn) {
-  if (turn.kind === "audio") return controller.sendAudio(turn.audio);
+  if (turn.kind === "audio") return sendAudio(controller, turn.audio);
   const draft = controller.state.getState().draft;
   if (turn.photos.length) await draft.addPhotos(turn.photos);
   return controller.send(turn.text, await draft.readPhotos());

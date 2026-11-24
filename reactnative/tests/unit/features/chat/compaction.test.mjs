@@ -8,6 +8,7 @@ import {
   startAt,
   tick,
   workspace,
+  sendAudio,
 } from "../../../helpers/sqlite.mjs";
 import {
   COMPACT_AT_MEDIA_BYTES,
@@ -104,7 +105,7 @@ test("a message or recording over its share is refused before it is saved, as is
       messageEstimate({ text: "", audio: recording(seconds) }) <= BUDGET.message
     )
       seconds++;
-    assert.equal(await controller.sendAudio(recording(seconds)), "refused");
+    assert.equal(await sendAudio(controller, recording(seconds)), "refused");
     assert.equal(controller.state.getState().error, RECORDING_TOO_LONG);
     await controller.chooseModel("small");
     assert.equal(await controller.send("hi", []), "refused");
@@ -228,7 +229,7 @@ for (const ending of ["stopped", "unsaved"])
       }));
       let accepted = null;
       const sending = session.send(
-        async () => (await controller.sendAudio(recording)) === "saved",
+        async () => (await sendAudio(controller, recording)) === "saved",
       );
       sending.then((value) => (accepted = value));
       for (let turn = 0; turn < 5; turn++) await tick();
