@@ -705,10 +705,13 @@ class Run {
 
   // The disk has room again, a new chat opens, and what other chats wait
   // for is answered, so the answers and failures of a sequence after it
-  // are that chat's.
+  // are that chat's. The new chat may be one whose message failed to be
+  // written: it is saved again, its draft no longer sending.
   async fresh() {
     if (this.full) await this.step({ t: "save-again" });
     await this.step({ t: "switch", pick: this.chats().length });
+    if (openChat(this.controller).phase.kind === "unsaved")
+      await this.step({ t: "save-again" });
     for (let turn = 0; turn < 100 && this.waiting(); turn++)
       await this.step({ t: "answer" });
   }
@@ -730,11 +733,16 @@ class Run {
   // is typed and storage fails: the draft's save for "flush", or the read
   // of its photos for "list", whose message is refused while the chat's
   // first reply is written. The result still comes, the failure is told,
-  // and once the disk is back nothing is lost.
+  // and once the disk is back nothing is lost. The draft is emptied first,
+  // so what is sent is no longer than the sequence means.
   async failsAfter({ fault }) {
     await this.fresh();
-    await this.step({ t: "type" });
+    assert.ok(!this.draft.sending);
+    await this.step({ t: "clear" });
+    for (let left = this.draft.getPhotos().length; left > 0; left--)
+      await this.step({ t: "detach", pick: 0 });
     if (fault === "recording") return await this.recordingFailsAfter();
+    await this.step({ t: "type" });
     if (fault === "list")
       for (const t of ["send", "attach", "type"]) await this.step({ t });
     const draft = this.draft;
