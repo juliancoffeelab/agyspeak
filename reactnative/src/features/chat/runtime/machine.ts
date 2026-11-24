@@ -1,4 +1,5 @@
 import { cleanBreak } from "./breaks.ts";
+import { invariant, present } from "../../../utils/invariant.ts";
 import {
   COMPACTION_CUT_OFF,
   CONTEXT_TOO_SMALL,
@@ -368,13 +369,14 @@ function release(chat: Chat, effects: Effect[]): Outcome {
       ...chat,
       saving: { ...chat.saving, then: [...chat.saving.then, ...effects] },
     });
-  const index = effects.findIndex((effect) => effect.kind === "write");
-  if (index === -1) return { chat, effects, refused: null };
+  const write = effects.find((effect) => effect.kind === "write");
+  if (write === undefined) return { chat, effects, refused: null };
+  const index = effects.indexOf(write);
   return {
     chat: {
       ...chat,
       saving: {
-        write: effects[index] as WriteEffect,
+        write,
         then: effects.slice(index + 1),
       },
     },
@@ -550,7 +552,11 @@ function endReply(
 ): Outcome {
   const next = [...log, part];
   if (part.status !== "failed") return afterReply(chat, next);
-  const refusal = { reason: ENDINGS[part.ending!], facts };
+  const ending = present(
+    part.ending,
+    "A failed reply has an ending: the log's check refuses one without.",
+  );
+  const refusal = { reason: ENDINGS[ending], facts };
   return go(
     chat,
     next,
@@ -661,7 +667,7 @@ function replyCompleted(
   // Cut at the cut line: the unfinished last block is dropped, and the
   // continuation writes it.
   const prefix = replyParts(log)
-    .map((index) => (log[index] as ReplyEntry).text)
+    .map(({ entry }) => entry.text)
     .join("");
   const joined = prefix + text;
   const kept = joined.slice(prefix.length, cleanBreak(joined, prefix.length));
@@ -1015,7 +1021,11 @@ function retry(chat: Chat): Outcome {
     return startReply(chat, continuation, 0, 0);
   }
   const user = log.findLastIndex((entry) => entry.kind === "user");
-  return admit(chat, user, log[user] as UserEntry, true);
+  const message = present(
+    log.findLast((entry) => entry.kind === "user"),
+    "A chat takes a retry only with a reply to retry, and a reply answers a message.",
+  );
+  return admit(chat, user, message, true);
 }
 
 // The compaction the chat would make if asked now.
@@ -1109,7 +1119,11 @@ function command(chat: Chat, event: Command): Outcome {
       return go(chat, log, settledPhase(log), []);
     }
     case "save-again": {
-      const phase = chat.phase as Extract<Phase, { kind: "unsaved" }>;
+      const { phase } = chat;
+      invariant(
+        phase.kind === "unsaved",
+        "Only an unsaved chat takes save-again: the command table refuses it in every other phase.",
+      );
       const log = saved(chat.log, phase.resume);
       const write = writeOf(chat.store, log, shared(chat.store, log));
       return {
@@ -1143,7 +1157,10 @@ function whileUnsaved(
     phase: {
       ...phase,
       resume: inner.chat.phase,
-      then: inner.chat.saving!.then.filter((effect) => effect.kind !== "write"),
+      then: present(
+        inner.chat.saving,
+        "A request's report never ends a save, so the held one is still there.",
+      ).then.filter((effect) => effect.kind !== "write"),
     },
   });
 }

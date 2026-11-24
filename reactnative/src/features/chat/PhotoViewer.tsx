@@ -104,8 +104,14 @@ class PhotoGestures {
   readonly responder: ReturnType<typeof PanResponder.create>;
   private viewport = { width: 1, height: 1 };
   private transform = { scale: 1, x: 0, y: 0 };
-  private gesture = {
-    touches: [] as Point[],
+  private gesture: {
+    touches: Point[];
+    start: { scale: number; x: number; y: number };
+    time: number;
+    moved: boolean;
+    lastTap: number;
+  } = {
+    touches: [],
     start: { scale: 1, x: 0, y: 0 },
     time: 0,
     moved: false,
