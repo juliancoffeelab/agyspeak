@@ -14,7 +14,8 @@ implementation, pushes and deployment do not invoke this skill.
 “Get it to merge gate” explicitly requests preparation: it authorizes one
 fresh-context review subagent and requests history consolidation according to
 the review's source-derived logical units. Follow
-`working-with-subagents`: validate before
+`working-with-subagents`, or other relevant subagent guidance if it is not
+available: validate before
 review, resolve substantiated findings and complete necessary history cleanup
 before auditing readiness. Reuse applicable existing review evidence; the
 authorization does not require a redundant review or indiscriminate squashing.
@@ -31,7 +32,8 @@ later changes invalidate its coverage. Check these six conditions:
   requirements, scope and simplicity as required by `review`.
   Agent reviewers use fresh context; human reviews also count.
 - **Markdown hygiene:** name added, changed or deleted Markdown/guidance and cite
-  its `writing-for-agents` review. Retained material
+  its `writing-for-agents` review, or one against other relevant agent-writing
+  guidance if that skill is not available. Retained material
   serves a permanent purpose; temporary plans, handoffs and reports stay outside
   tracked content. Say “none” when no documents changed.
 - **Lessons preserved:** check each material implementation/review lesson against
@@ -46,10 +48,13 @@ later changes invalidate its coverage. Check these six conditions:
 - **Validation:** required checks passed for the current source. Cite commands,
   results and tested revision, distinguishing reused evidence from fresh checks.
   Reliable local results count without CI. Documentation-only changes need
-  relevant checks.
+  relevant checks. For the React Native app the required check is `pnpm check`
+  in `reactnative/`, which includes lint with zero warnings. A new lint disable
+  directive is a review finding.
 - **Migrations:** a change under `reactnative/src/migrations/history` passes
   the merge check of `save-migrations` (one added version module at most,
-  frozen modules untouched); cite the diff against the base branch. Say “none” when
+  frozen steps' effect unchanged, their fixture tests passing unedited); cite
+  the diff against the base branch. Say “none” when
   that directory is unchanged.
 
 Missing or stale requirements, scope, simplicity or history assessments remain
