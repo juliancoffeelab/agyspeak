@@ -22,11 +22,12 @@ import { createAudioArbiter } from "../../src/device/audio.ts";
 
 // Nothing the person enters is lost or doubled. Whatever happens to a chat,
 // every text they typed and every photo or recording they attached is in
-// exactly one place: a chat's saved log, a chat's draft (its text and
-// photos as saved, and what is typed while a message of it is being sent,
-// which the draft holds until the send is answered), or the composer's
-// unsent clip; or it was removed by their own action: clearing or deleting
-// text, removing a draft photo, dropping a clip, deleting the chat.
+// exactly one place: a chat's saved log, a chat's draft (its text, photos
+// and recording as saved, and what is typed while a message of it is being
+// sent, which the draft holds until the send is answered), or the
+// composer's unsent clip; or it was removed by their own action: clearing
+// or deleting text, removing a draft photo, dropping a clip or the draft's
+// recording, deleting the chat.
 //
 // The workspace runs on real SQLite with the app's own draft and recording
 // session around it, driven as the composer drives them. Each thing entered
@@ -85,6 +86,8 @@ const REACHED = {
   "closed on a first reply": 0,
   "closed on a retried reply": 0,
   "closed on a continuation": 0,
+  "composer unmounted while a recording's send waits, then given back": 0,
+  "app closed in that window, reopened": 0,
 };
 
 const action = fc.oneof(
@@ -180,6 +183,8 @@ const closeMidReply = ({ on }) =>
 const settle = async () => {
   for (let turn = 0; turn < 40; turn++) await tick();
 };
+// A message of the draft's text, not of its recording, is being sent.
+const sendingText = (draft) => draft.sending && !draft.sendingRecording;
 const base64 = (text) => Buffer.from(text).toString("base64");
 
 class Run {
@@ -245,8 +250,9 @@ class Run {
   // person's, so it is kept apart: a clip left so may be in the log once,
   // if a send of it was saved, and nowhere else.
   leave() {
-    const clip = this.session.getSnapshot().clip;
-    if (clip) this.items.get(clip.uri).fate = "left";
+    const { clip, phase } = this.session.getSnapshot();
+    // One being sent is the draft's once saved there.
+    if (clip && phase !== "sending") this.items.get(clip.uri).fate = "left";
     void this.session.discard();
   }
 
@@ -263,7 +269,7 @@ class Run {
   // Where every item is now: a list of places by mark.
   async census() {
     for (const draft of this.held)
-      if (!draft.sending) await draft.flush().catch(() => {});
+      if (!sendingText(draft)) await draft.flush().catch(() => {});
     await settle();
     const places = new Map();
     const at = (mark, place) => {
@@ -301,8 +307,12 @@ class Run {
       const mark = this.byData.get(row.data);
       if (mark) at(mark, `draft:${row.chat_key}`);
     }
+    for (const row of this.sqlite
+      .prepare("SELECT chat_key, media_id FROM draft_recordings")
+      .all())
+      media(row.media_id, `draft:${row.chat_key}`);
     for (const draft of this.held)
-      if (draft.sending) tokens(draft.value.text, `typed:${draft.chatId}`);
+      if (sendingText(draft)) tokens(draft.value.text, `typed:${draft.chatId}`);
     const clip = this.session.getSnapshot().clip;
     if (clip) at(clip.uri, "clip");
     return places;
@@ -311,7 +321,7 @@ class Run {
   async check(when) {
     const places = await this.census();
     // The open draft shows the photos it has saved.
-    if (!this.draft.sending)
+    if (!sendingText(this.draft))
       assert.deepEqual(
         this.draft.getPhotos().map((photo) => photo.id),
         this.sqlite
@@ -320,6 +330,15 @@ class Run {
           .map((row) => row.id),
         `${when}: the draft shows its saved photos`,
       );
+    // And the recording it has saved, sent or not.
+    assert.equal(
+      this.draft.getRecording()?.key ?? null,
+      this.sqlite
+        .prepare("SELECT media_id FROM draft_recordings WHERE chat_key = ?")
+        .all(this.draft.chatId)
+        .map((row) => String(row.media_id))[0] ?? null,
+      `${when}: the draft shows its saved recording`,
+    );
     for (const [mark, item] of this.items) {
       const found = places.get(mark) ?? [];
       const expected =
@@ -356,27 +375,41 @@ class Run {
     if (pending.photos) REACHED[`${path} photos`]++;
   }
 
-  // Sends as the composer does: the clip if there is one, else the draft.
+  // Sends as the composer does: the draft's recording, or the clip saved
+  // as it, if there is one, else the draft.
   send() {
     const chatId = this.openId;
+    const draft = this.draft;
     const snapshot = this.session.getSnapshot();
-    if (snapshot.clip && snapshot.phase === "ready") {
-      const data = this.clips.get(snapshot.clip.uri);
-      this.pending.set(chatId, { text: false, photos: false });
-      void this.session
-        .send(
-          async (clip) =>
-            (await this.controller.sendAudio({
+    const clip = snapshot.clip && snapshot.phase === "ready";
+    if (clip || draft.getRecording()) {
+      if (draft.sending || draft.suspended) return;
+      const data = clip && this.clips.get(snapshot.clip.uri);
+      const pending = { text: false, photos: false, recording: true };
+      this.pending.set(chatId, pending);
+      this.retried.delete(chatId);
+      void (async () => {
+        const staged =
+          !clip ||
+          (await this.session.send((clip) =>
+            this.controller.stageRecording({
               data,
               format: clip.format,
               durationMillis: clip.durationMillis,
-            })) === "saved",
-        )
-        .finally(() => this.pending.delete(chatId));
-      this.retried.delete(chatId);
+            }),
+          ));
+        // The composer that saved it may be gone by then.
+        if (!staged || this.draft !== draft || draft.suspended) return;
+        const result = await this.controller.sendRecording();
+        if (result === "refused" && pending.away)
+          REACHED[
+            "composer unmounted while a recording's send waits, then given back"
+          ]++;
+      })().finally(() => {
+        if (this.pending.get(chatId) === pending) this.pending.delete(chatId);
+      });
       return;
     }
-    const draft = this.draft;
     if (draft.sending || draft.suspended) return;
     this.retried.delete(chatId);
     const photos = draft.getPhotos().length > 0;
@@ -420,7 +453,8 @@ class Run {
         draft.edit("");
         break;
       case "attach": {
-        if (draft.sending || draft.suspended) break;
+        // Discarding the recording stands where adding a photo would.
+        if (draft.sending || draft.suspended || draft.getRecording()) break;
         const mark = this.mark("photo");
         const data = base64(`photo ${mark}.`);
         this.byData.set(data, mark);
@@ -446,7 +480,9 @@ class Run {
         break;
       }
       case "record": {
-        if (this.session.getSnapshot().phase !== "idle") break;
+        // The draft's recording stands where the record button would.
+        if (this.session.getSnapshot().phase !== "idle" || draft.getRecording())
+          break;
         const mark = this.mark("recording");
         const data = base64(`recording ${mark}.`);
         this.byData.set(data, mark);
@@ -459,6 +495,16 @@ class Run {
         break;
       }
       case "drop-clip": {
+        const recording = draft.getRecording();
+        if (recording) {
+          if (draft.sending || draft.suspended) break;
+          const row = this.sqlite
+            .prepare("SELECT data FROM media WHERE id = ?")
+            .get(Number(recording.key));
+          await draft.removeRecording();
+          this.items.get(this.byData.get(row.data)).fate = "removed";
+          break;
+        }
         const snapshot = this.session.getSnapshot();
         if (snapshot.phase !== "ready") break;
         this.items.get(snapshot.clip.uri).fate = "removed";
@@ -537,6 +583,8 @@ class Run {
       case "switch": {
         const ids = this.chats();
         const target = next.pick % (ids.length + 1);
+        const pending = this.pending.get(this.openId);
+        if (pending?.recording) pending.away = true;
         this.leave();
         // A draft left unsent is closed; one with a message being sent is
         // kept for its chat.
@@ -603,6 +651,7 @@ class Run {
   // discarded; one compacted to go on opens cut off, to be continued.
   async restart() {
     const openAt = this.openId;
+    const recording = this.pending.get(openAt)?.recording ?? false;
     const chat = openChat(this.controller);
     const { phase } = chat;
     const interrupted = chat.saving === null && phase.kind === "writing";
@@ -620,6 +669,10 @@ class Run {
     this.pending.clear();
     this.retried.clear();
     await this.start(openAt);
+    // A recording whose send was given back as the app closed is the
+    // draft's, and shows there.
+    if (recording && this.draft.getRecording())
+      REACHED["app closed in that window, reopened"]++;
     if (makingRoom) {
       const reopened = openChat(this.controller);
       assert.equal(reopened.phase.kind, "ready");

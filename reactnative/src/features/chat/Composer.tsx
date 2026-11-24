@@ -89,7 +89,8 @@ function Composer({
         const refused = commands.command({ kind: "stop" });
         if (refused) notify("Couldn’t stop", refused);
       }}
-      onSend={(audio) => commands.sendAudio(audio).then(sent)}
+      onStageRecording={(audio) => commands.stageRecording(audio)}
+      onSendRecording={() => commands.sendRecording().then(sent)}
     />
   );
 }
@@ -169,7 +170,8 @@ type Props = {
   pending: boolean;
   onSendText: (text: string, photos: PhotoInput[]) => Promise<TurnResult>;
   onStopReply: () => void;
-  onSend: (audio: AudioInput) => Promise<TurnResult>;
+  onStageRecording: (audio: AudioInput) => Promise<boolean>;
+  onSendRecording: () => Promise<TurnResult>;
 };
 
 function DraftComposer({
@@ -184,11 +186,19 @@ function DraftComposer({
   pending,
   onSendText,
   onStopReply,
-  onSend,
+  onStageRecording,
+  onSendRecording,
 }: Props) {
   const colors = useColors();
   const { budget } = useChatModel();
-  const recording = useRecording(active, onSend);
+  const recording = useRecording(active, onStageRecording);
+  // The draft's recording, saved; a clip just recorded is the session's
+  // until it is sent, which saves it here first.
+  const saved = useSyncExternalStore(draft.subscribe, draft.getRecording);
+  const savedSending = useSyncExternalStore(
+    draft.subscribe,
+    () => draft.sendingRecording,
+  );
   const images = usePhotoAttachments(active, draft);
   const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<TextInputInstance>(null);
@@ -249,9 +259,14 @@ function DraftComposer({
     }
   }
 
+  async function sendRecording() {
+    if (aliveRef.current && !draft.suspended) await onSendRecording();
+  }
   async function send() {
-    if (hasAudio) await recording.send();
-    else {
+    if (saved) await sendRecording();
+    else if (hasAudio) {
+      if (await recording.send()) await sendRecording();
+    } else {
       const photos = images.photos.length ? await images.read() : [];
       if (!aliveRef.current || draft.suspended || !images.isActive()) return;
       await draft.submit(
@@ -269,7 +284,8 @@ function DraftComposer({
   }
 
   const capture = recording.state;
-  const hasAudio = capture.phase === "recording" || capture.clip !== null;
+  const hasAudio =
+    saved !== null || capture.phase === "recording" || capture.clip !== null;
   const canSend = hasAudio || hasText || images.photos.length > 0;
   // With nothing typed or attached the primary button records.
   const primaryIssue = pending
@@ -279,8 +295,10 @@ function DraftComposer({
           kind: "recording",
           // A recording's size is exact once its length is known.
           durationMillis:
-            capture.clip?.durationMillis ?? capture.durationMillis,
-          format: capture.clip?.format ?? "m4a",
+            saved?.durationMillis ??
+            capture.clip?.durationMillis ??
+            capture.durationMillis,
+          format: saved?.format ?? capture.clip?.format ?? "m4a",
         })
       : textIssue;
   async function chooseAttachment(source: "camera" | "photos" | "audio") {
@@ -295,7 +313,7 @@ function DraftComposer({
         explain("Send or remove your photos before attaching audio.");
         return;
       }
-      await recording.attach();
+      if (await recording.attach()) await sendRecording();
     } else await images.pick(source);
   }
   const blocked =
@@ -303,7 +321,8 @@ function DraftComposer({
     working ||
     images.picking ||
     capture.phase === "preparing" ||
-    capture.phase === "sending";
+    capture.phase === "sending" ||
+    savedSending;
   // A send stays in progress until its message is saved, and Stop is how
   // one that waits for room is taken back, so only `disabled` blocks Stop.
   const primaryBlocked = pending ? disabled : blocked || !connected;
@@ -375,7 +394,8 @@ function DraftComposer({
           accessibilityLabel={hasAudio ? "Discard recording" : "Add attachment"}
           disabled={blocked || pending}
           onPress={() => {
-            if (hasAudio) void recording.discard();
+            if (saved) void run(() => draft.removeRecording());
+            else if (hasAudio) void recording.discard();
             else setMenuOpen(true);
           }}
           style={[
@@ -392,10 +412,15 @@ function DraftComposer({
         {hasAudio && (
           <View style={styles.recording}>
             <View style={styles.wave}>
-              <LiveAudioWaveform levels={capture.levels} color={colors.text} />
+              <LiveAudioWaveform
+                levels={saved ? (saved.levels ?? []) : capture.levels}
+                color={colors.text}
+              />
             </View>
             <Text style={[styles.timer, { color: colors.muted }]}>
-              {audioTime(capture.durationMillis)}
+              {audioTime(
+                saved ? (saved.durationMillis ?? 0) : capture.durationMillis,
+              )}
             </Text>
           </View>
         )}

@@ -115,10 +115,18 @@ compaction request, leaving that chat unable to compact.
 Version 17 deleted it; `git show 9589ac5:reactnative/src/migrations/history/v16.down.sql`
 holds it.
 
-## Version 17: a reply being written saved as failed
+## Version 17: a reply being written saved as failed; a draft's recording
 
-`reactnative/src/migrations/history/v17.ts` changes no table or entry shape;
-`rows` and `entry` are version 16's.
+`reactnative/src/migrations/history/v17.ts` changes no entry shape; `entry`
+is version 16's. It adds one table, `draft_recordings`, empty after the
+step: a chat's draft holds at most one recording, keyed by `chat_key`, its
+bytes in `media` row `media_id` (unique), with the `format`,
+`encoded_length`, `duration_millis` and `levels` (a JSON array or NULL) its
+message's `audio` will name. The app saves a recording there before sending
+it; the write of the message naming it deletes the row in the same
+transaction, so the recording is in the draft or in the log, never both and
+never neither. A send given back leaves it in the draft. The startup sweep
+keeps a `media` row a draft recording names.
 
 From this version the app saves, with a message it sends, a `failed` reply
 with empty text, ending `closed` and every other field null, and replaces it
@@ -140,7 +148,9 @@ pending. It drops a chat's last entry when it is such a failed reply
 directly after a user entry. It is lossy: version 16 reads a chat whose
 reply was discarded as failed, and the step gives it the failed reply back.
 A failed reply version 16's step made, empty and ending `closed` after a
-message, is dropped too; version 16 reads its chat the same way.
+message, is dropped too; version 16 reads its chat the same way. It drops
+`draft_recordings`, losing the recordings drafts hold; their `media` rows
+stay until version 16's sweep deletes them at its next start.
 
 `tests/unit/migrations/migrations.test.mjs` runs the step on version 16's
 baseline with logs of each shape, and the undo on them and on logs the app

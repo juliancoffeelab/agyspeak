@@ -8,8 +8,12 @@
 -- Version 16 reads the chat ending on the message as failed, as before.
 -- Lost: a chat whose reply was discarded also ends on its message, and so
 -- reads at version 16 as failed, and upgrades with the failed reply back.
+--
+-- It drops the drafts' recordings. Lost: a recording given back to a draft;
+-- version 16 deletes its media row at its next start.
 
 BEGIN IMMEDIATE;
+DROP TABLE draft_recordings;
 DELETE FROM entries
 WHERE json_extract(body, '$.kind') = 'reply'
   AND json_extract(body, '$.status') = 'failed'

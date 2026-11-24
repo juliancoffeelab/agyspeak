@@ -252,3 +252,9 @@ export const tick = () => new Promise((resolve) => setImmediate(resolve));
 // The open chat's machine state.
 export const openChat = (workspace) =>
   workspace.state.getState().open.getState().chat;
+
+// Sends a recording as the composer does: saved as the draft's, then sent.
+export const sendAudio = async (workspace, audio) =>
+  (await workspace.stageRecording(audio))
+    ? workspace.sendRecording()
+    : "refused";
