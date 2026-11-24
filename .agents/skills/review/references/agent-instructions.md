@@ -1,8 +1,9 @@
 # Agent instruction review
 
-Use `writing-for-agents` as the underlying
-guidance. Assess each reviewed skill (including its references) or standalone
-instruction document separately with these questions:
+Use `writing-for-agents`, or other relevant agent-writing guidance if it is not
+available, as the underlying guidance. Assess each reviewed skill
+(including its references) or standalone instruction document separately
+with these questions:
 
 1. **Behavior:** Does it meaningfully improve what the agent does?
 2. **Relevance:** Is it current and useful?
