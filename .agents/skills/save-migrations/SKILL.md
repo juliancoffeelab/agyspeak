@@ -33,8 +33,10 @@ place, so a pull request merges at most one step, whatever number of schema
 changes it took to get there.
 
 - **Freezing.** A version freezes when it merges to `main` or a release build
-  containing it is installed, whichever comes first. A frozen module and its
-  step are never edited again.
+  containing it is installed, whichever comes first. A frozen step's effect
+  on a database is fixed: its module changes only in ways that keep that
+  effect, such as a rename, a type conversion or a restructuring, and its
+  fixture test passing unchanged is the evidence.
 - **Undo.** The pending step keeps its undo beside it,
   `src/migrations/history/vN.down.sql`: plain SQL that takes a database at N
   back to the schema of N-1 and sets `user_version`, opening with what it

@@ -49,7 +49,8 @@ later changes invalidate its coverage. Check these six conditions:
   relevant checks.
 - **Migrations:** a change under `reactnative/src/migrations/history` passes
   the merge check of `save-migrations` (one added version module at most,
-  frozen modules untouched); cite the diff against the base branch. Say “none” when
+  frozen steps' effect unchanged, their fixture tests passing unedited); cite
+  the diff against the base branch. Say “none” when
   that directory is unchanged.
 
 Missing or stale requirements, scope, simplicity or history assessments remain
