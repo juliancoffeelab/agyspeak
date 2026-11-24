@@ -16,6 +16,7 @@ import X from "lucide-react-native/icons/x";
 import SwitchCamera from "lucide-react-native/icons/switch-camera";
 import { cameraPictureSize } from "./photoInteraction";
 import { removeFile } from "../../device/files";
+import { showToast } from "../../ui/notice/Toast";
 
 function remove(uri: string | null) {
   if (uri) removeFile(uri);
@@ -26,7 +27,8 @@ export function PhotoCamera({
   onAttach,
 }: {
   onClose: () => void;
-  onAttach: (photo: CameraCapturedPicture) => Promise<void>;
+  // Whether it was attached; why not is told by it.
+  onAttach: (photo: CameraCapturedPicture) => Promise<boolean>;
 }) {
   const cameraRef = useRef<CameraView>(null);
   const aliveRef = useRef(false);
@@ -94,15 +96,15 @@ export function PhotoCamera({
     setWorking(true);
     setError(null);
     try {
-      await onAttach(photo);
-      if (aliveRef.current) onClose();
+      if ((await onAttach(photo)) && aliveRef.current) onClose();
     } catch (cause) {
-      if (aliveRef.current)
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Couldn’t attach the photo. Try again.",
-        );
+      // Anything else thrown is a bug, and escapes.
+      if (!(cause instanceof Error)) throw cause;
+      showToast({
+        kind: "failure",
+        message: "Couldn’t attach the photo.",
+        cause,
+      });
     } finally {
       lockedRef.current = false;
       if (aliveRef.current) setWorking(false);

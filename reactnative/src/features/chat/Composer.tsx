@@ -26,7 +26,8 @@ import type {
   PhotoAttachment,
   PhotoReference,
 } from "./storage/contracts";
-import { notify } from "../../ui/notice";
+import { notify } from "../../ui/notice/ConfirmDialog";
+import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
 import { useStore } from "zustand";
 import {
@@ -86,7 +87,7 @@ function Composer({
       onSendText={() => commands.send().then(sent)}
       onStopReply={() => {
         const refused = commands.command({ kind: "stop" });
-        if (refused) notify("Couldn’t stop", refused);
+        if (refused) showToast({ kind: "note", text: refused });
       }}
       onStageRecording={(audio) => commands.stageRecording(audio)}
       onSendRecording={() => commands.sendRecording().then(sent)}
@@ -229,7 +230,6 @@ function DraftComposer({
     }),
   );
   const [working, setWorking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const lockRef = useRef(false);
   const aliveRef = useRef(true);
 
@@ -240,20 +240,18 @@ function DraftComposer({
     };
   }, []);
 
-  async function run(action: () => Promise<void>) {
+  // Runs one action of the composer at a time; what it throws is told as
+  // `failure`.
+  async function run(action: () => Promise<void>, failure: string) {
     if (lockRef.current) return;
     lockRef.current = true;
     setWorking(true);
-    setError(null);
     try {
       await action();
     } catch (cause) {
-      if (aliveRef.current)
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Couldn’t read the attachment. Please try again.",
-        );
+      // Anything else thrown is a bug, and escapes.
+      if (!(cause instanceof Error)) throw cause;
+      showToast({ kind: "failure", message: failure, cause });
     } finally {
       lockRef.current = false;
       if (aliveRef.current) setWorking(false);
@@ -283,8 +281,8 @@ function DraftComposer({
     }
   }
 
-  function explain(message: string) {
-    notify("Input unavailable", message);
+  function explain(reason: string) {
+    notify({ title: "Input unavailable", reason });
   }
 
   const capture = recording.state;
@@ -315,7 +313,10 @@ function DraftComposer({
     }
     if (source === "audio") {
       if (images.photos.length) {
-        explain("Send or remove your photos before attaching audio.");
+        showToast({
+          kind: "note",
+          text: "Send or remove your photos before attaching audio.",
+        });
         return;
       }
       if (await recording.attach()) await sendRecording();
@@ -346,7 +347,10 @@ function DraftComposer({
           imageIssue={imageIssue}
           onClose={() => setMenuOpen(false)}
           onChoose={(source) => {
-            void run(() => chooseAttachment(source));
+            void run(
+              () => chooseAttachment(source),
+              "Couldn’t add the attachment.",
+            );
           }}
         />
       )}
@@ -380,7 +384,10 @@ function DraftComposer({
                 accessibilityLabel={`Remove photo ${index + 1}`}
                 disabled={blocked || pending}
                 onPress={() => {
-                  void run(async () => edited(await images.remove(photo.key)));
+                  void run(
+                    () => images.remove(photo.key),
+                    "Couldn’t remove the photo.",
+                  );
                 }}
                 style={[styles.removePhoto, { backgroundColor: colors.button }]}
               >
@@ -391,14 +398,6 @@ function DraftComposer({
         </ScrollView>
       )}
 
-      {(error ?? capture.error) !== null && (
-        <Text
-          accessibilityRole="alert"
-          style={[styles.error, { color: colors.text }]}
-        >
-          {error ?? capture.error}
-        </Text>
-      )}
       <View style={styles.row}>
         <Pressable
           accessibilityRole="button"
@@ -408,7 +407,12 @@ function DraftComposer({
           disabled={blocked || pending}
           onPress={() => {
             if (saved)
-              void run(async () => edited(await draft.removeRecording()));
+              void run(async () => {
+                edited(
+                  await draft.removeRecording(),
+                  "Couldn’t discard the recording.",
+                );
+              }, "Couldn’t discard the recording.");
             else if (hasAudio) void recording.discard();
             else setMenuOpen(true);
           }}
@@ -479,7 +483,7 @@ function DraftComposer({
           onPress={() => {
             if (pending) onStopReply();
             else if (primaryIssue) explain(primaryIssue);
-            else if (canSend) void run(send);
+            else if (canSend) void run(send, "Couldn’t send the message.");
             else {
               Keyboard.dismiss();
               void recording.start(recordingSeconds(budget));
@@ -578,5 +582,4 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     includeFontPadding: false,
   },
-  error: { paddingHorizontal: 10, paddingVertical: 8, fontSize: 14 },
 });

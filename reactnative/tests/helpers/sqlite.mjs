@@ -188,7 +188,8 @@ export async function latestId(store) {
 globalThis.requestAnimationFrame = (run) => setTimeout(run, 0);
 
 // A workspace started as the app starts it, on the new chat with the saved
-// chats listed, then opened at `openAt`. A test names only what it is about.
+// chats listed, then opened at `openAt`. A test names only what it is about,
+// such as `tell`, which hears nothing otherwise.
 export async function workspace({ openAt, store, models, ...options }) {
   const opened = new ChatWorkspace({
     store,
@@ -197,6 +198,7 @@ export async function workspace({ openAt, store, models, ...options }) {
     apiKey: () => "test-key",
     defaultModel: () => "test/model",
     now: Date.now,
+    tell: () => {},
     ...options,
     models: {
       // A model with the smallest window a chat works within, so a test runs

@@ -5,19 +5,13 @@ import { Conversation } from "./Conversation";
 import { PhotoViewer } from "./PhotoViewer";
 import { useReplySpeech } from "./useReplySpeech";
 import { useStore } from "zustand";
-import {
-  useChatScope,
-  useChatModel,
-  useChatState,
-  useOpenChat,
-} from "./chatContext";
+import { useChatScope, useChatModel, useOpenChat } from "./chatContext";
 import type { PhotoReference } from "./storage/contracts";
-import { Failure } from "../../ui/Failure";
+import { Failure } from "../../ui/notice/Failure";
 import { ChatHeader } from "../../ui/ChatHeader";
 import { ModelPicker } from "../../ui/ModelPicker";
 import { useColors } from "../../ui/theme";
 import { KeyboardDock, Screen } from "../../ui/Screen";
-import { Toast } from "../../ui/Toast";
 import { screenStyles } from "../../ui/screenStyles";
 
 type ChatNavigation = {
@@ -47,7 +41,6 @@ export function ChatBody({
 }) {
   const { chat: commands } = useChatScope();
   const activeId = useOpenChat((view) => view.id);
-  const error = useChatState((state) => state.error);
   const model = useChatModel();
   useReplySpeech(focused && !choosingModel, activeId);
 
@@ -67,9 +60,6 @@ export function ChatBody({
           onSelect={(model) => commands.chooseModel(model)}
           onClose={onCloseModel}
         />
-      )}
-      {error !== null && (
-        <Toast failed={error} onDismiss={() => commands.dismissError()} />
       )}
       <Conversation
         key={activeId}
@@ -97,11 +87,10 @@ export function ChatNotices({
         <View style={styles.keyFailure}>
           <Failure
             message="Couldn’t read the saved OpenRouter key."
-            hint={null}
-            error={key.failure}
-            onRetry={() => void connection.reload()}
-            onDismiss={null}
-          />
+            behind={{ kind: "thrown", cause: key.failure }}
+          >
+            <Failure.Retry onPress={() => void connection.reload()} />
+          </Failure>
         </View>
       )}
       {key.status === "ready" && !key.connected && (

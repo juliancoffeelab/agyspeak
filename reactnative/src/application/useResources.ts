@@ -11,7 +11,7 @@ import {
 export type Startup =
   | { status: "opening"; core: CoreResources | null }
   | { status: "ready"; core: CoreResources; resources: AppResources }
-  | { status: "failed"; error: unknown };
+  | { status: "failed"; error: Error };
 
 const OPENING_STARTUP: Startup = { status: "opening", core: null };
 
@@ -45,6 +45,8 @@ export function useResources(queryClient: QueryClient) {
       },
       (error: unknown) => {
         console.error("Could not open app data", error);
+        // Anything else thrown is a bug, and escapes.
+        if (!(error instanceof Error)) throw error;
         if (mounted) setStartup({ status: "failed", error });
       },
     );

@@ -10,7 +10,7 @@ import ListCollapse from "lucide-react-native/icons/list-collapse";
 
 import { RequestView } from "./RequestView";
 import type { ProviderMessage } from "../../providers/openrouter/transport";
-import { Failure } from "../../ui/Failure";
+import { Failure, type Behind } from "../../ui/notice/Failure";
 import { useColors } from "../../ui/theme";
 
 // What a compaction marker stands for at its place: the compaction made
@@ -28,7 +28,7 @@ export type CompactionMark =
   | {
       status: "failed";
       message: string;
-      error: unknown;
+      behind: Behind;
       // Null when retrying can't help.
       onCompact: (() => void) | null;
     };
@@ -46,13 +46,9 @@ export function CompactionMarker({ mark }: { mark: CompactionMark }) {
   if (mark.status === "failed")
     return (
       <View style={styles.failure}>
-        <Failure
-          message={mark.message}
-          hint={null}
-          error={mark.error}
-          onRetry={mark.onCompact}
-          onDismiss={null}
-        />
+        <Failure message={mark.message} behind={mark.behind}>
+          {mark.onCompact && <Failure.Retry onPress={mark.onCompact} />}
+        </Failure>
       </View>
     );
   return (

@@ -11,7 +11,8 @@ import { KeyboardProvider } from "react-native-keyboard-controller";
 import { AppScope } from "../application/AppScope";
 import { queryClient } from "../application/queryClient";
 import { useResources } from "../application/useResources";
-import { NoticeDialog } from "../ui/ConfirmDialog";
+import { NoticeDialog } from "../ui/notice/ConfirmDialog";
+import { ToastHost } from "../ui/notice/Toast";
 import { OverlayHost } from "../ui/Overlay";
 
 export default function RootLayout() {
@@ -59,6 +60,8 @@ function Root() {
           </Stack>
           <NoticeDialog />
         </OverlayHost>
+        {/* Over everything, overlays and dialogs included. */}
+        <ToastHost />
       </AppScope>
     </>
   );

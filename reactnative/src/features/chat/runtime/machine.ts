@@ -100,13 +100,13 @@ export type Phase =
   | { kind: "compaction-failed"; fault: Fault; blocked: Refusal | null }
   // A write failed: `resume` is the phase it interrupted, and `then` the
   // effects that were waiting for it.
-  | { kind: "unsaved"; cause: unknown; resume: Phase; then: Effect[] };
+  | { kind: "unsaved"; cause: Error; resume: Phase; then: Effect[] };
 
 // Why a reply or a compaction failed: the error its request met, or what
 // it was refused for, with the facts that was decided from. It is kept in
 // memory only: a saved reply keeps its ending's code.
 export type Fault =
-  | { kind: "thrown"; reason: string; cause: unknown }
+  | { kind: "thrown"; reason: string; cause: Error }
   | { kind: "refused"; refusal: Refusal };
 // A compaction failed for a refusal: one the same compaction meets again.
 const blockedBy = (refusal: Refusal): Phase => ({
@@ -171,11 +171,11 @@ export type Report =
       request: number;
       error: string;
       providerError: { message: string | null } | null;
-      cause: unknown;
+      cause: Error;
       elapsedMillis: number;
     }
   | { kind: "saved" }
-  | { kind: "save-failed"; cause: unknown }
+  | { kind: "save-failed"; cause: Error }
   // What is known about the chat's model changed, as when the catalog is
   // refreshed or an alias moves.
   | { kind: "capabilities"; model: ModelFacts };

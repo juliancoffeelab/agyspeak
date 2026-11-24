@@ -16,7 +16,8 @@ type DeviceSpeechPorts = {
   voices: () => Promise<Speech.Voice[]>;
   // Marks the cache stale after a voice turns out to be missing.
   forgetVoices: () => void;
-  onError: (message: string) => void;
+  refused: (reason: string) => void;
+  failed: (message: string, cause: Error) => void;
 };
 
 // Read-aloud on the device’s TTS engine, constructed by the app scope.
@@ -57,7 +58,8 @@ export function createDeviceSpeech(ports: DeviceSpeechPorts) {
     prepare,
     stop: playback.stop,
     speak: playback.speak,
-    onError: ports.onError,
+    refused: ports.refused,
+    failed: ports.failed,
     audio: ports.audio,
   });
 }

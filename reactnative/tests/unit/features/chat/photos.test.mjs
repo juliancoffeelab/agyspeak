@@ -39,13 +39,16 @@ async function setup() {
   const { store, sqlite, failRead } = connect();
   await store.initialize();
   const port = replies();
+  // What the workspace told, oldest first.
+  const told = [];
   const controller = await workspace({
     store,
     openAt: null,
     reply: port.reply,
     models: { imageIssue },
+    tell: (shown) => told.push(shown),
   });
-  return { store, sqlite, failRead, controller, ...port };
+  return { store, sqlite, failRead, controller, told, ...port };
 }
 
 test("photos are saved for their message, which names them; a request reads them, and they go with the chat", async () => {
@@ -263,17 +266,14 @@ test("catalog distinguishes image-capable models and unknown metadata", () => {
 });
 
 test("photo sends a model can't take are refused with the draft kept; once photos are in the chat, so are follow-ups", async () => {
-  const { store, sqlite, controller, requests } = await setup();
+  const { store, sqlite, controller, told, requests } = await setup();
   try {
     await controller.chooseModel("text");
     const draft = controller.state.getState().draft;
     draft.edit("draft");
     await draft.addPhotos([MOCK_JPEG_PHOTO]);
     assert.equal(await controller.send(), "refused");
-    assert.equal(
-      controller.state.getState().error?.message,
-      "No image support",
-    );
+    assert.equal(told.at(-1)?.reason, "No image support");
     assert.deepEqual(openChat(controller).log, []);
     assert.equal(draft.value.text, "draft");
     assert.equal(draft.getPhotos().length, 1);

@@ -18,8 +18,8 @@ import { useRouterUsage } from "../../providers/openrouter/hooks";
 import { settingsStyles as styles } from "../../ui/settingsStyles";
 import { useColors } from "../../ui/theme";
 import type { OpenRouterConnection } from "../../connections/openrouter";
-import { ConfirmDialog } from "../../ui/ConfirmDialog";
-import { Failure } from "../../ui/Failure";
+import { ConfirmDialog } from "../../ui/notice/ConfirmDialog";
+import { Failure } from "../../ui/notice/Failure";
 
 // The key editor and spending. It has its final layout while the saved key
 // is still being read, with nothing to edit yet; a failed read shows in its
@@ -53,11 +53,10 @@ export function OpenRouterSection({
       </View>
       <Failure
         message="Couldn’t read the saved key."
-        hint={null}
-        error={key.failure}
-        onRetry={() => void connection.reload()}
-        onDismiss={null}
-      />
+        behind={{ kind: "thrown", cause: key.failure }}
+      >
+        <Failure.Retry onPress={() => void connection.reload()} />
+      </Failure>
     </View>
   );
 }
@@ -271,10 +270,7 @@ function KeyEditor({
       {spending.failure && (
         <Failure
           message={spending.error ?? "Couldn’t load spending."}
-          hint={null}
-          error={spending.failure}
-          onRetry={null}
-          onDismiss={null}
+          behind={{ kind: "thrown", cause: spending.failure }}
         />
       )}
       {replacement !== null && (
