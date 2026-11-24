@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import fc from "fast-check";
+import { assertBatch, unreached } from "../helpers/seed.mjs";
 import {
   connect,
   openChat,
@@ -848,8 +849,9 @@ test("nothing the person enters is lost or doubled, whatever happens", async () 
     },
   );
   // Runs again while a path is never reached, which is rare.
-  for (let batch = 0; batch < 5 && Object.values(REACHED).includes(0); batch++)
-    await fc.assert(property, { numRuns: 40 });
+  let batch = 0;
+  for (; batch < 5 && Object.values(REACHED).includes(0); batch++)
+    await assertBatch(property, 40, batch);
   for (const [path, count] of Object.entries(REACHED))
-    assert.ok(count > 0, `never reached: ${path}`);
+    assert.ok(count > 0, unreached(path, batch));
 });
