@@ -18,7 +18,7 @@ import {
 } from "./log.ts";
 import { openChat, refusal, step, type Command } from "./machine.ts";
 import { PersistentDraft, type DraftMessage } from "./PersistentDraft.ts";
-import type { TurnResult } from "./draft.ts";
+import { REFUSED, type SendOutcome, type TurnResult } from "./draft.ts";
 import type {
   ChatList,
   ChatRepository,
@@ -115,7 +115,7 @@ export class ChatWorkspace {
   private readonly retained = new Map<string, PersistentDraft>();
   // What each chat's message being sent is answered with, by chat: at most
   // one is sent and unsaved at a time.
-  private readonly sending = new Map<string, (result: TurnResult) => void>();
+  private readonly sending = new Map<string, (outcome: SendOutcome) => void>();
   private draftKey = 0;
   private chatsSeq = 0;
   private disposed = false;
@@ -193,9 +193,9 @@ export class ChatWorkspace {
       writeLog: (keep, entries, sent, model, now) =>
         store.writeLog(id, keep, entries, sent, model, now),
       onList: (list) => this.applyList(list),
-      onSaved: () => this.answer(id, "saved"),
+      onSaved: (_, draft) => this.answer(id, { kind: "saved", draft }),
       // The message never left the saved draft (see `PersistentDraft`).
-      onReturned: () => this.answer(id, "refused"),
+      onReturned: () => this.answer(id, REFUSED),
       now: this.options.now,
     });
     runtime.view.subscribe((view, previous) => {
@@ -206,10 +206,10 @@ export class ChatWorkspace {
     return runtime;
   }
 
-  private answer(chatId: string, result: TurnResult) {
+  private answer(chatId: string, outcome: SendOutcome) {
     const resolve = this.sending.get(chatId);
     this.sending.delete(chatId);
-    resolve?.(result);
+    resolve?.(outcome);
   }
 
   private refreshRunning() {
@@ -287,9 +287,9 @@ export class ChatWorkspace {
     return step(chat, command, this.options.now()).refused;
   }
 
-  private reject(issue: string): TurnResult {
+  private reject(issue: string): SendOutcome {
     this.publish({ error: { message: issue, cause: null } });
-    return "refused";
+    return REFUSED;
   }
   // Tells that something couldn't be done, with the error behind it.
   private failed(message: string, cause: Error) {
@@ -313,7 +313,7 @@ export class ChatWorkspace {
   // How a message chat `chatId` took is answered: "saved" once the write
   // of it commits, which takes it from the draft; "refused" when the chat
   // gives it back unsent. Until then the message is the draft's.
-  private answered(chatId: string): Promise<TurnResult> {
+  private answered(chatId: string): Promise<SendOutcome> {
     return new Promise((resolve) => this.sending.set(chatId, resolve));
   }
 
@@ -321,9 +321,9 @@ export class ChatWorkspace {
   send(): Promise<TurnResult> {
     return this.current.draft.send();
   }
-  private async dispatchMessage(message: DraftMessage): Promise<TurnResult> {
+  private async dispatchMessage(message: DraftMessage): Promise<SendOutcome> {
     // Disposed while its text was saved, it is the draft's still.
-    if (this.disposed) return "refused";
+    if (this.disposed) return REFUSED;
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
     const runtime = this.openRuntime;
     const { text, photos } = message;
@@ -387,7 +387,9 @@ export class ChatWorkspace {
   sendRecording(): Promise<TurnResult> {
     return this.current.draft.sendRecording();
   }
-  private async dispatchRecording(audio: AudioRef): Promise<TurnResult> {
+  private async dispatchRecording(audio: AudioRef): Promise<SendOutcome> {
+    // Disposed while the draft's text was saved, it is the draft's still.
+    if (this.disposed) return REFUSED;
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
     const runtime = this.openRuntime;
     const issue = this.sendIssue({
@@ -575,7 +577,7 @@ export class ChatWorkspace {
     for (const runtime of this.runtimes.values()) await runtime.dispose();
     this.runtimes.clear();
     // A message no write took is given back; it never left its draft.
-    for (const id of [...this.sending.keys()]) this.answer(id, "refused");
+    for (const id of [...this.sending.keys()]) this.answer(id, REFUSED);
     await this.flushDraft();
     this.current.draft.close();
     // A kept draft that still can't be saved is lost: nothing is left

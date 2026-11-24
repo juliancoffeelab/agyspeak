@@ -85,6 +85,8 @@ const REACHED = {
   // Edits made while a message of the draft is sent, which it refuses.
   "typing refused while a message is sent": 0,
   "a photo refused while a message is sent": 0,
+  "a photo removal refused while a message is sent": 0,
+  "a recording removal refused while a message is sent": 0,
   "a recording sent with photos in the draft": 0,
   "a text message discarded": 0,
   "a photo message discarded": 0,
@@ -161,8 +163,9 @@ const action = fc.oneof(
     }),
   },
   // Two long messages answered in a row: the second, with a photo or
-  // not, waits for room, may have text typed or a photo attached after it,
-  // which the draft refuses, and is stopped or has its compaction fail.
+  // not, waits for room, may have text typed, a photo attached or one
+  // removed after it, which the draft refuses, and is stopped or has its
+  // compaction fail.
   {
     weight: 4,
     arbitrary: fc.record({
@@ -192,9 +195,9 @@ const crowd = ({ photo, typed, end }) =>
     ...(photo ? ["attach"] : []),
     "type-long",
     "send",
-    ...(typed ? ["type", "attach"] : []),
+    ...(typed ? ["type", "attach", "detach"] : []),
     end,
-  ].map((t) => ({ t }));
+  ].map((t) => ({ t, pick: 0 }));
 
 const closeMidReply = ({ on }) =>
   [
@@ -206,6 +209,9 @@ const closeMidReply = ({ on }) =>
     "restart",
     "discard",
   ].map((t) => ({ t }));
+
+// What an edit the draft refuses while a message is sent from it returns.
+const REFUSED_SENDING = { ok: false, error: { kind: "sending" } };
 
 const settle = async () => {
   for (let turn = 0; turn < 40; turn++) await tick();
@@ -534,7 +540,8 @@ class Run {
           { data, thumbnail: "/9j/", width: 10, height: 10 },
         ]);
         if (sending) {
-          assert.equal(draft.getPhotos(), shown, "a photo is refused");
+          assert.deepEqual(added, REFUSED_SENDING, "a photo is refused");
+          assert.equal(draft.getPhotos(), shown, "a refused photo isn't shown");
           REACHED["a photo refused while a message is sent"]++;
         }
         // Past the draft's limit, or refused: never entered.
@@ -543,12 +550,18 @@ class Run {
       }
       case "detach": {
         const photos = draft.getPhotos();
-        if (!photos.length || draft.sending || draft.suspended) break;
+        if (!photos.length || draft.suspended) break;
         const photo = photos[next.pick % photos.length];
         const row = this.sqlite
           .prepare("SELECT data FROM media WHERE id = ?")
           .get(Number(photo.key));
-        if ((await draft.removePhoto(photo.key)).ok && row)
+        const sending = draft.sending;
+        const removed = await draft.removePhoto(photo.key);
+        if (sending) {
+          assert.deepEqual(removed, REFUSED_SENDING, "a removal is refused");
+          assert.equal(draft.getPhotos(), photos, "a refused removal");
+          REACHED["a photo removal refused while a message is sent"]++;
+        } else if (removed.ok && row)
           this.items.get(this.byData.get(row.data)).fate = "removed";
         break;
       }
@@ -570,11 +583,17 @@ class Run {
       case "drop-clip": {
         const recording = draft.getRecording();
         if (recording) {
-          if (draft.sending || draft.suspended) break;
+          if (draft.suspended) break;
           const row = this.sqlite
             .prepare("SELECT data FROM media WHERE id = ?")
             .get(Number(recording.key));
-          if ((await draft.removeRecording()).ok)
+          const sending = draft.sending;
+          const removed = await draft.removeRecording();
+          if (sending) {
+            assert.deepEqual(removed, REFUSED_SENDING, "a removal is refused");
+            assert.equal(draft.getRecording(), recording, "a refused removal");
+            REACHED["a recording removal refused while a message is sent"]++;
+          } else if (removed.ok)
             this.items.get(this.byData.get(row.data)).fate = "removed";
           break;
         }
@@ -743,6 +762,8 @@ class Run {
     for (const t of ["type-long", "send", "answer"]) await this.step({ t });
     await this.step({ t: "record", long: true });
     await this.step({ t: "send" });
+    // Removing the recording being sent is refused.
+    await this.step({ t: "drop-clip" });
     if (end === "restart") return await this.step({ t: "restart" });
     const chatId = this.openId;
     await this.step({ t: "switch", pick: this.chats().length });

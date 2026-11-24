@@ -71,6 +71,9 @@ export type Conversation = {
 // Results name the records they affect. `seq` orders results by when their
 // operation ran, so a caller can reject a read older than one it applied.
 export type ChatList = { seq: number; chats: ChatSummary[] };
+// What a write of a chat's log left: the list of chats, and the chat's
+// draft, both read in the write's transaction.
+export type WrittenLog = { list: ChatList; draft: DraftContents };
 export type NewChat = {
   id: string;
   selectedModel: string | null;
@@ -252,7 +255,7 @@ export class ChatRepository {
   // the app couldn't read back fails the write. The message `sent` from
   // the draft is taken from it: its text, unless it is a recording, and
   // its photos. A chat's first message titles it and fixes the model it was
-  // sent with, `model`.
+  // sent with, `model`. It resolves with what the draft holds after it.
   writeLog(
     chatId: string,
     keep: number,
@@ -260,7 +263,7 @@ export class ChatRepository {
     sent: UserEntry | null,
     model: string,
     now: number,
-  ): Promise<ChatList> {
+  ): Promise<WrittenLog> {
     return this.transaction(async (tx) => {
       const bodies = entries.map((entry, offset) => {
         const body = JSON.stringify(entry);
@@ -320,7 +323,10 @@ export class ChatRepository {
           now,
           chatId,
         );
-      return this.readList(tx);
+      return {
+        list: await this.readList(tx),
+        draft: await this.readDraftContents(tx, chatId),
+      };
     });
   }
 

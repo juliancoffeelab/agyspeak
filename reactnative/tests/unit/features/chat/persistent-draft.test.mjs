@@ -91,7 +91,7 @@ test("a send saves the message as the draft first, and the draft takes no edit u
     draft.edit("typed meanwhile");
     assert.equal(draft.value.text, "original edited");
     assert.equal(draft.unsaved, false);
-    finish("refused");
+    finish({ kind: "refused" });
     assert.equal(await sending, "refused");
     // Refused, it never left the draft, saved as shown.
     assert.equal(draft.sending, false);
