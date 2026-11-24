@@ -341,7 +341,7 @@ class Run {
       (request) => !request.settled && !request.signal.aborted,
     );
     if (!request) return null;
-    request.summary = request.messages.at(-1).text.startsWith(SUMMARY_ASKED);
+    request.summary = request.messages.at(-1).text.includes(SUMMARY_ASKED);
     return request;
   }
 
