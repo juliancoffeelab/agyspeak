@@ -41,7 +41,7 @@ import {
 } from "../../ui/Popover";
 import { useChatScope } from "./chatContext";
 import type { Usage } from "../../providers/openrouter/transport";
-import { notify } from "../../ui/notice";
+import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
 
 // The row under a message: reading it aloud and in which language, copying
@@ -142,11 +142,16 @@ export const MessageActions = memo(function MessageActions({
       setCopiedId(id);
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopiedId(null), 1800);
-    } catch {
-      notify(
-        reply ? "Couldn’t copy the response." : "Couldn’t copy the message.",
-        null,
-      );
+    } catch (cause) {
+      // Anything else thrown is a bug, and escapes.
+      if (!(cause instanceof Error)) throw cause;
+      showToast({
+        kind: "failure",
+        message: reply
+          ? "Couldn’t copy the response."
+          : "Couldn’t copy the message.",
+        cause,
+      });
     }
   }
 

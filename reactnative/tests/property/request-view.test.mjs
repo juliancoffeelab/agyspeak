@@ -188,9 +188,12 @@ async function harness(store, summary) {
       { headers: { "Content-Type": "text/event-stream" } },
     );
   };
+  // What the workspace told, for a failed assertion's message.
+  const told = [];
   const controller = await workspace({
     store,
     openAt: null,
+    tell: (shown) => told.push(shown),
     reply: async (messages, request, signal, onText) => {
       const last = messages.at(-1);
       if (last.role === "user" && last.text.includes(SUMMARY_ASKED))
@@ -213,7 +216,7 @@ async function harness(store, summary) {
       return completeReply(messages, request, signal, onText, fetcher);
     },
   });
-  return { controller, script, sent, bodies };
+  return { controller, told, script, sent, bodies };
 }
 
 // Resolves once the open chat is `phase` again, or fails after a while.
@@ -294,7 +297,7 @@ function assertShownIsSent(sentMessages, body) {
 async function check(scenario) {
   const { store, sqlite } = connect();
   await store.initialize();
-  const { controller, script, sent, bodies } = await harness(
+  const { controller, told, script, sent, bodies } = await harness(
     store,
     scenario.compactedTo,
   );
@@ -302,7 +305,7 @@ async function check(scenario) {
     for (const { turn, reply } of scenario.exchanges) {
       script.push(reply);
       const taken = await sendTurn(controller, turn);
-      assert.equal(taken, "saved", String(controller.state.getState().error));
+      assert.equal(taken, "saved", JSON.stringify(told.at(-1)));
       if (reply.failed) {
         await settled(controller, "failed");
         assert.equal(controller.command({ kind: "discard" }), null);
@@ -320,7 +323,7 @@ async function check(scenario) {
       text: `next ${scenario.next}`,
       photos: [],
     });
-    assert.equal(taken, "saved", String(controller.state.getState().error));
+    assert.equal(taken, "saved", JSON.stringify(told.at(-1)));
     await settled(controller, "ready");
     assert.equal(sent.length, 1);
     if (scenario.exchanges.at(-1).reply.failed) inARow++;

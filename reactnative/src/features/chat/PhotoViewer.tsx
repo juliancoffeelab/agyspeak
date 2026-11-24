@@ -10,7 +10,7 @@ import {
   type GestureResponderEvent,
 } from "react-native";
 import X from "lucide-react-native/icons/x";
-import { Failure } from "../../ui/Failure";
+import { Failure } from "../../ui/notice/Failure";
 import { StatusBar } from "expo-status-bar";
 import { Overlay } from "../../ui/Overlay";
 import { Screen } from "../../ui/Screen";
@@ -59,11 +59,10 @@ export function PhotoViewer({
                 <FixedColorsContext value={PALETTES.dark}>
                   <Failure
                     message="Couldn’t load this photo."
-                    hint={null}
-                    error={photo.error}
-                    onRetry={() => void photo.refetch()}
-                    onDismiss={null}
-                  />
+                    behind={{ kind: "thrown", cause: photo.error }}
+                  >
+                    <Failure.Retry onPress={() => void photo.refetch()} />
+                  </Failure>
                 </FixedColorsContext>
               </View>
             )}

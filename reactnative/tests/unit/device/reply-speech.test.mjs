@@ -12,7 +12,7 @@ function readAloud(device, onError, defaultLanguage) {
   const responses = createResponseSpeech({
     speech: device,
     defaultLanguage,
-    onError,
+    refused: onError,
   });
   return {
     toggle: responses.toggle,
@@ -49,7 +49,8 @@ function setup(stop = async () => {}, options = {}) {
       audio,
       stop: playback.stop,
       speak: playback.speak,
-      onError,
+      refused: onError,
+      failed: onError,
     }),
     onError,
     defaultLanguage,
@@ -189,7 +190,8 @@ test("stopping during cold voice initialization cannot enqueue an utterance late
       prepare: () => preparation,
       stop: async () => {},
       speak: (text) => spoken.push(text),
-      onError: () => {},
+      refused: () => {},
+      failed: () => {},
     }),
     () => {},
     () => null,
@@ -267,7 +269,8 @@ test("changing language cancels pending initialization and never starts the old 
       stop: async () => {},
       prepare: () => preparation,
       speak: (text, callbacks, selection) => spoken.push(selection),
-      onError: () => {},
+      refused: () => {},
+      failed: () => {},
     }),
     () => {},
     () => null,
@@ -410,7 +413,8 @@ test("session sends complete cleaned prose through one engine call", async () =>
           finish = resolve;
         });
       },
-      onError: () => assert.fail("Unexpected speech error"),
+      refused: () => assert.fail("Unexpected speech refusal"),
+      failed: () => assert.fail("Unexpected speech failure"),
     }),
     () => {},
     () => null,

@@ -17,7 +17,7 @@ import {
   availableSpeechLanguages,
   createSpeechLanguageSearch,
 } from "../device/speech/language";
-import { Failure } from "./Failure";
+import { Failure } from "./notice/Failure";
 import { Overlay } from "./Overlay";
 import { useColors } from "./theme";
 
@@ -103,11 +103,10 @@ export function SpeechLanguagePicker({
         {voices.isError && (
           <Failure
             message="Couldn’t load voices."
-            hint={null}
-            error={voices.error}
-            onRetry={() => void voices.refetch()}
-            onDismiss={null}
-          />
+            behind={{ kind: "thrown", cause: voices.error }}
+          >
+            <Failure.Retry onPress={() => void voices.refetch()} />
+          </Failure>
         )}
         <FlatList
           keyboardShouldPersistTaps="handled"

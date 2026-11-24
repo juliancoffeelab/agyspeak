@@ -164,7 +164,7 @@ export default defineConfig([
               name: "react-native",
               importNames: ["Alert"],
               message:
-                "Tell the person with notify (src/ui/notice.ts): a stock alert is a separate window and takes focus from the keyboard.",
+                "Tell the person with notify (src/ui/notice/ConfirmDialog.tsx): a stock alert is a separate window and takes focus from the keyboard.",
             },
             {
               name: "react-native-safe-area-context",

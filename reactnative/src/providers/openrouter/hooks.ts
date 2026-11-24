@@ -13,11 +13,14 @@ export function useModelCatalog() {
   return {
     models: query.data ?? [],
     loading: query.isFetching,
-    error: query.isError
-      ? "Couldn’t refresh models. Tap refresh to retry."
-      : null,
-    // The original failure, for its details.
-    failure: query.error,
+    // Why the catalog couldn't be read, with the original error.
+    failure:
+      query.error === null
+        ? null
+        : {
+            message: "Couldn’t refresh models. Tap refresh to retry.",
+            cause: query.error,
+          },
     refresh: () => {
       void query.refetch();
     },

@@ -2,7 +2,7 @@ import { createContext, use, useMemo, type ReactNode } from "react";
 import type { Startup } from "./useResources";
 import { ChatScopeProvider } from "../features/chat/chatContext";
 import { SettingsScopeProvider } from "../features/settings/settingsContext";
-import { Failure } from "../ui/Failure";
+import { Failure } from "../ui/notice/Failure";
 import { TokenizerLoadError } from "../features/chat/runtime/compaction";
 
 const StartupContext = createContext<{
@@ -70,7 +70,7 @@ function StartupFailure({
   error,
   onRetry,
 }: {
-  error: unknown;
+  error: Error;
   onRetry: () => void;
 }) {
   // A part of the app that didn't load says so; it isn't the user's data.
@@ -80,14 +80,14 @@ function StartupFailure({
       message={
         code ? "Couldn’t load part of the app." : "Couldn’t open your data."
       }
-      hint={
-        code
+      behind={{ kind: "thrown", cause: error }}
+    >
+      <Failure.Hint>
+        {code
           ? "The part that measures messages didn’t load. Your data is untouched."
-          : "Saved settings or chat history couldn’t be opened. Your data is kept."
-      }
-      error={error}
-      onRetry={onRetry}
-      onDismiss={null}
-    />
+          : "Saved settings or chat history couldn’t be opened. Your data is kept."}
+      </Failure.Hint>
+      <Failure.Retry onPress={onRetry} />
+    </Failure>
   );
 }

@@ -26,7 +26,8 @@ import type {
   PhotoAttachment,
   PhotoReference,
 } from "./storage/contracts";
-import { notify } from "../../ui/notice";
+import { notify } from "../../ui/notice/ConfirmDialog";
+import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
 import { useStore } from "zustand";
 import {
@@ -86,7 +87,7 @@ function Composer({
       onSendText={() => commands.send().then(sent)}
       onStopReply={() => {
         const refused = commands.command({ kind: "stop" });
-        if (refused) notify("Couldn’t stop", refused);
+        if (refused) showToast({ kind: "note", text: refused });
       }}
       onStageRecording={(audio) => commands.stageRecording(audio)}
       onSendRecording={() => commands.sendRecording().then(sent)}
@@ -283,8 +284,8 @@ function DraftComposer({
     }
   }
 
-  function explain(message: string) {
-    notify("Input unavailable", message);
+  function explain(reason: string) {
+    notify({ title: "Input unavailable", reason });
   }
 
   const capture = recording.state;
@@ -315,7 +316,10 @@ function DraftComposer({
     }
     if (source === "audio") {
       if (images.photos.length) {
-        explain("Send or remove your photos before attaching audio.");
+        showToast({
+          kind: "note",
+          text: "Send or remove your photos before attaching audio.",
+        });
         return;
       }
       if (await recording.attach()) await sendRecording();

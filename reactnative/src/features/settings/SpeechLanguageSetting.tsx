@@ -5,7 +5,7 @@ import { speechLanguageLabel } from "../../device/speech/language";
 import type { PreferencesOwner } from "../../preferences/preferences";
 import { settingsStyles as styles } from "../../ui/settingsStyles";
 import { SpeechLanguagePicker } from "../../ui/SpeechLanguagePicker";
-import { notify } from "../../ui/notice";
+import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
 
 // The read-aloud language for responses without their own choice.
@@ -36,8 +36,14 @@ export function SpeechLanguageSetting({
           selected={language}
           unsetLabel="Device default"
           onSelect={(code) => {
-            preferences.saveSpeechLanguage(code).catch(() => {
-              notify("Couldn’t save the read-aloud language.", null);
+            preferences.saveSpeechLanguage(code).catch((cause: unknown) => {
+              // Anything else thrown is a bug, and escapes.
+              if (!(cause instanceof Error)) throw cause;
+              showToast({
+                kind: "failure",
+                message: "Couldn’t save the read-aloud language.",
+                cause,
+              });
             });
           }}
           onClose={() => setChoosing(false)}

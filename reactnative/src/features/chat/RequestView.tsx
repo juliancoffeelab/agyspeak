@@ -23,8 +23,8 @@ import {
   type ShownPart,
 } from "./runtime/requestView";
 import type { ProviderMessage } from "../../providers/openrouter/transport";
-import { Failure } from "../../ui/Failure";
-import { notify } from "../../ui/notice";
+import { Failure } from "../../ui/notice/Failure";
+import { showToast } from "../../ui/notice/Toast";
 import { Overlay } from "../../ui/Overlay";
 import { Screen } from "../../ui/Screen";
 import { useColors } from "../../ui/theme";
@@ -72,7 +72,15 @@ export function RequestView({
               if (messages === null) return;
               void Clipboard.setStringAsync(requestTranscript(messages)).then(
                 () => setCopied(true),
-                () => notify("Couldn’t copy the messages.", null),
+                (cause: unknown) => {
+                  // Anything else thrown is a bug, and escapes.
+                  if (!(cause instanceof Error)) throw cause;
+                  showToast({
+                    kind: "failure",
+                    message: "Couldn’t copy the messages.",
+                    cause,
+                  });
+                },
               );
             }}
             style={[styles.icon, { opacity: messages === null ? 0.35 : 1 }]}
@@ -88,11 +96,10 @@ export function RequestView({
           <View style={styles.list}>
             <Failure
               message="Couldn’t read these messages."
-              hint={null}
-              error={request.error}
-              onRetry={() => void request.refetch()}
-              onDismiss={null}
-            />
+              behind={{ kind: "thrown", cause: request.error }}
+            >
+              <Failure.Retry onPress={() => void request.refetch()} />
+            </Failure>
           </View>
         ) : messages === null ? (
           <View style={styles.center}>

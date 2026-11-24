@@ -8,7 +8,10 @@ type SpeechPort = {
   prepare: (language: SpeechLanguage | null) => Promise<SpeechSelection>;
   stop: () => Promise<void>;
   speak: (prose: string, selection: SpeechSelection) => Promise<SpeechOutcome>;
-  onError: (message: string) => void;
+  // Reading aloud was refused, as when no voice speaks the language.
+  refused: (reason: string) => void;
+  // Reading aloud or stopping it failed, with the error behind it.
+  failed: (message: string, cause: Error) => void;
   // Recording holds the audio arbiter; speech never starts while it does.
   audio: AudioArbiter;
 };
@@ -77,9 +80,11 @@ export class SpeechSession {
     try {
       await this.silence();
       return true;
-    } catch {
+    } catch (cause) {
+      // Anything else thrown is a bug, and escapes.
+      if (!(cause instanceof Error)) throw cause;
       if (generation === this.generation)
-        this.port.onError("Couldn’t stop speech. Try again.");
+        this.port.failed("Couldn’t stop speech. Try again.", cause);
       return false;
     }
   }
@@ -104,11 +109,15 @@ export class SpeechSession {
     } catch (cause) {
       if (generation !== this.generation) return;
       finish();
-      this.port.onError(
-        cause instanceof SpeechUnavailableError
-          ? cause.message
-          : "Couldn’t read aloud. Check that a text-to-speech voice is installed on your device.",
-      );
+      if (cause instanceof SpeechUnavailableError)
+        this.port.refused(cause.message);
+      else if (cause instanceof Error)
+        this.port.failed(
+          "Couldn’t read aloud. Check that a text-to-speech voice is installed on your device.",
+          cause,
+        );
+      // Anything else thrown is a bug, and escapes.
+      else throw cause;
     }
   }
 }

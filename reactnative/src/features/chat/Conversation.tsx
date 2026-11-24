@@ -40,11 +40,10 @@ import {
 import type { StreamingText } from "./runtime/StreamingText";
 import type { PhotoReference } from "./storage/contracts";
 import { useDockedList } from "../../ui/Screen";
-import { notify } from "../../ui/notice";
 import { useColors } from "../../ui/theme";
 import { screenStyles } from "../../ui/screenStyles";
-import { ConfirmDialog } from "../../ui/ConfirmDialog";
-import { Failure } from "../../ui/Failure";
+import { ConfirmDialog, notify } from "../../ui/notice/ConfirmDialog";
+import { Failure, type Behind } from "../../ui/notice/Failure";
 
 // One row of the conversation: an entry of the log, or what the chat's
 // phase adds after it (the message waiting for room, the reply being
@@ -68,7 +67,7 @@ type Row =
     }
   | { kind: "marker"; key: string; mark: CompactionMark }
   | { kind: "failed"; key: string; fault: Fault | null }
-  | { kind: "unsaved"; key: string; cause: unknown };
+  | { kind: "unsaved"; key: string; cause: Error };
 
 // A part being written, as it shows before its entry is made.
 const WRITING_PART: ReplyEntry = {
@@ -195,9 +194,9 @@ function conversationRows(
       mark: {
         status: "failed",
         message: phase.blocked?.reason ?? COMPACTION_FAILED,
-        error: phase.blocked
-          ? refusalError(phase.blocked)
-          : faultError(phase.fault),
+        behind: phase.blocked
+          ? refusedBehind(phase.blocked)
+          : faultBehind(phase.fault),
         // The same request would fail the same way.
         onCompact: phase.blocked === null ? compact : null,
       },
@@ -210,24 +209,16 @@ function conversationRows(
   return rows;
 }
 
-// A fault as a failure's details: the error thrown, or the refusal's.
-const faultError = (fault: Fault): unknown =>
-  fault.kind === "thrown" ? fault.cause : refusalError(fault.refusal);
-
-// A refusal as a failure's details: its reason, then each fact it was
-// decided from on a line of its own. Nothing was thrown, so it has no stack.
-function refusalError(refusal: Refusal): Error {
-  const error = new Error(
-    [
-      refusal.reason,
-      ...Object.entries(refusal.facts).map(
-        ([name, value]) => `${name}: ${value}`,
-      ),
-    ].join("\n"),
-  );
-  error.stack = undefined;
-  return error;
-}
+// What is behind a fault: the error thrown, or the refusal.
+const faultBehind = (fault: Fault): Behind =>
+  fault.kind === "thrown"
+    ? { kind: "thrown", cause: fault.cause }
+    : refusedBehind(fault.refusal);
+const refusedBehind = (refusal: Refusal): Behind => ({
+  kind: "refused",
+  reason: refusal.reason,
+  facts: refusal.facts,
+});
 
 // The log's entries, rows of what the chat's phase adds, and what can be
 // done with its latest reply, for the open chat.
@@ -281,7 +272,7 @@ export function Conversation({
   // now: told when it is pressed.
   function run(kind: keyof typeof TITLES) {
     const refused = commands.command({ kind });
-    if (refused) notify(TITLES[kind], refused);
+    if (refused) notify({ title: TITLES[kind], reason: refused });
   }
   function action(
     kind: "retry" | "continue" | "discard",
@@ -292,7 +283,8 @@ export function Conversation({
       kind,
       issue,
       disabled: busy || recording,
-      onPress: () => (issue ? notify(TITLES[kind], issue) : onPress()),
+      onPress: () =>
+        issue ? notify({ title: TITLES[kind], reason: issue }) : onPress(),
     };
   }
   // The finished reply awaiting confirmation that a new one may replace it.
@@ -375,11 +367,10 @@ export function Conversation({
             return (
               <Failure
                 message={UNSAVED}
-                hint={null}
-                error={item.cause}
-                onRetry={() => run("save-again")}
-                onDismiss={null}
-              />
+                behind={{ kind: "thrown", cause: item.cause }}
+              >
+                <Failure.Retry onPress={() => run("save-again")} />
+              </Failure>
             );
           if (item.kind === "failed" && item.fault !== null) {
             const retry = action("retry", () => run("retry"));
@@ -390,11 +381,11 @@ export function Conversation({
             return (
               <Failure
                 message={faultReason(item.fault)}
-                hint={null}
-                error={faultError(item.fault)}
-                onRetry={press(retry)}
-                onDismiss={press(discard)}
-              />
+                behind={faultBehind(item.fault)}
+              >
+                <Failure.Retry onPress={press(retry)} />
+                <Failure.Discard onPress={press(discard)} />
+              </Failure>
             );
           }
           if (item.kind === "failed")
