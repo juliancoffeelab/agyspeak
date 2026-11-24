@@ -61,11 +61,10 @@ export function cleanBreak(text: string, from: number): number {
     while (before > 0 && blank(all[before])) before--;
     const heading = open[before] === null && HEADING.test(all[before]);
     if (!heading) lineEnd ??= at;
-    if (open[index] !== null || !blank(all[index - 1])) continue;
-    if (!heading) return at;
-    // A heading stays with its block: the cut moves before it.
-    if (before > 0 && starts[before] >= earliest && blank(all[before - 1]))
-      return starts[before];
+    // A heading stays with its block, and a run of headings with the block
+    // they head: the cut is before the run, a break the look-back reaches
+    // further on.
+    if (open[index] === null && blank(all[index - 1]) && !heading) return at;
   }
   return lineEnd ?? text.length;
 }
