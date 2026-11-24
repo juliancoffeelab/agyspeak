@@ -28,11 +28,7 @@ export function PhotoViewer({
   onClose: () => void;
 }) {
   const photo = useQuery({
-    queryKey: [
-      "photo",
-      reference.draft ? reference.id : reference.key,
-      reference.draft,
-    ],
+    queryKey: ["photo", reference.key],
     queryFn: () => load(reference),
     staleTime: Infinity,
     gcTime: 0,

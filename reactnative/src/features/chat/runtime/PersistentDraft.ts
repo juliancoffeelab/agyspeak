@@ -26,7 +26,7 @@ type PhotoStorage = {
   initial: PhotoAttachment[];
   read: () => Promise<PhotoInput[]>;
   add: (photos: PhotoInput[]) => Promise<PhotoAttachment[]>;
-  remove: (id: number) => Promise<PhotoAttachment[]>;
+  remove: (key: string) => Promise<PhotoAttachment[]>;
   // The draft's photos as saved.
   list: () => Promise<PhotoAttachment[]>;
 };
@@ -159,9 +159,9 @@ export class PersistentDraft {
     if (this.closed || this.suspended || this.submitting) return;
     this.showPhotos(await this.photoStorage.add(photos));
   }
-  async removePhoto(id: number) {
+  async removePhoto(key: string) {
     if (this.closed || this.suspended || this.submitting) return;
-    this.showPhotos(await this.photoStorage.remove(id));
+    this.showPhotos(await this.photoStorage.remove(key));
   }
   private showPhotos(saved: PhotoAttachment[]) {
     if (this.closed) return;

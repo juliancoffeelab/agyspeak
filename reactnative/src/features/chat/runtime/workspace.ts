@@ -54,7 +54,6 @@ const PHOTOS_UNREAD =
   "Couldn’t read the photos of the message you were typing. They are still saved with it.";
 const RECORDING_UNSHOWN =
   "Couldn’t show the recording given back to the message you were typing. It is still saved with it.";
-const PHOTOS_UNSAVED = "Couldn’t save the photos for the message.";
 const RECORDING_UNSAVED = "Couldn’t save the recording.";
 const KEPT_DRAFT_UNSAVED =
   "Couldn’t save the message you were typing in that chat. Leaving the app will lose it.";
@@ -98,6 +97,14 @@ export type WorkspaceOptions = {
   models: ModelInfo;
   now: () => number;
 };
+
+// A draft's photo as a message sending it names it.
+const messagePhoto = (photo: PhotoAttachment): PhotoRef => ({
+  key: photo.key,
+  width: photo.width,
+  height: photo.height,
+  encodedLength: photo.encodedLength,
+});
 
 const RUNNING = ["making-room", "writing", "compacting", "continuing"];
 const errorText = (cause: unknown) =>
@@ -277,12 +284,7 @@ export class ChatWorkspace {
         ? {
             kind: "send",
             text: message.text.trim(),
-            photos: message.photos.map((photo) => ({
-              key: String(photo.id),
-              width: photo.width,
-              height: photo.height,
-              encodedLength: photo.encodedLength,
-            })),
+            photos: message.photos.map(messagePhoto),
           }
         : {
             kind: "send-recording",
@@ -340,28 +342,16 @@ export class ChatWorkspace {
     } catch (cause) {
       return this.reject(errorText(cause));
     }
-    const issue = this.sendIssue({
-      kind: "text",
-      text,
-      photos: draft.getPhotos(),
-    });
+    const listed = draft.getPhotos();
+    const issue = this.sendIssue({ kind: "text", text, photos: listed });
     if (issue) return this.reject(issue);
-    let refs: PhotoRef[] = [];
-    if (photos.length) {
-      const staged = await captureAsync([Error], () =>
-        this.options.store.stagePhotoDraft(chatId),
-      );
-      if (!staged.ok) {
-        this.failed(PHOTOS_UNSAVED, staged.error);
-        return "refused";
-      }
-      refs = staged.value.photos;
-      runtime.addThumbnails(staged.value.thumbnails);
-    }
+    runtime.addThumbnails(
+      Object.fromEntries(listed.map((photo) => [photo.key, photo.thumbnail])),
+    );
     const refused = runtime.dispatch({
       kind: "send",
       text: text.trim(),
-      photos: refs,
+      photos: listed.map(messagePhoto),
     });
     if (refused) return this.reject(refused);
     if (photos.length) draft.consumePhotos();

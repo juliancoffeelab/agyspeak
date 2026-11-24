@@ -156,7 +156,7 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
     photos,
     picking,
     pick,
-    remove: (id: number) => draft.removePhoto(id),
+    remove: (key: string) => draft.removePhoto(key),
     read: () => draft.readPhotos(),
     isActive: () => activeRef.current,
   };

@@ -378,11 +378,9 @@ class Run {
       .all())
       tokens(row.text, `draft:${row.chat_key}`);
     for (const row of this.sqlite
-      .prepare("SELECT chat_key, data FROM draft_photos")
-      .all()) {
-      const mark = this.byData.get(row.data);
-      if (mark) at(mark, `draft:${row.chat_key}`);
-    }
+      .prepare("SELECT chat_key, media_id FROM draft_photos")
+      .all())
+      media(row.media_id, `draft:${row.chat_key}`);
     for (const row of this.sqlite
       .prepare("SELECT chat_key, media_id FROM draft_recordings")
       .all())
@@ -412,11 +410,13 @@ class Run {
     // The open draft shows the photos it has saved.
     if (!sendingText(this.draft))
       assert.deepEqual(
-        this.draft.getPhotos().map((photo) => photo.id),
+        this.draft.getPhotos().map((photo) => photo.key),
         this.sqlite
-          .prepare("SELECT id FROM draft_photos WHERE chat_key = ? ORDER BY id")
+          .prepare(
+            "SELECT media_id FROM draft_photos WHERE chat_key = ? ORDER BY media_id",
+          )
           .all(this.draft.chatId)
-          .map((row) => row.id),
+          .map((row) => String(row.media_id)),
         `${when}: the draft shows its saved photos`,
       );
     // And the recording it has saved, sent or not.
@@ -562,9 +562,9 @@ class Run {
         if (!photos.length || draft.sending || draft.suspended) break;
         const photo = photos[next.pick % photos.length];
         const row = this.sqlite
-          .prepare("SELECT data FROM draft_photos WHERE id = ?")
-          .get(photo.id);
-        await draft.removePhoto(photo.id);
+          .prepare("SELECT data FROM media WHERE id = ?")
+          .get(Number(photo.key));
+        await draft.removePhoto(photo.key);
         if (row) this.items.get(this.byData.get(row.data)).fate = "removed";
         break;
       }
