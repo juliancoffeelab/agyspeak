@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import fc from "fast-check";
+import { assertBatch, unreached } from "../helpers/seed.mjs";
 import {
   connect,
   openChat,
@@ -88,6 +89,11 @@ const REACHED = {
   "closed on a continuation": 0,
   "composer unmounted while a recording's send waits, then given back": 0,
   "app closed in that window, reopened": 0,
+  // After a send's turn ended: the draft's save failed, or its photos or
+  // recording couldn't be read after a refusal.
+  "draft unsaved after a send": 0,
+  "photos unread after a refusal": 0,
+  "recording unread after a refusal": 0,
 };
 
 const action = fc.oneof(
@@ -111,7 +117,8 @@ const action = fc.oneof(
   { weight: 8, arbitrary: fc.constant({ t: "send" }) },
   { weight: 3, arbitrary: fc.constant({ t: "stop" }) },
   { weight: 3, arbitrary: fc.constant({ t: "discard" }) },
-  // A message sent, its reply failed and discarded straight away.
+  // A message sent in a new chat (see `fresh`), its reply failed and
+  // discarded straight away.
   {
     weight: 2,
     arbitrary: fc.record({
@@ -125,6 +132,16 @@ const action = fc.oneof(
   { weight: 8, arbitrary: fc.constant({ t: "answer" }) },
   { weight: 5, arbitrary: fc.constant({ t: "fail" }) },
   { weight: 1, arbitrary: fc.constant({ t: "disk-full" }) },
+  // In a new chat (see `fresh`), the disk fills and a message is sent.
+  { weight: 1, arbitrary: fc.constant({ t: "write-fails" }) },
+  // In a new chat (see `fresh`), storage fails as a send's turn ends.
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      t: fc.constant("fails-after"),
+      fault: fc.constantFrom("flush", "list", "recording"),
+    }),
+  },
   { weight: 2, arbitrary: fc.constant({ t: "save-again" }) },
   {
     weight: 2,
@@ -135,6 +152,7 @@ const action = fc.oneof(
     arbitrary: fc.record({ t: fc.constant("delete"), pick: fc.nat() }),
   },
   { weight: 1, arbitrary: fc.constant({ t: "restart" }) },
+  // The sequences below each run in a new chat too.
   // A message sent, retried or answered cut at the cut line, the app
   // closed while its reply is written, and the reply discarded.
   {
@@ -154,6 +172,17 @@ const action = fc.oneof(
       photo: fc.boolean(),
       typed: fc.boolean(),
       end: fc.constantFrom("stop", "fail"),
+    }),
+  },
+  // A long message answered and a long recording sent after it, which
+  // waits for room; its composer goes before it is given back: another
+  // chat opens and the compaction fails, or the chat opens again and is
+  // stopped, or the app closes.
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      t: fc.constant("away"),
+      end: fc.constantFrom("fail", "stop", "restart"),
     }),
   },
 );
@@ -196,6 +225,11 @@ class Run {
     this.marks = 0;
     this.byData = new Map();
     this.full = false;
+    // The draft's text can't be saved, or its photos or recording read
+    // once.
+    this.draftFull = false;
+    this.listFails = false;
+    this.recordingFails = false;
     // The composer's pending sends, by chat: what each message carried.
     this.pending = new Map();
     // The chats whose last message was retried since it was sent.
@@ -212,6 +246,23 @@ class Run {
         return Promise.reject(new Error("disk full"));
       }
       return write(...args);
+    };
+    const saveDraft = store.saveDraft.bind(store);
+    store.saveDraft = (...args) =>
+      this.draftFull
+        ? Promise.reject(new Error("disk full"))
+        : saveDraft(...args);
+    const readPhotoDraft = store.readPhotoDraft.bind(store);
+    store.readPhotoDraft = (...args) => {
+      if (!this.listFails) return readPhotoDraft(...args);
+      this.listFails = false;
+      return Promise.reject(new Error("unreadable"));
+    };
+    const readRecordingDraft = store.readRecordingDraft.bind(store);
+    store.readRecordingDraft = (...args) => {
+      if (!this.recordingFails) return readRecordingDraft(...args);
+      this.recordingFails = false;
+      return Promise.reject(new Error("unreadable"));
     };
     const port = replies();
     this.store = store;
@@ -608,7 +659,12 @@ class Run {
         if (opened) this.compose();
         break;
       }
+      case "write-fails":
+        await this.fresh();
+        for (const t of ["disk-full", "type", "send"]) await this.step({ t });
+        break;
       case "give-up":
+        await this.fresh();
         for (const part of [
           next.with === "recording"
             ? { t: "record", long: false }
@@ -620,10 +676,18 @@ class Run {
           await this.step(part);
         break;
       case "crowd":
+        await this.fresh();
         for (const part of crowd(next)) await this.step(part);
         break;
       case "close-mid-reply":
+        await this.fresh();
         for (const part of closeMidReply(next)) await this.step(part);
+        break;
+      case "away":
+        await this.away(next);
+        break;
+      case "fails-after":
+        await this.failsAfter(next);
         break;
       case "restart":
         REACHED["a restart"]++;
@@ -637,6 +701,119 @@ class Run {
   async step(part) {
     await this.act(part);
     await this.check(`within: ${part.t}`);
+  }
+
+  // The disk has room again, a new chat opens, and what other chats wait
+  // for is answered, so the answers and failures of a sequence after it
+  // are that chat's. The new chat may be one whose message failed to be
+  // written: it is saved again, its draft no longer sending.
+  async fresh() {
+    if (this.full) await this.step({ t: "save-again" });
+    await this.step({ t: "switch", pick: this.chats().length });
+    if (openChat(this.controller).phase.kind === "unsaved")
+      await this.step({ t: "save-again" });
+    for (let turn = 0; turn < 100 && this.waiting(); turn++)
+      await this.step({ t: "answer" });
+  }
+
+  async away({ end }) {
+    await this.fresh();
+    for (const t of ["type-long", "send", "answer"]) await this.step({ t });
+    await this.step({ t: "record", long: true });
+    await this.step({ t: "send" });
+    if (end === "restart") return await this.step({ t: "restart" });
+    const chatId = this.openId;
+    await this.step({ t: "switch", pick: this.chats().length });
+    if (end === "stop")
+      await this.step({ t: "switch", pick: this.chats().indexOf(chatId) });
+    await this.step({ t: end });
+  }
+
+  // A message sent as the composer sends one; as its turn ends, something
+  // is typed and storage fails: the draft's save for "flush", or the read
+  // of its photos for "list", whose message is refused while the chat's
+  // first reply is written. The result still comes, the failure is told,
+  // and once the disk is back nothing is lost. The draft is emptied first,
+  // so what is sent is no longer than the sequence means.
+  async failsAfter({ fault }) {
+    await this.fresh();
+    assert.ok(!this.draft.sending);
+    await this.step({ t: "clear" });
+    for (let left = this.draft.getPhotos().length; left > 0; left--)
+      await this.step({ t: "detach", pick: 0 });
+    if (fault === "recording") return await this.recordingFailsAfter();
+    await this.step({ t: "type" });
+    if (fault === "list")
+      for (const t of ["send", "attach", "type"]) await this.step({ t });
+    const draft = this.draft;
+    const chatId = this.openId;
+    const photos = draft.getPhotos().length > 0;
+    const inputs = photos ? await draft.readPhotos() : [];
+    this.pending.set(chatId, { text: true, photos });
+    this.retried.delete(chatId);
+    const result = await draft.submit(
+      async (text) => {
+        const result = await this.controller.send(text, inputs);
+        await this.act({ t: "type" });
+        if (fault === "flush") this.draftFull = true;
+        else this.listFails = true;
+        return result;
+      },
+      () => {},
+      photos,
+    );
+    this.pending.delete(chatId);
+    assert.equal(result, fault === "flush" ? "saved" : "refused");
+    assert.match(
+      this.controller.state.getState().error ?? "",
+      /^Couldn’t save the message you were typing\./,
+    );
+    assert.equal(this.listFails, false);
+    REACHED[
+      fault === "flush"
+        ? "draft unsaved after a send"
+        : "photos unread after a refusal"
+    ]++;
+    this.draftFull = false;
+    await this.check("storage failed after a send, then came back");
+  }
+
+  // A long recording saved as the draft's waits for room to be made after
+  // a long exchange, and Stop gives it back; the draft's recording can't
+  // be read after: the one shown stays, which is the one saved, and the
+  // failure is told.
+  async recordingFailsAfter() {
+    for (const t of ["type-long", "send", "answer"]) await this.step({ t });
+    await this.step({ t: "record", long: true });
+    const draft = this.draft;
+    const staged = await this.session.send((clip) =>
+      this.controller.stageRecording({
+        data: this.clips.get(clip.uri),
+        format: clip.format,
+        durationMillis: clip.durationMillis,
+      }),
+    );
+    assert.ok(staged);
+    const recording = draft.getRecording();
+    assert.notEqual(recording, null);
+    const chatId = this.openId;
+    this.pending.set(chatId, { text: false, photos: false, recording: true });
+    const sent = this.controller.sendRecording();
+    await settle();
+    assert.equal(openChat(this.controller).phase.kind, "making-room");
+    this.recordingFails = true;
+    await this.act({ t: "stop" });
+    const result = await sent;
+    this.pending.delete(chatId);
+    assert.equal(result, "refused");
+    assert.equal(this.recordingFails, false);
+    assert.equal(draft.getRecording(), recording);
+    assert.match(
+      this.controller.state.getState().error ?? "",
+      /^Couldn’t save the message you were typing\./,
+    );
+    REACHED["recording unread after a refusal"]++;
+    await this.check("a recording unread after a refusal, then read");
   }
 
   chats() {
@@ -666,6 +843,9 @@ class Run {
     await this.controller.dispose();
     this.sqlite.close();
     this.full = false;
+    this.draftFull = false;
+    this.listFails = false;
+    this.recordingFails = false;
     this.pending.clear();
     this.retried.clear();
     await this.start(openAt);
@@ -726,8 +906,9 @@ test("nothing the person enters is lost or doubled, whatever happens", async () 
     },
   );
   // Runs again while a path is never reached, which is rare.
-  for (let batch = 0; batch < 5 && Object.values(REACHED).includes(0); batch++)
-    await fc.assert(property, { numRuns: 40 });
+  let batch = 0;
+  for (; batch < 5 && Object.values(REACHED).includes(0); batch++)
+    await assertBatch(property, 40, batch);
   for (const [path, count] of Object.entries(REACHED))
-    assert.ok(count > 0, `never reached: ${path}`);
+    assert.ok(count > 0, unreached(path, batch));
 });

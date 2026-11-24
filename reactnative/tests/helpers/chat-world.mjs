@@ -48,6 +48,7 @@ const {
   MODEL_IN_USE,
   NOT_COMPACTED,
   NOTHING_RUNNING,
+  NOTHING_TO_RETRY,
   ONLY_FAILED,
   WRITING,
 } = machineTests;
@@ -595,6 +596,15 @@ export class World {
       if (!COMMANDS[before.phase.kind].includes(event.kind))
         assert.notEqual(reason, null);
     }
+    // A ready chat retries its last reply, and has none to retry once that
+    // reply is discarded.
+    if (chat.phase.kind === "ready") {
+      const last = chat.log.at(-1);
+      if (last?.kind === "user")
+        assert.equal(refusal(chat, "retry"), NOTHING_TO_RETRY);
+      if (last?.kind === "reply" && last.status === "complete")
+        assert.equal(refusal(chat, "retry"), null);
+    }
     // A message is refused for the room only when compacting can't make it.
     if (refused === NO_ROOM && event.kind.startsWith("send"))
       assert.equal(
@@ -1094,6 +1104,54 @@ export class World {
         }
         return this.close(action.landed);
       }
+      // A reply cut on the smallest window and the app closed before any
+      // pass: it opens and goes on by hand, and the app closes again while
+      // that makes room.
+      case "close-twice":
+        this.settle();
+        this.act({
+          t: "cut-close",
+          tokens: action.tokens,
+          summaries: 0,
+          landed: true,
+          seed: action.seed,
+        });
+        while (this.write !== null) this.act({ t: "save", ok: true });
+        return this.close(true);
+      // A photo answered on the small model, a compaction asked for and
+      // failed, and the model then refusing photos: the failure is blocked
+      // by the photo.
+      case "photo-blocks": {
+        const saveAll = () => {
+          while (this.write !== null) this.act({ t: "save", ok: true });
+        };
+        this.settle();
+        this.act({ t: "model", index: 3 });
+        if (
+          this.act({
+            t: "send",
+            tokens: 5,
+            seed: action.seed,
+            photos: [action.photo],
+          }).refused !== null
+        )
+          return;
+        saveAll();
+        this.act({
+          t: "answer",
+          fill: 0.2,
+          stopped: null,
+          reported: true,
+          other: false,
+          seed: action.seed,
+        });
+        saveAll();
+        this.act({ t: "compact" });
+        saveAll();
+        this.act({ t: "fail", how: action.how });
+        saveAll();
+        return this.act({ t: "capabilities", index: 2 });
+      }
       case "stop":
         return this.apply({
           kind: "stop",
@@ -1170,6 +1228,15 @@ export class World {
     // The reply goes on from what was saved; `drain` sees it through.
     if (makingRoom)
       assert.equal(this.apply({ kind: "continue" }).refused, null);
+  }
+
+  // The chat settled and opened again from what was saved, a failed reply
+  // discarded: what other actions left running is out of the way of a
+  // sequence after it.
+  settle() {
+    this.drain();
+    this.close(true);
+    if (this.chat.phase.kind === "failed") this.apply({ kind: "discard" });
   }
 
   // e. Answering everything well leaves the chat settled.

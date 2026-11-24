@@ -510,40 +510,6 @@ async function submit(workspace, allowEmpty) {
   );
 }
 
-test("a discarded reply to a recording leaves the recording in the log, its media kept", async () => {
-  const { store, sqlite, requests, workspace } = await setup();
-  try {
-    const draft = workspace.state.getState().draft;
-    draft.edit("typed since");
-    assert.equal(
-      await sendAudio(workspace, {
-        data: "UklGRg==",
-        format: "m4a",
-        durationMillis: 2300,
-        levels: null,
-      }),
-      "saved",
-    );
-    await tick();
-    requests[0].fail(new Error("Offline"));
-    await tick();
-    assert.equal(workspace.command({ kind: "discard" }), null);
-    for (let turn = 0; turn < 5; turn++) await tick();
-    const log = await saved(store);
-    assert.equal(log.length, 1);
-    assert.equal(log[0].audio.format, "m4a");
-    assert.equal(draft.value.text, "typed since");
-    // What no entry names is deleted when the app starts: the recording is
-    // still named.
-    await store.initialize();
-    const media = await store.readMedia([log[0].audio.key]);
-    assert.equal(media.get(log[0].audio.key), "UklGRg==");
-  } finally {
-    await workspace.dispose();
-    sqlite.close();
-  }
-});
-
 test("a message whose write fails stays the draft until a write takes it, and what is typed after it is kept", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   const write = store.writeLog.bind(store);
