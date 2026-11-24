@@ -14,7 +14,6 @@ import {
   type Log,
   type ModelFacts,
   type PhotoRef,
-  type UserEntry,
 } from "./log.ts";
 import { openChat, refusal, step, type Command } from "./machine.ts";
 import { PersistentDraft } from "./PersistentDraft.ts";
@@ -186,10 +185,10 @@ export class ChatWorkspace {
         store.writeLog(id, keep, entries, sent, model, now),
       onList: (list) => this.applyList(list),
       onSaved: () => this.answer(id, "saved"),
-      onReturned: (message) => {
-        this.giveBack(id, message);
-        this.answer(id, "refused");
-      },
+      // The message is the draft's again (see `PersistentDraft.submit`). A
+      // recording has no place in the draft: the composer keeps one until
+      // its send is answered.
+      onReturned: () => this.answer(id, "refused"),
       now: this.options.now,
     });
     runtime.view.subscribe((view, previous) => {
@@ -204,25 +203,6 @@ export class ChatWorkspace {
     const resolve = this.sending.get(chatId);
     this.sending.delete(chatId);
     resolve?.(result);
-  }
-
-  // A message the chat gave back, not sent or discarded: its text and photos
-  // become the chat's draft when nothing is typed or attached there, which
-  // is kept otherwise; the two aren't merged. A recording has no place in
-  // the draft: the composer keeps one until its send is answered.
-  private giveBack(chatId: string, message: UserEntry) {
-    const { text, photos } = message;
-    if (!text && photos.length === 0) return;
-    const open = this.current.draft;
-    const draft =
-      open.chatId === chatId ? open : (this.retained.get(chatId) ?? null);
-    const restored = draft
-      ? draft.restore(text, photos)
-      : this.options.store.restoreDraft(chatId, text, photos);
-    restored.catch((cause: unknown) => {
-      console.error("Couldn’t give the message back to the draft.", cause);
-      this.publish({ error: DRAFT_UNSAVED });
-    });
   }
 
   private refreshRunning() {
@@ -252,7 +232,7 @@ export class ChatWorkspace {
         read: () => store.readPhotoDraftData(chatId),
         add: (inputs) => store.addPhotoDraft(chatId, inputs),
         remove: (id) => store.removePhotoDraft(chatId, id),
-        restore: (photos) => store.restorePhotoDraft(chatId, photos),
+        list: () => store.readPhotoDraft(chatId),
       },
     );
   }
@@ -583,6 +563,11 @@ export class ChatWorkspace {
     this.disposed = true;
     for (const runtime of this.runtimes.values()) await runtime.dispose();
     this.runtimes.clear();
+    // A message no write took is given back, so its draft saves it with
+    // what was typed since.
+    for (const id of [...this.sending.keys()]) this.answer(id, "refused");
+    for (const draft of [this.current.draft, ...this.retained.values()])
+      await draft.settled();
     await this.flushDraft();
     this.current.draft.close();
     for (const draft of this.retained.values()) {

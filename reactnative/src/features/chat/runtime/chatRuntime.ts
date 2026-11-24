@@ -69,30 +69,29 @@ export async function providerMessages(
   messages: readonly RequestMessage[],
   readMedia: RuntimePorts["readMedia"],
 ): Promise<ProviderMessage[]> {
-  const keys = messages.flatMap((message) => [
-    ...(message.audio ? [message.audio.key] : []),
-    ...(message.photos ?? []).map((photo) => photo.key),
-  ]);
-  const media = keys.length ? await readMedia(keys) : new Map<string, string>();
+  const keys = messages.flatMap((message) =>
+    message.media.map((media) =>
+      media.kind === "audio" ? media.audio.key : media.photo.key,
+    ),
+  );
+  const read = keys.length ? await readMedia(keys) : new Map<string, string>();
   const bytes = (key: string) => {
-    const data = media.get(key);
+    const data = read.get(key);
     if (data === undefined) throw new Error(`Media ${key} wasn’t read.`);
     return data;
   };
   return messages.map((message) => ({
     role: message.role,
     text: message.text,
-    ...(message.audio
-      ? {
-          audio: {
-            data: bytes(message.audio.key),
-            format: message.audio.format,
-          },
-        }
-      : {}),
-    ...(message.photos?.length
-      ? { photos: message.photos.map((photo) => ({ data: bytes(photo.key) })) }
-      : {}),
+    media: message.media.map((media) =>
+      media.kind === "audio"
+        ? {
+            kind: "audio" as const,
+            data: bytes(media.audio.key),
+            format: media.audio.format,
+          }
+        : { kind: "photo" as const, data: bytes(media.photo.key) },
+    ),
   }));
 }
 
@@ -171,9 +170,12 @@ export class ChatRuntime {
         .writeLog(effect.keep, effect.entries, effect.sent, model, now)
         .then(
           (list) => {
-            if (this.disposed) return;
-            this.ports.onList(list);
-            this.dispatch({ kind: "saved" });
+            // A message saved is answered even as the chat closes, so its
+            // draft knows it is taken.
+            if (!this.disposed) {
+              this.ports.onList(list);
+              this.dispatch({ kind: "saved" });
+            }
             if (effect.sent) this.ports.onSaved(effect.sent);
           },
           (cause: unknown) => {

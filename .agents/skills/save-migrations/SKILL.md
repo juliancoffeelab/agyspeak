@@ -78,7 +78,8 @@ statements from N-1. The baseline module instead holds the full schema and
 `create`, the statements for an empty database. A later version spreads the previous
 module's `rows` and redefines only the tables it changes. The entry module
 lists each step in `upgrades` and exports the last version as
-`HISTORY_VERSION`, `historyRows` and `HistoryRows`. An empty database runs
+`HISTORY_VERSION` and `HistoryRows`, and gives tests its `historyRows`
+through `testExports`. An empty database runs
 the baseline's `create` followed by every step, so a fresh install and an upgraded one
 reach the same schema.
 
@@ -100,11 +101,11 @@ today's application contracts.
 ## Historical contracts
 
 Keep historical fixtures independent: do not initialize today's database and
-remove columns to manufacture an older version. `tests/fixtures/history/` holds
+remove columns to manufacture an older version. `tests/unit/migrations/` holds
 one frozen database at the baseline with representative rows; never regenerate
 it. Each step is tested by upgrading that fixture and comparing every table with the
 fixture after applying only the step's declared change, and by parsing every
-stored row with `historyRows[table].strict()`.
+stored row with `testExports.historyRows[table].strict()`.
 
 The durable format holds the conversation and what the model was given.
 Diagnostics, such as why a request failed, live in memory or a disposable
@@ -141,7 +142,7 @@ conversion.
    move application queries to the new schema. Write its SQL by
    [SQLite integration](references/sqlite.md) and its section in version
    history. Keep storage I/O outside the boundary.
-4. Verify offline through the real runner (`tests/sqlite-helper.mjs`): the
+4. Verify offline through the real runner (`tests/helpers/sqlite.mjs`): the
    upgrade from the baseline fixture with its declared change, fresh creation
    matching the upgraded schema, the current version opening unchanged,
    unsupported and future versions rejected unchanged, a failing step

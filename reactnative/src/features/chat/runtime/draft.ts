@@ -17,19 +17,30 @@ export async function submitDraft(
   allowEmpty: boolean,
 ): Promise<TurnResult> {
   const original = draft.text;
-  if (!original.trim() && !allowEmpty) return "refused";
+  const sent = original.trim();
+  if (!sent && !allowEmpty) return "refused";
   editDraft(draft, "");
-  const clearedVersion = draft.version;
   clear();
   let result: TurnResult = "refused";
   try {
-    result = await save(original.trim());
+    result = await save(sent);
     return result;
   } finally {
-    // A saved turn consumed the text; only a refused one gives it back.
-    if (result === "refused" && draft.version === clearedVersion) {
-      editDraft(draft, original);
-      restore(original);
+    // A saved turn consumed the text. A refused one gives it back in front
+    // of what was typed since, a blank line between; with nothing typed,
+    // the draft is again exactly what it was.
+    if (result === "refused") {
+      const typed = draft.text;
+      const given =
+        typed.trim() === ""
+          ? original
+          : sent === ""
+            ? typed
+            : `${sent}\n\n${typed}`;
+      if (given !== typed) {
+        editDraft(draft, given);
+        restore(given);
+      }
     }
   }
 }

@@ -1,12 +1,12 @@
 import { createStore } from "zustand/vanilla";
 import { parseKeyInput } from "../providers/openrouter/key.ts";
 
-export const API_KEY_STORAGE_KEY = "agyspeak.openrouter.api-key.v1";
+const API_KEY_STORAGE_KEY = "agyspeak.openrouter.api-key.v1";
 
 // Reads the saved key in its current format: absent or empty means
 // disconnected; anything else must already be a normalized key. An unreadable
 // key rejects, so startup stops with the stored value intact.
-export async function readSavedKey(secure: {
+async function readSavedKey(secure: {
   get: (key: string) => Promise<string | null>;
 }): Promise<string> {
   const value = await secure.get(API_KEY_STORAGE_KEY);
@@ -118,3 +118,6 @@ export function createOpenRouterConnection(secure: SecretStore) {
 export type OpenRouterConnection = ReturnType<
   typeof createOpenRouterConnection
 >;
+
+// For tests only.
+export const testExports = { API_KEY_STORAGE_KEY, readSavedKey };

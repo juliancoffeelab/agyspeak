@@ -21,7 +21,7 @@ baseline, after every installation had opened a version-15 build. They dropped
 moved the unsent new chat's draft, photos and model from the empty key and
 `app_state.draft_model` to a chat row and dropped `app_state` (15).
 
-The frozen fixture, `reactnative/tests/fixtures/history/v15.sql`, was written by
+The frozen fixture, `reactnative/tests/unit/migrations/v15.sql`, was written by
 those steps from the version-12 fixture. Its chat
 `d040f704c42df3fe7154f42b3a647daf` is the new chat they created, holding a
 draft and a chosen model.
@@ -112,5 +112,5 @@ A chat that had been compacted comes back uncompacted with its continued
 replies as single messages, which at a small limit can be larger than a
 compaction request, leaving that chat unable to compact.
 
-`tests/migrations.test.mjs` runs it on the upgraded baseline and on a log
+`tests/unit/migrations/migrations.test.mjs` runs it on the upgraded baseline and on a log
 the app wrote, so it stays current with the pending step.

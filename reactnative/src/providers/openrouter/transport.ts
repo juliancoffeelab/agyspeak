@@ -4,12 +4,14 @@ import { z } from "zod";
 // Provider-owned request types. Chat maps its records into these.
 export type AudioPayload = { data: string; format: string };
 export type PhotoPayload = { data: string };
-// A system message carries instructions or earlier context, as text only.
+export type MediaPayload =
+  ({ kind: "audio" } & AudioPayload) | ({ kind: "photo" } & PhotoPayload);
+// A message's text, then its media in order. A system message carries
+// instructions or earlier context, as text only.
 export type ProviderMessage = {
   role: "system" | "user" | "assistant";
   text: string;
-  audio?: AudioPayload;
-  photos?: PhotoPayload[];
+  media: MediaPayload[];
 };
 export type ReplyRequest = { apiKey: string; model: string };
 // `sessionId` keeps one conversation's requests together, so OpenRouter
@@ -80,13 +82,18 @@ export function validateAudioPayload(audio: AudioPayload) {
     );
 }
 
+function validatePhotoPayload(photo: PhotoPayload) {
+  if (!photo.data || !/^[A-Za-z0-9+/]+={0,2}$/.test(photo.data))
+    throw new Error("Couldn’t read that photo. Choose it again.");
+}
+
+// The photos one message is sent with from the draft.
 export function validatePhotoPayloads(photos: PhotoPayload[]) {
   if (!photos.length || photos.length > MAX_PHOTOS)
     throw new Error(`Choose between 1 and ${MAX_PHOTOS} photos.`);
   let bytes = 0;
   for (const photo of photos) {
-    if (!photo.data || !/^[A-Za-z0-9+/]+={0,2}$/.test(photo.data))
-      throw new Error("Couldn’t read that photo. Choose it again.");
+    validatePhotoPayload(photo);
     bytes += Math.ceil((photo.data.length * 3) / 4);
   }
   if (bytes > MAX_PHOTO_BYTES)
@@ -95,7 +102,11 @@ export function validatePhotoPayloads(photos: PhotoPayload[]) {
     );
 }
 
-// Encode an already bounded context; selection belongs to the caller.
+// Encode an already bounded context; selection belongs to the caller. A
+// message with media is its text, when there is any, then its media in
+// order; one without is its text. A request message may join several
+// messages from the draft (see `replyRequest`), so the draft's per-message
+// photo limits aren't the wire's: each photo is checked on its own.
 export function requestMessages(messages: ProviderMessage[]) {
   const result: {
     role: ProviderMessage["role"];
@@ -108,28 +119,33 @@ export function requestMessages(messages: ProviderMessage[]) {
         )[];
   }[] = [];
   for (const message of messages) {
-    if (message.photos?.length) {
-      validatePhotoPayloads(message.photos);
-      result.push({
-        role: message.role,
-        content: [
-          ...(message.text
-            ? [{ type: "text" as const, text: message.text }]
-            : []),
-          ...message.photos.map((photo) => ({
-            type: "image_url" as const,
-            image_url: { url: `data:image/jpeg;base64,${photo.data}` },
-          })),
-        ],
-      });
-    } else if (message.audio) {
-      validateAudioPayload(message.audio);
-      const { data, format } = message.audio;
-      result.push({
-        role: "user",
-        content: [{ type: "input_audio", input_audio: { data, format } }],
-      });
-    } else result.push({ role: message.role, content: message.text });
+    if (message.media.length === 0) {
+      result.push({ role: message.role, content: message.text });
+      continue;
+    }
+    result.push({
+      role: message.role,
+      content: [
+        ...(message.text
+          ? [{ type: "text" as const, text: message.text }]
+          : []),
+        ...message.media.map((media) => {
+          if (media.kind === "photo") {
+            validatePhotoPayload(media);
+            return {
+              type: "image_url" as const,
+              image_url: { url: `data:image/jpeg;base64,${media.data}` },
+            };
+          }
+          const { data, format } = media;
+          validateAudioPayload({ data, format });
+          return {
+            type: "input_audio" as const,
+            input_audio: { data, format },
+          };
+        }),
+      ],
+    });
   }
   return result;
 }

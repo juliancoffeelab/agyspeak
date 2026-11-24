@@ -5,7 +5,6 @@ import * as v16 from "./history/v16.ts";
 export const HISTORY_VERSION = v16.version;
 // The rows each history table holds at the current version.
 export type HistoryRows = v16.Rows;
-export const historyRows = v16.rows;
 // The JSON body of a stored log entry (see `entries`).
 export const historyEntry = v16.entry;
 export type HistoryStatement = v15.Statement;
@@ -42,3 +41,6 @@ export function planHistory(
     throw new Error(`Unsupported history database version ${version}.`);
   return upgrades.filter((step) => step.version > version);
 }
+
+// For tests only: each table's row schema at the current version.
+export const testExports = { historyRows: v16.rows };
