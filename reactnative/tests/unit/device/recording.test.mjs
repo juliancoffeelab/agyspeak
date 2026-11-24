@@ -17,6 +17,7 @@ function setup(overrides = {}) {
     starts: 0,
     stops: 0,
     removed: [],
+    stoppedAtLimit: 0,
   };
   const port = {
     permission: async () => true,
@@ -38,6 +39,9 @@ function setup(overrides = {}) {
     uri: () => "cache/recording.m4a",
     remove: (uri) => native.removed.push(uri),
     audio: createAudioArbiter(),
+    refused: () => {},
+    failed: () => {},
+    stoppedAtLimit: () => native.stoppedAtLimit++,
     ...overrides,
   };
   return { native, session: new RecordingSession(port) };
@@ -156,6 +160,7 @@ test("automatic native stop retains the last measured duration when the SDK rese
   await ready.promise;
   unsubscribe();
   assert.equal(session.getSnapshot().clip.durationMillis, 119900);
+  assert.equal(native.stoppedAtLimit, 1);
   await session.discard();
 });
 
@@ -236,4 +241,23 @@ test("a replacement session waits for the replaced capture's native stop", async
   assert.equal(next.session.getSnapshot().phase, "recording");
   await next.session.discard();
   assert.equal(audio.holds(), false);
+});
+
+test("a recorder stopped by a send isn't told as stopped at its limit", async () => {
+  const stopping = deferred(),
+    gate = deferred();
+  const { native, session } = setup({
+    stop: async () => {
+      native.recording = false;
+      stopping.resolve();
+      await gate.promise;
+    },
+  });
+  await session.start(60);
+  const sending = session.send(async () => true);
+  await stopping.promise;
+  session.sample();
+  gate.resolve();
+  assert.equal(await sending, true);
+  assert.equal(native.stoppedAtLimit, 0);
 });

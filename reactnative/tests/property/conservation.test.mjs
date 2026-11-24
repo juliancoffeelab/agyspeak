@@ -314,6 +314,9 @@ class Run {
       uri: () => null,
       remove: () => {},
       audio: createAudioArbiter(),
+      refused: () => {},
+      failed: () => {},
+      stoppedAtLimit: () => {},
     });
   }
 

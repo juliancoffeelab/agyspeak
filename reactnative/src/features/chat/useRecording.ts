@@ -12,6 +12,8 @@ import { getDocumentAsync } from "expo-document-picker";
 import { File } from "expo-file-system";
 
 import { useChatScope } from "./chatContext";
+import { notify } from "../../ui/notice/ConfirmDialog";
+import { showToast } from "../../ui/notice/Toast";
 import { removeFile } from "../../device/files";
 import type { AudioInput } from "./storage/contracts";
 import {
@@ -83,6 +85,15 @@ export function useRecording(
         uri: () => recorder.uri,
         remove: removeFile,
         audio,
+        refused: (text) => showToast({ kind: "note", text }),
+        failed: (message, cause) =>
+          showToast({ kind: "failure", message, cause }),
+        stoppedAtLimit: () =>
+          notify({
+            title: "Recording stopped",
+            reason:
+              "The recording reached its time limit. You can send it or discard it.",
+          }),
       }),
     [recorder, replySpeech, audio],
   );
@@ -116,10 +127,13 @@ export function useRecording(
   function send() {
     return session.send(async (clip, signal) => {
       const file = new File(clip.uri);
-      if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES)
-        throw new Error(
-          `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
-        );
+      if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES) {
+        notify({
+          title: "Input unavailable",
+          reason: `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
+        });
+        return false;
+      }
       const data = await file.base64();
       if (signal.aborted) return false;
       return stage({
@@ -148,9 +162,11 @@ export function useRecording(
           file.size > MAX_AUDIO_BYTES
         ) {
           removeFile(asset.uri);
-          throw new Error(
-            `Choose a supported audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
-          );
+          showToast({
+            kind: "note",
+            text: `Choose a supported audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
+          });
+          return null;
         }
         return { uri: asset.uri, format };
       },
