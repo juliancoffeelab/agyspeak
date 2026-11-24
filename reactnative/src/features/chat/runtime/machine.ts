@@ -134,7 +134,7 @@ export type WriteEffect = {
   entries: Entry[];
   sent: UserEntry | null;
 };
-// A message that won't be sent, or was discarded, given back to be edited.
+// A message that won't be sent, given back to be edited.
 export type ReturnEffect = { kind: "return"; message: UserEntry };
 export type Effect =
   RequestEffect | WriteEffect | ReturnEffect | { kind: "abort"; id: number };
@@ -213,30 +213,29 @@ export const ENDINGS: Record<Ending, string> = {
   "provider-error": "OpenRouter answered with an error.",
   closed: "The app closed before this reply finished.",
 };
-export const MODEL_IN_USE =
+const MODEL_IN_USE =
   "The model can’t be changed while this chat is replying or compacting.";
-export const WRITING = "A reply is being written.";
-export const MAKING_ROOM =
+const WRITING = "A reply is being written.";
+const MAKING_ROOM =
   "The conversation is being compacted to make room for a message.";
-export const COMPACTING = "The conversation is being compacted.";
-export const CONTINUING =
-  "The conversation is being compacted to continue the reply.";
-export const LAST_FAILED = "The last reply failed: retry or discard it.";
-export const NOT_COMPACTED =
+const COMPACTING = "The conversation is being compacted.";
+const CONTINUING = "The conversation is being compacted to continue the reply.";
+const LAST_FAILED = "The last reply failed: retry or discard it.";
+const NOT_COMPACTED =
   "The conversation couldn’t be compacted: compact it again or choose another model.";
 export const UNSAVED =
   "Part of this chat couldn’t be saved: save it again to go on.";
-export const NOTHING_RUNNING = "Nothing is running in this chat.";
-export const ONLY_FAILED = "Only a failed reply can be discarded.";
-export const ALL_SAVED = "Everything in this chat is saved.";
-export const NOTHING_TO_RETRY = "There’s no reply to retry.";
+const NOTHING_RUNNING = "Nothing is running in this chat.";
+const ONLY_FAILED = "Only a failed reply can be discarded.";
+const ALL_SAVED = "Everything in this chat is saved.";
+const NOTHING_TO_RETRY = "There’s no reply to retry.";
 export const NOT_CUT_OFF =
   "Only a reply cut off at its length limit can be continued.";
-export const NOTHING_TO_COMPACT = "There’s nothing to compact yet.";
-export const EMPTY_MESSAGE = "Write a message or add a photo first.";
+const NOTHING_TO_COMPACT = "There’s nothing to compact yet.";
+const EMPTY_MESSAGE = "Write a message or add a photo first.";
 
 // The commands each phase takes.
-export const COMMANDS: Record<Phase["kind"], readonly CommandKind[]> = {
+const COMMANDS: Record<Phase["kind"], readonly CommandKind[]> = {
   ready: [
     "send",
     "send-recording",
@@ -307,7 +306,7 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
   if (
     kind === "retry" &&
     phase.kind === "ready" &&
-    replyParts(log).length === 0
+    !log.some((entry) => entry.kind === "user")
   )
     return NOTHING_TO_RETRY;
   if (kind === "continue") {
@@ -337,11 +336,12 @@ export function openChat(log: Log, model: ModelFacts, now: number): Chat {
 }
 
 // The phase a log is in when nothing runs: failed when its last reply
-// failed or never arrived (the app closed while it was written).
+// failed or its continuation never arrived (the app closed while it was
+// written). A log ending on a message is ready: the message waits for a
+// retry, or for the next one, which is sent with it (see `replyRequest`).
 function settledPhase(log: Log): Phase {
   const last = log.at(-1);
   return (last?.kind === "reply" && last.status === "failed") ||
-    last?.kind === "user" ||
     (last?.kind === "compaction" && last.instruction !== null)
     ? { kind: "failed", fault: null }
     : { kind: "ready" };
@@ -1070,13 +1070,12 @@ function command(chat: Chat, event: Command): Outcome {
       return withModel(chat, event.model);
     case "stop":
       return stop(chat, event.elapsedMillis);
-    // The failed exchange is dropped, its message given back.
+    // The failed reply is dropped: every part of it and the compactions
+    // made to continue it, all that follows its message. The message stays.
     case "discard": {
       const user = chat.log.findLastIndex((entry) => entry.kind === "user");
-      const log = chat.log.slice(0, user);
-      return go(chat, log, settledPhase(log), [
-        { kind: "return", message: chat.log[user] as UserEntry },
-      ]);
+      const log = chat.log.slice(0, user + 1);
+      return go(chat, log, settledPhase(log), []);
     }
     case "save-again": {
       const phase = chat.phase as Extract<Phase, { kind: "unsaved" }>;
@@ -1223,3 +1222,21 @@ function stepAt(chat: Chat, event: Event): Outcome {
       return command(chat, event);
   }
 }
+
+// For tests only.
+export const testExports = {
+  ALL_SAVED,
+  COMMANDS,
+  COMPACTING,
+  CONTINUING,
+  EMPTY_MESSAGE,
+  LAST_FAILED,
+  MAKING_ROOM,
+  MODEL_IN_USE,
+  NOT_COMPACTED,
+  NOTHING_RUNNING,
+  NOTHING_TO_COMPACT,
+  NOTHING_TO_RETRY,
+  ONLY_FAILED,
+  WRITING,
+};

@@ -1,0 +1,597 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import fc from "fast-check";
+import {
+  connect,
+  openChat,
+  replies,
+  tick,
+  workspace,
+} from "../helpers/sqlite.mjs";
+import {
+  chatBudget,
+  CONTEXT_FLOOR,
+  messageEstimate,
+} from "../../src/features/chat/runtime/compaction.ts";
+import { RecordingSession } from "../../src/device/recording/RecordingSession.ts";
+import { createAudioArbiter } from "../../src/device/audio.ts";
+
+// Nothing the person enters is lost or doubled. Whatever happens to a chat,
+// every text they typed and every photo or recording they attached is in
+// exactly one place: a chat's saved log, a chat's draft (its text and
+// photos as saved, and what is typed while a message of it is being sent,
+// which the draft holds until the send is answered), or the composer's
+// unsent clip; or it was removed by their own action: clearing or deleting
+// text, removing a draft photo, dropping a clip, deleting the chat.
+//
+// The workspace runs on real SQLite with the app's own draft and recording
+// session around it, driven as the composer drives them. Each thing entered
+// is one item, known by a mark no other item has, so two equal texts are
+// two items: a text by a token typed into the draft, a photo or recording
+// by its bytes. After every step the items are counted where they are; a
+// restart disposes the workspace and opens the same database again, after
+// which only the disk is counted.
+
+const BUDGET = chatBudget(CONTEXT_FLOOR);
+const SUMMARY_ASKED = "Stop here and don’t reply";
+// A text this long nearly fills a message's share: a second one waits for
+// room to be made.
+const FILLER = (() => {
+  const fits = (count) =>
+    messageEstimate({ text: " w".repeat(count) }) <= BUDGET.message - 40;
+  let low = 1;
+  let high = BUDGET.message;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (fits(middle)) low = middle;
+    else high = middle;
+  }
+  return " w".repeat(low);
+})();
+const TOKEN = /⟦\d+⟧/g;
+const typed = (text) => /⟦\d+⟧/.test(text);
+// A recording as long as a message may be, for the same.
+const LONG_RECORDING = (() => {
+  let seconds = 1;
+  const estimate = (s) =>
+    messageEstimate({
+      text: "",
+      audio: { data: "", format: "m4a", durationMillis: s * 1000 },
+    });
+  while (estimate(seconds + 1) <= BUDGET.message - 40) seconds++;
+  return seconds * 1000;
+})();
+
+const directory = mkdtempSync(join(tmpdir(), "agyspeak-conservation-"));
+process.on("exit", () => rmSync(directory, { recursive: true, force: true }));
+let databases = 0;
+
+// How often each path that moves something was taken, over every run.
+const REACHED = {
+  "Stop gives back with text typed since": 0,
+  "Stop gives back photos": 0,
+  "a failed compaction gives back with text typed since": 0,
+  "a failed compaction gives back photos": 0,
+  "a text message discarded": 0,
+  "a photo message discarded": 0,
+  "a recording discarded": 0,
+  "a failed write": 0,
+  "a restart": 0,
+};
+
+const action = fc.oneof(
+  { weight: 6, arbitrary: fc.constant({ t: "type" }) },
+  { weight: 2, arbitrary: fc.constant({ t: "type-long" }) },
+  {
+    weight: 1,
+    arbitrary: fc.record({ t: fc.constant("erase"), pick: fc.nat() }),
+  },
+  { weight: 1, arbitrary: fc.constant({ t: "clear" }) },
+  { weight: 3, arbitrary: fc.constant({ t: "attach" }) },
+  {
+    weight: 1,
+    arbitrary: fc.record({ t: fc.constant("detach"), pick: fc.nat() }),
+  },
+  {
+    weight: 2,
+    arbitrary: fc.record({ t: fc.constant("record"), long: fc.boolean() }),
+  },
+  { weight: 1, arbitrary: fc.constant({ t: "drop-clip" }) },
+  { weight: 8, arbitrary: fc.constant({ t: "send" }) },
+  { weight: 3, arbitrary: fc.constant({ t: "stop" }) },
+  { weight: 3, arbitrary: fc.constant({ t: "discard" }) },
+  // A message sent, its reply failed and discarded straight away.
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      t: fc.constant("give-up"),
+      with: fc.constantFrom("text", "photo", "recording"),
+    }),
+  },
+  { weight: 2, arbitrary: fc.constant({ t: "retry" }) },
+  { weight: 1, arbitrary: fc.constant({ t: "compact" }) },
+  { weight: 1, arbitrary: fc.constant({ t: "model" }) },
+  { weight: 8, arbitrary: fc.constant({ t: "answer" }) },
+  { weight: 5, arbitrary: fc.constant({ t: "fail" }) },
+  { weight: 1, arbitrary: fc.constant({ t: "disk-full" }) },
+  { weight: 2, arbitrary: fc.constant({ t: "save-again" }) },
+  {
+    weight: 2,
+    arbitrary: fc.record({ t: fc.constant("switch"), pick: fc.nat() }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({ t: fc.constant("delete"), pick: fc.nat() }),
+  },
+  { weight: 1, arbitrary: fc.constant({ t: "restart" }) },
+  // Two long messages answered in a row: the second, with a photo or
+  // not, waits for room, may have text typed after it, and is stopped or
+  // has its compaction fail.
+  {
+    weight: 4,
+    arbitrary: fc.record({
+      t: fc.constant("crowd"),
+      photo: fc.boolean(),
+      typed: fc.boolean(),
+      end: fc.constantFrom("stop", "fail"),
+    }),
+  },
+);
+const crowd = ({ photo, typed, end }) =>
+  [
+    "type-long",
+    "send",
+    "answer",
+    ...(photo ? ["attach"] : []),
+    "type-long",
+    "send",
+    ...(typed ? ["type"] : []),
+    end,
+  ].map((t) => ({ t }));
+
+const settle = async () => {
+  for (let turn = 0; turn < 40; turn++) await tick();
+};
+const base64 = (text) => Buffer.from(text).toString("base64");
+
+class Run {
+  constructor() {
+    this.file = join(directory, `${databases++}.db`);
+    // Every item entered, by its mark: removed by the person, or "left"
+    // when the composer holding it went away (see `leave`).
+    this.items = new Map();
+    this.marks = 0;
+    this.byData = new Map();
+    this.full = false;
+    // The composer's pending sends, by chat: what each message carried.
+    this.pending = new Map();
+  }
+
+  async start(openAt) {
+    const { store, sqlite } = connect(this.file);
+    await store.initialize();
+    const write = store.writeLog.bind(store);
+    store.writeLog = (...args) => {
+      if (this.full) {
+        REACHED["a failed write"]++;
+        return Promise.reject(new Error("disk full"));
+      }
+      return write(...args);
+    };
+    const port = replies();
+    this.store = store;
+    this.sqlite = sqlite;
+    this.requests = port.requests;
+    this.controller = await workspace({
+      store,
+      openAt: null,
+      reply: port.reply,
+      models: { contextLength: () => CONTEXT_FLOOR },
+    });
+    if (openAt !== null) await this.controller.select(openAt);
+    this.held = new Set();
+    this.compose();
+  }
+
+  // The composer for the open draft: the app makes one per draft.
+  compose() {
+    this.draft = this.controller.state.getState().draft;
+    this.held.add(this.draft);
+    this.clips = new Map();
+    this.session = new RecordingSession({
+      permission: async () => true,
+      prepare: async () => {},
+      record: () => {},
+      stop: async () => {},
+      status: () => ({ isRecording: false, durationMillis: 0 }),
+      uri: () => null,
+      remove: () => {},
+      audio: createAudioArbiter(),
+    });
+  }
+
+  // The composer goes, as it does when another chat opens or the app
+  // closes: its clip goes with it. That is the app's choice, not the
+  // person's, so it is kept apart: a clip left so may be in the log once,
+  // if a send of it was saved, and nowhere else.
+  leave() {
+    const clip = this.session.getSnapshot().clip;
+    if (clip) this.items.get(clip.uri).fate = "left";
+    void this.session.discard();
+  }
+
+  mark(kind) {
+    const id = `${++this.marks}`;
+    this.items.set(id, { kind, fate: null });
+    return id;
+  }
+
+  get openId() {
+    return this.controller.state.getState().open.getState().id;
+  }
+
+  // Where every item is now: a list of places by mark.
+  async census() {
+    for (const draft of this.held)
+      if (!draft.sending) await draft.flush().catch(() => {});
+    await settle();
+    const places = new Map();
+    const at = (mark, place) => {
+      if (!places.has(mark)) places.set(mark, []);
+      places.get(mark).push(place);
+    };
+    const tokens = (text, place) => {
+      for (const token of text.match(TOKEN) ?? [])
+        at(token.slice(1, -1), place);
+    };
+    const media = (key, place) => {
+      const row = this.sqlite
+        .prepare("SELECT data FROM media WHERE id = ?")
+        .get(Number(key));
+      const mark = row && this.byData.get(row.data);
+      if (mark) at(mark, place);
+    };
+    for (const row of this.sqlite
+      .prepare("SELECT chat_id, body FROM entries")
+      .all()) {
+      const entry = JSON.parse(row.body);
+      if (entry.kind !== "user") continue;
+      const place = `log:${row.chat_id}`;
+      tokens(entry.text, place);
+      for (const photo of entry.photos) media(photo.key, place);
+      if (entry.audio) media(entry.audio.key, place);
+    }
+    for (const row of this.sqlite
+      .prepare("SELECT chat_key, text FROM drafts")
+      .all())
+      tokens(row.text, `draft:${row.chat_key}`);
+    for (const row of this.sqlite
+      .prepare("SELECT chat_key, data FROM draft_photos")
+      .all()) {
+      const mark = this.byData.get(row.data);
+      if (mark) at(mark, `draft:${row.chat_key}`);
+    }
+    for (const draft of this.held)
+      if (draft.sending) tokens(draft.value.text, `typed:${draft.chatId}`);
+    const clip = this.session.getSnapshot().clip;
+    if (clip) at(clip.uri, "clip");
+    return places;
+  }
+
+  async check(when) {
+    const places = await this.census();
+    // The open draft shows the photos it has saved.
+    if (!this.draft.sending)
+      assert.deepEqual(
+        this.draft.getPhotos().map((photo) => photo.id),
+        this.sqlite
+          .prepare("SELECT id FROM draft_photos WHERE chat_key = ? ORDER BY id")
+          .all(this.draft.chatId)
+          .map((row) => row.id),
+        `${when}: the draft shows its saved photos`,
+      );
+    for (const [mark, item] of this.items) {
+      const found = places.get(mark) ?? [];
+      const expected =
+        item.fate === "removed"
+          ? found.length === 0
+          : item.fate === "left"
+            ? found.length <= 1 && found.every((p) => p.startsWith("log:"))
+            : found.length === 1;
+      assert.ok(
+        expected,
+        `${when}: ${item.kind} ${mark} ${item.fate ? `(${item.fate}) ` : ""}is in [${found.join(", ")}]`,
+      );
+    }
+  }
+
+  // The oldest request still waiting, and whether it asks for a summary.
+  waiting() {
+    const request = this.requests.find(
+      (request) => !request.settled && !request.signal.aborted,
+    );
+    if (!request) return null;
+    request.summary = request.messages.at(-1).text.startsWith(SUMMARY_ASKED);
+    return request;
+  }
+
+  // What a give-back of the open chat's waiting message would take.
+  givingBack(path) {
+    const chat = openChat(this.controller);
+    const pending = this.pending.get(this.openId);
+    if (chat.phase.kind !== "making-room" || chat.phase.retry || !pending)
+      return;
+    if (typed(this.draft.value.text) && pending.text)
+      REACHED[`${path} with text typed since`]++;
+    if (pending.photos) REACHED[`${path} photos`]++;
+  }
+
+  // Sends as the composer does: the clip if there is one, else the draft.
+  send() {
+    const chatId = this.openId;
+    const snapshot = this.session.getSnapshot();
+    if (snapshot.clip && snapshot.phase === "ready") {
+      const data = this.clips.get(snapshot.clip.uri);
+      this.pending.set(chatId, { text: false, photos: false });
+      void this.session
+        .send(
+          async (clip) =>
+            (await this.controller.sendAudio({
+              data,
+              format: clip.format,
+              durationMillis: clip.durationMillis,
+            })) === "saved",
+        )
+        .finally(() => this.pending.delete(chatId));
+      return;
+    }
+    const draft = this.draft;
+    if (draft.sending || draft.suspended) return;
+    const photos = draft.getPhotos().length > 0;
+    const text = typed(draft.value.text);
+    this.pending.set(chatId, { text, photos });
+    void (async () => {
+      const inputs = photos ? await draft.readPhotos() : [];
+      await draft.submit(
+        (typed) => this.controller.send(typed, inputs),
+        () => {},
+        photos,
+      );
+    })().finally(() => this.pending.delete(chatId));
+  }
+
+  async act(next) {
+    const { controller } = this;
+    const draft = this.draft;
+    const chat = openChat(controller);
+    switch (next.t) {
+      case "type":
+      case "type-long": {
+        if (draft.suspended) break;
+        const mark = this.mark("text");
+        const words = next.t === "type" ? " words" : FILLER;
+        draft.edit(`${draft.value.text} ⟦${mark}⟧${words}`);
+        break;
+      }
+      case "erase": {
+        const found = draft.value.text.match(TOKEN) ?? [];
+        if (!found.length || draft.suspended) break;
+        const token = found[next.pick % found.length];
+        draft.edit(draft.value.text.replace(token, ""));
+        this.items.get(token.slice(1, -1)).fate = "removed";
+        break;
+      }
+      case "clear":
+        if (draft.suspended) break;
+        for (const token of draft.value.text.match(TOKEN) ?? [])
+          this.items.get(token.slice(1, -1)).fate = "removed";
+        draft.edit("");
+        break;
+      case "attach": {
+        if (draft.sending || draft.suspended) break;
+        const mark = this.mark("photo");
+        const data = base64(`photo ${mark}.`);
+        this.byData.set(data, mark);
+        try {
+          await draft.addPhotos([
+            { data, thumbnail: "/9j/", width: 10, height: 10 },
+          ]);
+        } catch {
+          // Past the draft's limit: never entered.
+          this.items.get(mark).fate = "removed";
+        }
+        break;
+      }
+      case "detach": {
+        const photos = draft.getPhotos();
+        if (!photos.length || draft.sending || draft.suspended) break;
+        const photo = photos[next.pick % photos.length];
+        const row = this.sqlite
+          .prepare("SELECT data FROM draft_photos WHERE id = ?")
+          .get(photo.id);
+        await draft.removePhoto(photo.id);
+        if (row) this.items.get(this.byData.get(row.data)).fate = "removed";
+        break;
+      }
+      case "record": {
+        if (this.session.getSnapshot().phase !== "idle") break;
+        const mark = this.mark("recording");
+        const data = base64(`recording ${mark}.`);
+        this.byData.set(data, mark);
+        this.clips.set(mark, data);
+        await this.session.pick(async () => ({
+          uri: mark,
+          format: "m4a",
+          durationMillis: next.long ? LONG_RECORDING : 1000,
+        }));
+        break;
+      }
+      case "drop-clip": {
+        const snapshot = this.session.getSnapshot();
+        if (snapshot.phase !== "ready") break;
+        this.items.get(snapshot.clip.uri).fate = "removed";
+        await this.session.discard();
+        break;
+      }
+      case "send":
+        this.send();
+        break;
+      case "stop":
+        this.givingBack("Stop gives back");
+        controller.command({ kind: "stop" });
+        break;
+      case "discard": {
+        const last = chat.log.findLast((entry) => entry.kind === "user");
+        const text = draft.value.text;
+        const photos = draft.getPhotos();
+        if (controller.command({ kind: "discard" }) !== null) break;
+        await settle();
+        // Only the failed reply goes: the message stays, the draft as it was.
+        assert.equal(openChat(controller).log.at(-1), last);
+        assert.equal(draft.value.text, text);
+        assert.deepEqual(draft.getPhotos(), photos);
+        if (last.audio) REACHED["a recording discarded"]++;
+        else if (last.photos.length) REACHED["a photo message discarded"]++;
+        else REACHED["a text message discarded"]++;
+        break;
+      }
+      case "retry":
+        controller.command({ kind: "retry" });
+        break;
+      case "compact":
+        controller.command({ kind: "compact" });
+        break;
+      case "model":
+        await controller
+          .chooseModel(chat.model.id === "test/model" ? "other" : "test/model")
+          .catch(() => {});
+        break;
+      case "answer": {
+        const request = this.waiting();
+        if (!request) break;
+        request.settled = true;
+        request.answer(request.summary ? "the record" : "ok");
+        break;
+      }
+      case "fail": {
+        const request = this.waiting();
+        if (!request) break;
+        if (request.summary && request.settings.sessionId === this.openId)
+          this.givingBack("a failed compaction gives back");
+        request.settled = true;
+        request.fail(new Error("Offline"));
+        break;
+      }
+      case "disk-full":
+        this.full = true;
+        break;
+      case "save-again":
+        this.full = false;
+        controller.command({ kind: "save-again" });
+        break;
+      case "switch": {
+        const ids = this.chats();
+        const target = next.pick % (ids.length + 1);
+        this.leave();
+        // A draft left unsent is closed; one with a message being sent is
+        // kept for its chat.
+        if (!draft.sending) this.held.delete(draft);
+        await controller.select(target === ids.length ? null : ids[target]);
+        this.compose();
+        break;
+      }
+      case "delete": {
+        const ids = this.chats();
+        const id = ids[next.pick % ids.length];
+        const places = await this.census();
+        const opened = id === this.openId;
+        if (opened) this.leave();
+        if (!(await controller.remove(id))) break;
+        for (const held of this.held)
+          if (held.chatId === id) this.held.delete(held);
+        for (const [mark, found] of places)
+          if (found.some((place) => place.endsWith(`:${id}`)))
+            this.items.get(mark).fate = "removed";
+        if (opened) this.compose();
+        break;
+      }
+      case "give-up":
+        for (const part of [
+          next.with === "recording"
+            ? { t: "record", long: false }
+            : { t: next.with === "photo" ? "attach" : "type" },
+          { t: "send" },
+          { t: "fail" },
+          { t: "discard" },
+        ])
+          await this.step(part);
+        break;
+      case "crowd":
+        for (const part of crowd(next)) await this.step(part);
+        break;
+      case "restart":
+        REACHED["a restart"]++;
+        await this.restart();
+        break;
+    }
+    await settle();
+  }
+
+  // One action of several, checked as each is.
+  async step(part) {
+    await this.act(part);
+    await this.check(`within: ${part.t}`);
+  }
+
+  chats() {
+    return this.sqlite
+      .prepare("SELECT id FROM chats ORDER BY id")
+      .all()
+      .map((row) => row.id);
+  }
+
+  async restart() {
+    const openAt = this.openId;
+    this.leave();
+    await this.controller.dispose();
+    this.sqlite.close();
+    this.full = false;
+    this.pending.clear();
+    await this.start(openAt);
+  }
+
+  async end() {
+    this.leave();
+    await this.controller.dispose();
+    this.sqlite.close();
+    rmSync(this.file, { force: true });
+  }
+}
+
+test("nothing the person enters is lost or doubled, whatever happens", async () => {
+  const property = fc.asyncProperty(
+    fc.array(action, { minLength: 10, maxLength: 50, size: "max" }),
+    async (actions) => {
+      const run = new Run();
+      await run.start(null);
+      try {
+        for (const [index, next] of actions.entries()) {
+          await run.act(next);
+          await run.check(`after ${index}: ${next.t}`);
+        }
+        await run.restart();
+        await run.check("after a restart at the end");
+      } finally {
+        await run.end();
+      }
+    },
+  );
+  // Runs again while a path is never reached, which is rare.
+  for (let batch = 0; batch < 5 && Object.values(REACHED).includes(0); batch++)
+    await fc.assert(property, { numRuns: 40 });
+  for (const [path, count] of Object.entries(REACHED))
+    assert.ok(count > 0, `never reached: ${path}`);
+});
