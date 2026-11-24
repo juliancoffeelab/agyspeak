@@ -111,7 +111,8 @@ const action = fc.oneof(
   { weight: 8, arbitrary: fc.constant({ t: "send" }) },
   { weight: 3, arbitrary: fc.constant({ t: "stop" }) },
   { weight: 3, arbitrary: fc.constant({ t: "discard" }) },
-  // A message sent, its reply failed and discarded straight away.
+  // A message sent in a new chat (see `fresh`), its reply failed and
+  // discarded straight away.
   {
     weight: 2,
     arbitrary: fc.record({
@@ -125,6 +126,8 @@ const action = fc.oneof(
   { weight: 8, arbitrary: fc.constant({ t: "answer" }) },
   { weight: 5, arbitrary: fc.constant({ t: "fail" }) },
   { weight: 1, arbitrary: fc.constant({ t: "disk-full" }) },
+  // In a new chat (see `fresh`), the disk fills and a message is sent.
+  { weight: 1, arbitrary: fc.constant({ t: "write-fails" }) },
   { weight: 2, arbitrary: fc.constant({ t: "save-again" }) },
   {
     weight: 2,
@@ -135,6 +138,7 @@ const action = fc.oneof(
     arbitrary: fc.record({ t: fc.constant("delete"), pick: fc.nat() }),
   },
   { weight: 1, arbitrary: fc.constant({ t: "restart" }) },
+  // The sequences below each run in a new chat too.
   // A message sent, retried or answered cut at the cut line, the app
   // closed while its reply is written, and the reply discarded.
   {
@@ -154,6 +158,17 @@ const action = fc.oneof(
       photo: fc.boolean(),
       typed: fc.boolean(),
       end: fc.constantFrom("stop", "fail"),
+    }),
+  },
+  // A long message answered and a long recording sent after it, which
+  // waits for room; its composer goes before it is given back: another
+  // chat opens and the compaction fails, or the chat opens again and is
+  // stopped, or the app closes.
+  {
+    weight: 3,
+    arbitrary: fc.record({
+      t: fc.constant("away"),
+      end: fc.constantFrom("fail", "stop", "restart"),
     }),
   },
 );
@@ -608,7 +623,12 @@ class Run {
         if (opened) this.compose();
         break;
       }
+      case "write-fails":
+        await this.fresh();
+        for (const t of ["disk-full", "type", "send"]) await this.step({ t });
+        break;
       case "give-up":
+        await this.fresh();
         for (const part of [
           next.with === "recording"
             ? { t: "record", long: false }
@@ -620,10 +640,15 @@ class Run {
           await this.step(part);
         break;
       case "crowd":
+        await this.fresh();
         for (const part of crowd(next)) await this.step(part);
         break;
       case "close-mid-reply":
+        await this.fresh();
         for (const part of closeMidReply(next)) await this.step(part);
+        break;
+      case "away":
+        await this.away(next);
         break;
       case "restart":
         REACHED["a restart"]++;
@@ -637,6 +662,29 @@ class Run {
   async step(part) {
     await this.act(part);
     await this.check(`within: ${part.t}`);
+  }
+
+  // The disk has room again, a new chat opens, and what other chats wait
+  // for is answered, so the answers and failures of a sequence after it
+  // are that chat's.
+  async fresh() {
+    if (this.full) await this.step({ t: "save-again" });
+    await this.step({ t: "switch", pick: this.chats().length });
+    for (let turn = 0; turn < 100 && this.waiting(); turn++)
+      await this.step({ t: "answer" });
+  }
+
+  async away({ end }) {
+    await this.fresh();
+    for (const t of ["type-long", "send", "answer"]) await this.step({ t });
+    await this.step({ t: "record", long: true });
+    await this.step({ t: "send" });
+    if (end === "restart") return await this.step({ t: "restart" });
+    const chatId = this.openId;
+    await this.step({ t: "switch", pick: this.chats().length });
+    if (end === "stop")
+      await this.step({ t: "switch", pick: this.chats().indexOf(chatId) });
+    await this.step({ t: end });
   }
 
   chats() {
