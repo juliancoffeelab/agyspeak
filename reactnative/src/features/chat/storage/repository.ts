@@ -358,9 +358,6 @@ export class ChatRepository {
     });
   }
 
-  readRecordingDraft(chatId: string): Promise<AudioRef | null> {
-    return this.db.run((db) => this.readRecordingDraftFrom(db, chatId));
-  }
   // Removes the draft's recording and its bytes.
   removeRecordingDraft(chatId: string): Promise<void> {
     return this.transaction(async (tx) => {
@@ -435,19 +432,6 @@ export class ChatRepository {
     return row?.text ?? "";
   }
 
-  readPhotoDraft(chatId: string): Promise<PhotoAttachment[]> {
-    return this.db.run((db) => this.readPhotoDraftFrom(db, chatId));
-  }
-  readPhotoDraftData(chatId: string): Promise<PhotoInput[]> {
-    return this.db.run((db) =>
-      db.getAllAsync<PhotoInput>(
-        `SELECT m.data, m.thumbnail, d.width, d.height
-          FROM draft_photos d JOIN media m ON m.id = d.media_id
-          WHERE d.chat_key = ? ORDER BY d.media_id`,
-        chatId,
-      ),
-    );
-  }
   // Saves photos in `media` as the draft's, for a message sending them;
   // they stay the draft's until the message's write takes them (see
   // `writeLog`).

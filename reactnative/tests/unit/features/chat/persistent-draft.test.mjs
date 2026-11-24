@@ -9,20 +9,15 @@ import {
   replies,
   tick,
   sendAudio,
+  say,
 } from "../../../helpers/sqlite.mjs";
 
 // These drafts hold text only.
-const noPhotos = {
-  initial: [],
-  read: async () => [],
-  add: async () => [],
-  remove: async () => [],
-  list: async () => [],
-};
-const noRecording = {
-  initial: null,
-  read: async () => null,
-  remove: async () => {},
+const noPhotos = { initial: [], add: async () => [], remove: async () => [] };
+const noRecording = { initial: null, remove: async () => {} };
+const unsent = {
+  send: async () => assert.fail("nothing is sent"),
+  sendRecording: async () => assert.fail("nothing is sent"),
 };
 
 test("typing saves once it pauses; explicit flush persists the latest text without trimming", (t) => {
@@ -38,6 +33,7 @@ test("typing saves once it pauses; explicit flush persists the latest text witho
     () => assert.fail("write failed"),
     noPhotos,
     noRecording,
+    unsent,
   );
   try {
     // Each edit restarts the wait: one write, 400 ms after the last.
@@ -62,12 +58,10 @@ test("typing saves once it pauses; explicit flush persists the latest text witho
   }
 });
 
-test("a send saves the message as the draft first, and nothing clears it before the message is saved", async () => {
+test("a send saves the message as the draft first, and the draft takes no edit until it is answered", async () => {
   const writes = [];
+  const sent = [];
   let finish;
-  const saving = new Promise((resolve) => {
-    finish = resolve;
-  });
   const draft = new PersistentDraft(
     1,
     "chat",
@@ -78,22 +72,31 @@ test("a send saves the message as the draft first, and nothing clears it before 
     () => {},
     noPhotos,
     noRecording,
+    {
+      send: (message) => {
+        sent.push(message);
+        return new Promise((resolve) => (finish = resolve));
+      },
+      sendRecording: unsent.sendRecording,
+    },
   );
   try {
     draft.edit("original edited");
-    const sent = draft.submit(
-      () => saving,
-      () => {},
-      false,
-    );
-    await draft.flush();
-    // While the message is being saved, the saved draft holds it.
-    assert.equal(writes.at(-1), "original edited");
-    finish("refused");
-    await sent;
-    // Refused, it stays the draft, saved as shown.
+    const sending = draft.send();
+    assert.equal(draft.sending, true);
+    assert.equal(await draft.send(), "refused");
+    await tick();
+    assert.deepEqual(writes, ["original edited"]);
+    assert.deepEqual(sent, [{ text: "original edited", photos: [] }]);
+    draft.edit("typed meanwhile");
     assert.equal(draft.value.text, "original edited");
-    assert.equal(writes.at(-1), "original edited");
+    assert.equal(draft.unsaved, false);
+    finish("refused");
+    assert.equal(await sending, "refused");
+    // Refused, it never left the draft, saved as shown.
+    assert.equal(draft.sending, false);
+    assert.equal(draft.value.text, "original edited");
+    assert.deepEqual(writes, ["original edited"]);
   } finally {
     draft.close();
   }
@@ -113,6 +116,7 @@ test("failed writes retain a dirty draft for retry; closed sessions cannot write
     () => {},
     noPhotos,
     noRecording,
+    unsent,
   );
   draft.edit("kept");
   const failed = await draft.flush();
@@ -172,13 +176,12 @@ test("drafts stay isolated per chat, and a draft alone does not make the new cha
   }
 });
 
-// The new chat's first message is held while it is written, and a second
-// send is refused meanwhile. Until the write commits the saved draft holds
-// the message, so it survives a failed write; what is typed meanwhile is
-// saved once the message is, whether at once or after saving again.
+// The new chat's first message is held while it is written. Until the
+// write commits the saved draft holds the message, so it survives a failed
+// write, and the draft takes no edit and no second send meanwhile.
 for (const kind of ["text", "audio"])
   for (const outcome of ["commit", "rollback"])
-    test(`a held first ${kind} send keeps newer typing with its outcome (${outcome})`, async () => {
+    test(`a held first ${kind} send keeps the draft as it was until its outcome (${outcome})`, async () => {
       const { store, sqlite, failRead } = connect();
       await store.initialize();
       let release, entered;
@@ -199,35 +202,20 @@ for (const kind of ["text", "audio"])
       });
       try {
         const draft = controller.state.getState().draft;
-        let sending;
-        if (kind === "text") {
-          draft.edit("message to send");
-          sending = draft.submit(
-            (text) => controller.send(text, []),
-            () => {},
-            false,
-          );
-        } else {
-          sending = sendAudio(controller, { data: "UklGRg==", format: "wav" });
-        }
+        draft.edit("typed");
+        await draft.flush();
+        const sending =
+          kind === "text"
+            ? controller.send()
+            : sendAudio(controller, { data: "UklGRg==", format: "wav" });
         let result = null;
         sending.then((value) => (result = value));
         await writing;
-        // A second send is refused while the first is held.
-        assert.equal(
-          await (kind === "text"
-            ? controller.send("refused", [])
-            : sendAudio(controller, { data: "UklGRg==", format: "wav" })),
-          "refused",
-        );
-        const sent = kind === "text" ? "message to send" : "";
-        draft.edit("typed while sending");
-        await draft.flush();
-        assert.equal(
-          await store.readDraft("chat"),
-          kind === "text" ? sent : "typed while sending",
-        );
-        draft.edit("latest");
+        assert.equal(draft.sending, true);
+        // A second send and an edit are refused while the first is held.
+        assert.equal(await say(controller, "refused"), "refused");
+        assert.equal(draft.value.text, "typed");
+        assert.equal(await store.readDraft("chat"), "typed");
         release();
         for (let turn = 0; turn < 5; turn++) await tick();
         const phase = () =>
@@ -236,21 +224,19 @@ for (const kind of ["text", "audio"])
           assert.equal(phase(), "unsaved");
           assert.equal(result, null, "the send waits for its message");
           assert.deepEqual(await savedChats(store), []);
-          if (kind === "text")
-            assert.equal(await store.readDraft("chat"), sent);
+          assert.equal(await store.readDraft("chat"), "typed");
           assert.equal(controller.command({ kind: "save-again" }), null);
         }
         assert.equal(await sending, "saved");
-        await tick();
-        await draft.flush();
+        assert.equal(draft.sending, false);
         assert.equal(
           controller.state.getState().draft,
           draft,
           "the first send does not remount the composer",
         );
-        assert.equal(draft.chatId, "chat");
-        assert.equal(draft.value.text, "latest");
-        assert.equal(await store.readDraft("chat"), "latest");
+        const left = kind === "text" ? "" : "typed";
+        assert.equal(draft.value.text, left);
+        assert.equal(await store.readDraft("chat"), left);
         assert.deepEqual(
           (await savedChats(store)).map((chat) => chat.id),
           ["chat"],

@@ -10,7 +10,7 @@ import {
   tick,
   workspace as startWorkspace,
   sendAudio,
-  draftPhotos,
+  say,
 } from "../../../helpers/sqlite.mjs";
 import { NOT_CONNECTED } from "../../../../src/features/chat/runtime/chatRuntime.ts";
 import {
@@ -19,7 +19,7 @@ import {
 } from "../../../../src/features/chat/runtime/machine.ts";
 import { completeReply } from "../../../../src/providers/openrouter/transport.ts";
 
-const { MODEL_IN_USE, NOTHING_RUNNING, WRITING } = machineTests;
+const { MODEL_IN_USE, NOTHING_RUNNING } = machineTests;
 
 // A chat's workspace against real SQLite, with a reply port the test
 // answers by hand.
@@ -46,7 +46,7 @@ const shape = (log) =>
 test("a message is saved before its request; a failed reply is last, and a retry replaces it", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
-    const sending = workspace.send("Hello", []);
+    const sending = say(workspace, "Hello");
     assert.equal(requests.length, 0, "the request waits for the write");
     assert.equal(await sending, "saved");
     await tick();
@@ -103,7 +103,7 @@ test("a message is saved before its request; a failed reply is last, and a retry
 test("Stop reaches only the open chat; a stopped reply keeps what it wrote and late results are ignored", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
-    await workspace.send("Wait", []);
+    await say(workspace, "Wait");
     await tick();
     requests[0].onText("Part");
     assert.equal(await workspace.select(null), true);
@@ -151,7 +151,7 @@ test("a delete whose store throws something that isn't an Error still leaves the
 test("deleting a chat that is writing stops it, and nothing it was doing writes it again", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
-    await workspace.send("Wait", []);
+    await say(workspace, "Wait");
     await tick();
     assert.equal(await workspace.remove("chat"), true);
     assert.equal(requests[0].signal.aborted, true);
@@ -175,13 +175,13 @@ test("without a key nothing is saved or sent; a failed save sends nothing until 
     apiKey: () => key,
   });
   try {
-    assert.equal(await workspace.send("Hello", []), "refused");
+    assert.equal(await say(workspace, "Hello"), "refused");
     assert.equal(workspace.state.getState().error?.message, NOT_CONNECTED);
     assert.equal((await readLatest(store)).chats.length, 0);
     key = "test-key";
     sqlite.exec(`CREATE TRIGGER fail_write BEFORE INSERT ON entries
       BEGIN SELECT RAISE(ABORT, 'simulated disk failure'); END;`);
-    const sending = workspace.send("Hello", []);
+    const sending = say(workspace, "Hello");
     await tick();
     assert.equal(openChat(workspace).phase.kind, "unsaved");
     assert.equal(workspace.refusal("send"), UNSAVED);
@@ -205,7 +205,7 @@ test("without a key nothing is saved or sent; a failed save sends nothing until 
 test("a reply whose save fails is kept and closes only its chat; saving it again writes it", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
-    await workspace.send("Hello", []);
+    await say(workspace, "Hello");
     await tick();
     sqlite.exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON entries
       WHEN json_extract(NEW.body, '$.status') = 'complete'
@@ -216,11 +216,11 @@ test("a reply whose save fails is kept and closes only its chat; saving it again
     assert.equal(chat.phase.kind, "unsaved");
     assert.equal(chat.log.at(-1).text, "Kept reply");
     assert.equal(workspace.state.getState().error, null);
-    assert.equal(await workspace.send("Blocked?", []), "refused");
+    assert.equal(await say(workspace, "Blocked?"), "refused");
     assert.equal(workspace.state.getState().error?.message, UNSAVED);
     // Another chat goes on meanwhile.
     assert.equal(await workspace.select(null), true);
-    assert.equal(await workspace.send("Elsewhere", []), "saved");
+    assert.equal(await say(workspace, "Elsewhere"), "saved");
     await tick();
     assert.equal(requests.length, 2);
     sqlite.exec("DROP TRIGGER fail_reply");
@@ -239,15 +239,14 @@ test("a reply whose save fails is kept and closes only its chat; saving it again
   }
 });
 
-test("two sends at once take one; a reply in another chat is saved while this one is open", async () => {
+test("a send while one is sent is refused; a reply in another chat is saved while this one is open", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
     const results = await Promise.all([
-      workspace.send("First", []),
-      workspace.send("Second", []),
+      say(workspace, "First"),
+      say(workspace, "Second"),
     ]);
     assert.deepEqual(results, ["saved", "refused"]);
-    assert.equal(workspace.state.getState().error?.message, WRITING);
     await tick();
     await workspace.select(null);
     const fresh = workspace.state.getState().open.getState().id;
@@ -271,18 +270,21 @@ test("two sends at once take one; a reply in another chat is saved while this on
 test("disposing while the message is written sends no request; it opens failed, to retry or discard", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   const write = store.writeLog.bind(store);
-  let release;
+  let release, entered;
   const gate = new Promise((resolve) => {
     release = resolve;
   });
+  const writing = new Promise((resolve) => (entered = resolve));
   store.writeLog = async (...args) => {
     const list = await write(...args);
+    entered();
     await gate;
     return list;
   };
   try {
     // Its send is answered by the write, which disposing stops waiting for.
-    void workspace.send("Save first", []);
+    void say(workspace, "Save first");
+    await writing;
     const disposing = workspace.dispose();
     release();
     await disposing;
@@ -346,7 +348,7 @@ test("a recording and its levels are sent and survive a failure and its retry", 
 test("a chunk changes only the reply's streamed text: the chat's snapshot and storage stay as they were", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
-    await workspace.send("Stream", []);
+    await say(workspace, "Stream");
     await tick();
     const view = workspace.state.getState().open;
     const before = view.getState();
@@ -381,7 +383,7 @@ test("a reply cut short by the model's limit or a timeout ends with why", async 
       models: { contextLength: () => null, maxOutput: () => 1 },
     });
     try {
-      await workspace.send("Question", []);
+      await say(workspace, "Question");
       await tick();
       requests[0].answer("Half an ans", "test/model", ending);
       await tick();
@@ -405,7 +407,7 @@ test("a reply's time is what its request took, on the runtime's monotonic clock"
     now: () => now,
   });
   try {
-    await workspace.send("Hello", []);
+    await say(workspace, "Hello");
     await tick();
     now = 900;
     clock = 1250;
@@ -414,7 +416,7 @@ test("a reply's time is what its request took, on the runtime's monotonic clock"
     assert.equal((await saved(store)).at(-1).elapsedMillis, 1250);
     assert.equal((await saved(store)).at(-1).postedAt, 900);
     now = 50_000;
-    await workspace.send("Again", []);
+    await say(workspace, "Again");
     await tick();
     now = 3400;
     clock = 1650;
@@ -442,7 +444,7 @@ test("a chat keeps its model while it replies; a switch after it keeps the draft
   });
   try {
     await workspace.chooseModel("alpha");
-    assert.equal(await workspace.send("hello", []), "saved");
+    assert.equal(await say(workspace, "hello"), "saved");
     await tick();
     const draft = workspace.state.getState().draft;
     draft.edit("next message");
@@ -468,7 +470,7 @@ test("a chat keeps its model while it replies; a switch after it keeps the draft
     // The default model is for chats with nothing in them.
     defaultModel = "new-global-default";
     workspace.inputsChanged();
-    assert.equal(await workspace.send("next", []), "saved");
+    assert.equal(await say(workspace, "next"), "saved");
     await tick();
     assert.deepEqual(
       requests.map((request) => request.settings.model),
@@ -484,7 +486,7 @@ test("a failed open keeps the open chat and its draft; deleting the open chat op
   const { store, sqlite, failRead, requests, workspace } = await setup();
   await appendTurn(store, "b", "B", "reply B", 1);
   try {
-    await workspace.send("A", []);
+    await say(workspace, "A");
     await tick();
     const draft = workspace.state.getState().draft;
     draft.edit("private A draft");
@@ -518,19 +520,7 @@ const draftText = (sqlite) =>
   sqlite.prepare("SELECT text FROM drafts WHERE chat_key = 'chat'").get()
     ?.text ?? "";
 
-// Sent as the composer sends it: the draft's photos read, then its text
-// submitted.
-async function submit(workspace, allowEmpty) {
-  const draft = workspace.state.getState().draft;
-  const photos = await draftPhotos(draft);
-  return draft.submit(
-    (text) => workspace.send(text, photos),
-    () => {},
-    allowEmpty,
-  );
-}
-
-test("a message whose write fails stays the draft until a write takes it, and what is typed after it is kept", async () => {
+test("a message whose write fails stays the draft until a write takes it, and the draft takes no edit meanwhile", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   const write = store.writeLog.bind(store);
   store.writeLog = async () => {
@@ -541,13 +531,13 @@ test("a message whose write fails stays the draft until a write takes it, and wh
     await draft.addPhotos([MOCK_PHOTO]);
     draft.edit("Keep me");
     let result = null;
-    const sending = submit(workspace, true);
+    const sending = workspace.send();
     sending.then((value) => (result = value));
     for (let turn = 0; turn < 5; turn++) await tick();
     assert.equal(openChat(workspace).phase.kind, "unsaved");
     assert.equal(requests.length, 0);
     draft.edit("Typed after");
-    await draft.flush();
+    assert.equal(draft.value.text, "Keep me");
     // The database as the app would find it opened again now.
     assert.equal(count(sqlite, "entries"), 0);
     assert.equal(draftText(sqlite), "Keep me");
@@ -559,8 +549,10 @@ test("a message whose write fails stays the draft until a write takes it, and wh
     const [message] = await saved(store);
     assert.equal(message.text, "Keep me");
     assert.equal(message.photos.length, 1);
-    assert.equal(draftText(sqlite), "Typed after");
+    assert.equal(draftText(sqlite), "");
     assert.equal(count(sqlite, "draft_photos"), 0);
+    assert.equal(draft.value.text, "");
+    assert.deepEqual(draft.getPhotos(), []);
   } finally {
     await workspace.dispose();
     sqlite.close();
@@ -585,10 +577,7 @@ test("the write of a message takes it from the draft in the same transaction", a
     await draft.addPhotos([MOCK_PHOTO]);
     draft.edit("Hello");
     await draft.flush();
-    assert.equal(
-      await workspace.send("Hello", await draftPhotos(draft)),
-      "saved",
-    );
+    assert.equal(await workspace.send(), "saved");
     // The message, and its reply saved as one the app closed on.
     assert.deepEqual(after[0], { entries: 2, text: "", photos: 0 });
   } finally {
@@ -646,7 +635,7 @@ test("a reply whose usage the provider misreports is saved with those counts unk
   try {
     const turns = Math.max(BAD_COUNTS.length, BAD_COSTS.length);
     for (let sent = 0; sent < turns; sent++) {
-      assert.equal(await workspace.send(`Hello ${sent}`, []), "saved");
+      assert.equal(await say(workspace, `Hello ${sent}`), "saved");
       for (let step = 0; step < 5; step++) await tick();
       assert.equal(openChat(workspace).phase.kind, "ready");
     }
@@ -683,7 +672,7 @@ test("an entry the app couldn't read back is never written: its write fails and 
     }),
   });
   try {
-    assert.equal(await workspace.send("Hello", []), "saved");
+    assert.equal(await say(workspace, "Hello"), "saved");
     for (let turn = 0; turn < 5; turn++) await tick();
     const { phase } = openChat(workspace);
     assert.equal(phase.kind, "unsaved");

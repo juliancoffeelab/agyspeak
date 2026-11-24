@@ -9,7 +9,7 @@ import {
   tick,
   workspace,
   sendAudio,
-  draftPhotos,
+  say,
 } from "../../../helpers/sqlite.mjs";
 import {
   COMPACT_AT_MEDIA_BYTES,
@@ -90,10 +90,7 @@ test("a message or recording over its share is refused before it is saved, as is
       model === "small" ? CONTEXT_FLOOR - 1 : CONTEXT_FLOOR,
   });
   try {
-    assert.equal(
-      await controller.send(words(BUDGET.message + 1), []),
-      "refused",
-    );
+    assert.equal(await say(controller, words(BUDGET.message + 1)), "refused");
     assert.equal(controller.state.getState().error?.message, MESSAGE_TOO_LONG);
     // A recording's size is its duration's.
     let seconds = 1;
@@ -112,7 +109,7 @@ test("a message or recording over its share is refused before it is saved, as is
       RECORDING_TOO_LONG,
     );
     await controller.chooseModel("small");
-    assert.equal(await controller.send("hi", []), "refused");
+    assert.equal(await say(controller, "hi"), "refused");
     assert.equal(controller.state.getState().error?.message, CONTEXT_TOO_SMALL);
     assert.deepEqual(await savedChats(store), []);
     assert.equal(
@@ -131,16 +128,16 @@ test("a send that needs room waits for its compaction, which is written with it;
   const { store, sqlite, controller, requests, answer } = await setup();
   try {
     const big = words(BUDGET.message);
-    assert.equal(await controller.send(big, []), "saved");
+    assert.equal(await say(controller, big), "saved");
     assert.equal(isSummary(await answer("ok")), false);
     // The second message of its share needs the first compacted away. Its
     // send is answered once it is saved.
-    const second = controller.send(big, []);
+    const second = say(controller, big);
     await tick();
     assert.equal(openChat(controller).phase.kind, "making-room");
     assert.equal(requests.length, 2);
     assert.ok(isSummary(requests[1]));
-    assert.equal(await controller.send("another", []), "refused");
+    assert.equal(await say(controller, "another"), "refused");
     // Nothing of it is saved until its room is made.
     assert.equal((await startAt(store, "chat")).log.length, 2);
     await answer("the record");
@@ -157,11 +154,7 @@ test("a send that needs room waits for its compaction, which is written with it;
     const saved = (await startAt(store, "chat")).log;
     const draft = controller.state.getState().draft;
     draft.edit(big);
-    const third = draft.submit(
-      (text) => controller.send(text, []),
-      () => {},
-      false,
-    );
+    const third = controller.send();
     await tick();
     await tick();
     assert.equal(openChat(controller).phase.kind, "making-room");
@@ -217,7 +210,7 @@ for (const ending of ["stopped", "unsaved"])
     try {
       const recording = longest();
       if (ending === "stopped") {
-        assert.equal(await controller.send(words(BUDGET.message), []), "saved");
+        assert.equal(await say(controller, words(BUDGET.message)), "saved");
         await answer("ok");
       }
       const write = store.writeLog.bind(store);
@@ -265,11 +258,12 @@ for (const ending of ["stopped", "unsaved"])
 test("a message sent while the chat compacts waits for it and is sent after it", async () => {
   const { store, sqlite, controller, open, answer } = await setup();
   try {
-    assert.equal(await controller.send("hello", []), "saved");
+    assert.equal(await say(controller, "hello"), "saved");
     await answer("ok");
     assert.equal(controller.command({ kind: "compact" }), null);
     await tick();
-    const next = controller.send("next", []);
+    const next = say(controller, "next");
+    await tick();
     assert.equal(openChat(controller).phase.kind, "making-room");
     assert.equal(open().length, 1, "no request of its own");
     assert.ok(isSummary(await answer("the record")));
@@ -290,7 +284,7 @@ test("a message sent while the chat compacts waits for it and is sent after it",
 test("a chat deleted while it is compacted gets no late summary", async () => {
   const { sqlite, controller, open, answer } = await setup();
   try {
-    assert.equal(await controller.send("hello", []), "saved");
+    assert.equal(await say(controller, "hello"), "saved");
     await answer("ok");
     assert.equal(controller.command({ kind: "compact" }), null);
     await tick();
@@ -328,7 +322,7 @@ test("large photos start a compaction by their bytes, and the summariser is give
   const send = async (text) => {
     const draft = controller.state.getState().draft;
     await draft.addPhotos([photo]);
-    return controller.send(text, await draftPhotos(draft));
+    return say(controller, text);
   };
   try {
     assert.equal(await send("one"), "saved");

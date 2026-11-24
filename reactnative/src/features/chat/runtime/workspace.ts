@@ -7,7 +7,7 @@ import {
   type ChatView,
   type Input,
 } from "./chatRuntime.ts";
-import { validatePhotos } from "./inputLimits.ts";
+import { photosIssue, validatePhotos } from "./inputLimits.ts";
 import {
   replyRequest,
   summarizeLevels,
@@ -17,7 +17,7 @@ import {
   type PhotoRef,
 } from "./log.ts";
 import { openChat, refusal, step, type Command } from "./machine.ts";
-import { PersistentDraft, type DraftOperation } from "./PersistentDraft.ts";
+import { PersistentDraft, type DraftMessage } from "./PersistentDraft.ts";
 import type { TurnResult } from "./draft.ts";
 import type {
   ChatList,
@@ -31,7 +31,6 @@ import type {
   AudioInput,
   ChatSummary,
   PhotoAttachment,
-  PhotoInput,
   PhotoReference,
 } from "../storage/contracts.ts";
 import {
@@ -48,12 +47,6 @@ import { captureAsync } from "../../../utils/result.ts";
 
 const DRAFT_UNSAVED =
   "Couldn’t save the message you were typing. Leaving the app will lose it.";
-const PHOTOS_UNSHOWN =
-  "Couldn’t show the photos given back to the message you were typing. They are still saved with it.";
-const PHOTOS_UNREAD =
-  "Couldn’t read the photos of the message you were typing. They are still saved with it.";
-const RECORDING_UNSHOWN =
-  "Couldn’t show the recording given back to the message you were typing. It is still saved with it.";
 const RECORDING_UNSAVED = "Couldn’t save the recording.";
 const KEPT_DRAFT_UNSAVED =
   "Couldn’t save the message you were typing in that chat. Leaving the app will lose it.";
@@ -109,15 +102,6 @@ const messagePhoto = (photo: PhotoAttachment): PhotoRef => ({
 const RUNNING = ["making-room", "writing", "compacting", "continuing"];
 const errorText = (cause: unknown) =>
   cause instanceof Error ? cause.message : String(cause);
-
-// What the person is told when the draft's `operation` fails: a read
-// leaves what was saved as it was.
-const DRAFT_FAILED: Record<DraftOperation, string> = {
-  save: DRAFT_UNSAVED,
-  "list-photos": PHOTOS_UNSHOWN,
-  "read-photos": PHOTOS_UNREAD,
-  "read-recording": RECORDING_UNSHOWN,
-};
 
 export class ChatWorkspace {
   readonly state: StoreApi<WorkspaceState>;
@@ -210,8 +194,7 @@ export class ChatWorkspace {
         store.writeLog(id, keep, entries, sent, model, now),
       onList: (list) => this.applyList(list),
       onSaved: () => this.answer(id, "saved"),
-      // The message is the draft's again (see `PersistentDraft.submit`); a
-      // recording never left the saved draft.
+      // The message never left the saved draft (see `PersistentDraft`).
       onReturned: () => this.answer(id, "refused"),
       now: this.options.now,
     });
@@ -250,18 +233,23 @@ export class ChatWorkspace {
       chatId,
       draft.text,
       (value) => store.saveDraft(chatId, value),
-      (failure) => this.failed(DRAFT_FAILED[failure.operation], failure.cause),
+      (cause) => this.failed(DRAFT_UNSAVED, cause),
       {
         initial: draft.photos,
-        read: () => store.readPhotoDraftData(chatId),
-        add: (inputs) => store.addPhotoDraft(chatId, inputs),
-        remove: (id) => store.removePhotoDraft(chatId, id),
-        list: () => store.readPhotoDraft(chatId),
+        // A photo is checked once, as it is attached.
+        add: (inputs) => {
+          validatePhotos(inputs);
+          return store.addPhotoDraft(chatId, inputs);
+        },
+        remove: (key) => store.removePhotoDraft(chatId, key),
       },
       {
         initial: draft.recording,
-        read: () => store.readRecordingDraft(chatId),
         remove: () => store.removeRecordingDraft(chatId),
+      },
+      {
+        send: (message) => this.dispatchMessage(message),
+        sendRecording: (audio) => this.dispatchRecording(audio),
       },
     );
   }
@@ -329,33 +317,30 @@ export class ChatWorkspace {
     return new Promise((resolve) => this.sending.set(chatId, resolve));
   }
 
-  // Sends words and photos in the open chat. The photos are the draft's,
-  // as it holds them now; they are saved for the message before it is sent,
-  // and shown taken from the draft once the chat takes it.
-  async send(text: string, photos: PhotoInput[]): Promise<TurnResult> {
+  // Sends the open draft's text and photos, as saved, in the open chat.
+  send(): Promise<TurnResult> {
+    return this.current.draft.send();
+  }
+  private async dispatchMessage(message: DraftMessage): Promise<TurnResult> {
+    // Disposed while its text was saved, it is the draft's still.
+    if (this.disposed) return "refused";
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
-    const draft = this.current.draft;
     const runtime = this.openRuntime;
-    const chatId = runtime.view.getState().id;
-    try {
-      if (photos.length) validatePhotos(photos);
-    } catch (cause) {
-      return this.reject(errorText(cause));
-    }
-    const listed = draft.getPhotos();
-    const issue = this.sendIssue({ kind: "text", text, photos: listed });
+    const { text, photos } = message;
+    const issue =
+      photosIssue(photos) ?? this.sendIssue({ kind: "text", text, photos });
     if (issue) return this.reject(issue);
     runtime.addThumbnails(
-      Object.fromEntries(listed.map((photo) => [photo.key, photo.thumbnail])),
+      Object.fromEntries(photos.map((photo) => [photo.key, photo.thumbnail])),
     );
     const refused = runtime.dispatch({
       kind: "send",
       text: text.trim(),
-      photos: listed.map(messagePhoto),
+      photos: photos.map(messagePhoto),
     });
-    if (refused) return this.reject(refused);
-    if (photos.length) draft.consumePhotos();
-    return this.answered(chatId);
+    return refused
+      ? this.reject(refused)
+      : this.answered(runtime.view.getState().id);
   }
 
   // Saves a recording as the open draft's, to be sent with
@@ -400,8 +385,7 @@ export class ChatWorkspace {
   // Sends the open draft's recording, saved already, so its bytes are
   // stored once however often it is sent.
   sendRecording(): Promise<TurnResult> {
-    const draft = this.current.draft;
-    return draft.submitRecording((audio) => this.dispatchRecording(audio));
+    return this.current.draft.sendRecording();
   }
   private async dispatchRecording(audio: AudioRef): Promise<TurnResult> {
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
@@ -590,11 +574,8 @@ export class ChatWorkspace {
     this.disposed = true;
     for (const runtime of this.runtimes.values()) await runtime.dispose();
     this.runtimes.clear();
-    // A message no write took is given back, so its draft saves it with
-    // what was typed since.
+    // A message no write took is given back; it never left its draft.
     for (const id of [...this.sending.keys()]) this.answer(id, "refused");
-    for (const draft of [this.current.draft, ...this.retained.values()])
-      await draft.settled();
     await this.flushDraft();
     this.current.draft.close();
     // A kept draft that still can't be saved is lost: nothing is left

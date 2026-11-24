@@ -12,6 +12,11 @@ import type { CameraCapturedPicture } from "expo-camera";
 import type { PhotoInput } from "./storage/contracts";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
 import { removeFile } from "../../device/files";
+import { mapErr, orThrow } from "../../utils/result";
+
+// A photo the draft couldn't save is told as the composer's error.
+const attached = (result: Awaited<ReturnType<PersistentDraft["addPhotos"]>>) =>
+  orThrow(mapErr(result, (failure) => failure.cause));
 
 export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
   const photos = useSyncExternalStore(draft.subscribe, draft.getPhotos);
@@ -135,7 +140,8 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
         throw new Error(
           `Keep photos under ${megabytes(MAX_PHOTO_BYTES)} per message.`,
         );
-      if (activeRef.current && !draft.suspended) await draft.addPhotos(added);
+      if (activeRef.current && !draft.suspended)
+        attached(await draft.addPhotos(added));
     } finally {
       lockedRef.current = false;
       if (mountedRef.current) setPicking(false);
@@ -147,7 +153,7 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
     const input = await normalize(photo);
     if (!activeRef.current || draft.suspended)
       throw new Error("Return to the chat to attach your photo.");
-    await draft.addPhotos([input]);
+    attached(await draft.addPhotos([input]));
   }
   return {
     cameraOpen,
@@ -157,7 +163,5 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
     picking,
     pick,
     remove: (key: string) => draft.removePhoto(key),
-    read: () => draft.readPhotos(),
-    isActive: () => activeRef.current,
   };
 }
