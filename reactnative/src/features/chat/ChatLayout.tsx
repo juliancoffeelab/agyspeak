@@ -69,7 +69,7 @@ export function ChatBody({
         />
       )}
       {error !== null && (
-        <Toast message={error} onDismiss={() => commands.dismissError()} />
+        <Toast failed={error} onDismiss={() => commands.dismissError()} />
       )}
       <Conversation
         key={activeId}

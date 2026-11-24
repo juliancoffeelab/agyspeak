@@ -253,6 +253,24 @@ export const tick = () => new Promise((resolve) => setImmediate(resolve));
 export const openChat = (workspace) =>
   workspace.state.getState().open.getState().chat;
 
+// Chat `chatId`'s draft photos as saved, as its draft lists them.
+export const savedPhotos = (sqlite, chatId) =>
+  sqlite
+    .prepare(
+      `SELECT CAST(d.media_id AS TEXT) AS key, m.thumbnail, d.width, d.height,
+        d.encoded_length AS encodedLength
+      FROM draft_photos d JOIN media m ON m.id = d.media_id
+      WHERE d.chat_key = ? ORDER BY d.media_id`,
+    )
+    .all(chatId)
+    .map((row) => ({ ...row }));
+
+// Sends `text`, typed into the open draft, with the photos it holds.
+export function say(workspace, text) {
+  workspace.state.getState().draft.edit(text);
+  return workspace.send();
+}
+
 // Sends a recording as the composer does: saved as the draft's, then sent.
 export const sendAudio = async (workspace, audio) =>
   (await workspace.stageRecording(audio))

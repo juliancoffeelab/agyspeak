@@ -3,13 +3,7 @@ import { z } from "zod";
 
 import { historyEntry, type HistoryRows } from "../../../migrations/index.ts";
 import type { Connection, OrderedDatabase } from "../../../storage/database.ts";
-import type {
-  AudioRef,
-  Entry,
-  Log,
-  PhotoRef,
-  UserEntry,
-} from "../runtime/log.ts";
+import type { AudioRef, Entry, Log, UserEntry } from "../runtime/log.ts";
 import type {
   PhotoInput,
   PhotoAttachment,
@@ -33,10 +27,10 @@ type Row<T extends keyof HistoryRows, K extends keyof HistoryRows[T]> = Pick<
 
 type PhotoRow = Row<
   "draft_photos",
-  "id" | "thumbnail" | "width" | "height" | "encoded_length"
->;
+  "media_id" | "width" | "height" | "encoded_length"
+> & { thumbnail: string };
 const toAttachment = (row: PhotoRow): PhotoAttachment => ({
-  id: row.id,
+  key: String(row.media_id),
   thumbnail: row.thumbnail,
   width: row.width,
   height: row.height,
@@ -77,6 +71,9 @@ export type Conversation = {
 // Results name the records they affect. `seq` orders results by when their
 // operation ran, so a caller can reject a read older than one it applied.
 export type ChatList = { seq: number; chats: ChatSummary[] };
+// What a write of a chat's log left: the list of chats, and the chat's
+// draft, both read in the write's transaction.
+export type WrittenLog = { list: ChatList; draft: DraftContents };
 export type NewChat = {
   id: string;
   selectedModel: string | null;
@@ -86,12 +83,6 @@ export type Workspace = ChatList & {
   chat: Conversation;
   draft: DraftContents;
 };
-// Media saved for a message about to be sent, by the key its entry names.
-export type StagedPhotos = {
-  photos: PhotoRef[];
-  thumbnails: Record<string, string>;
-};
-
 // A stored entry's body, read at the boundary: malformed JSON or a shape
 // this version doesn't write is rejected.
 function parseEntry(body: string, position: number): Entry {
@@ -144,6 +135,8 @@ export class ChatRepository {
             FROM entries, json_each(entries.body, '$.photos') AS photo
           UNION ALL
           SELECT CAST(media_id AS TEXT) FROM draft_recordings
+          UNION ALL
+          SELECT CAST(media_id AS TEXT) FROM draft_photos
         )`,
       );
     });
@@ -262,7 +255,7 @@ export class ChatRepository {
   // the app couldn't read back fails the write. The message `sent` from
   // the draft is taken from it: its text, unless it is a recording, and
   // its photos. A chat's first message titles it and fixes the model it was
-  // sent with, `model`.
+  // sent with, `model`. It resolves with what the draft holds after it.
   writeLog(
     chatId: string,
     keep: number,
@@ -270,7 +263,7 @@ export class ChatRepository {
     sent: UserEntry | null,
     model: string,
     now: number,
-  ): Promise<ChatList> {
+  ): Promise<WrittenLog> {
     return this.transaction(async (tx) => {
       const bodies = entries.map((entry, offset) => {
         const body = JSON.stringify(entry);
@@ -298,12 +291,14 @@ export class ChatRepository {
         );
       if (sent !== null && sent.audio === null)
         await tx.runAsync("DELETE FROM drafts WHERE chat_key = ?", chatId);
-      if (sent !== null && sent.photos.length > 0)
+      // The message is its recording's and photos' place now, and its
+      // draft's no more.
+      for (const photo of sent?.photos ?? [])
         await tx.runAsync(
-          "DELETE FROM draft_photos WHERE chat_key = ?",
+          "DELETE FROM draft_photos WHERE chat_key = ? AND media_id = ?",
           chatId,
+          Number(photo.key),
         );
-      // The message is the recording's place now, and its draft's no more.
       if (sent?.audio)
         await tx.runAsync(
           "DELETE FROM draft_recordings WHERE chat_key = ? AND media_id = ?",
@@ -328,7 +323,10 @@ export class ChatRepository {
           now,
           chatId,
         );
-      return this.readList(tx);
+      return {
+        list: await this.readList(tx),
+        draft: await this.readDraftContents(tx, chatId),
+      };
     });
   }
 
@@ -366,9 +364,6 @@ export class ChatRepository {
     });
   }
 
-  readRecordingDraft(chatId: string): Promise<AudioRef | null> {
-    return this.db.run((db) => this.readRecordingDraftFrom(db, chatId));
-  }
   // Removes the draft's recording and its bytes.
   removeRecordingDraft(chatId: string): Promise<void> {
     return this.transaction(async (tx) => {
@@ -381,40 +376,6 @@ export class ChatRepository {
         "DELETE FROM draft_recordings WHERE chat_key = ?",
         chatId,
       );
-    });
-  }
-
-  // Saves the draft's photos for a message about to be sent, leaving the
-  // draft as it is until the message's write takes it (see `writeLog`).
-  stagePhotoDraft(chatId: string): Promise<StagedPhotos> {
-    return this.transaction(async (tx) => {
-      const rows = await tx.getAllAsync<
-        Row<
-          "draft_photos",
-          "data" | "thumbnail" | "width" | "height" | "encoded_length"
-        >
-      >(
-        "SELECT data, thumbnail, width, height, encoded_length FROM draft_photos WHERE chat_key = ? ORDER BY id",
-        chatId,
-      );
-      const staged: StagedPhotos = { photos: [], thumbnails: {} };
-      for (const row of rows) {
-        const result = await tx.runAsync(
-          "INSERT INTO media (chat_id, data, thumbnail) VALUES (?, ?, ?)",
-          chatId,
-          row.data,
-          row.thumbnail,
-        );
-        const key = String(result.lastInsertRowId);
-        staged.photos.push({
-          key,
-          width: row.width,
-          height: row.height,
-          encodedLength: row.encoded_length,
-        });
-        staged.thumbnails[key] = row.thumbnail;
-      }
-      return staged;
     });
   }
 
@@ -434,19 +395,9 @@ export class ChatRepository {
     });
   }
 
-  // A photo whole: one of a message, by key, or of a draft, by id.
+  // A photo whole, of a draft or a message, by key.
   readPhoto(reference: PhotoReference): Promise<PhotoInput> {
     return this.db.run(async (db) => {
-      if (reference.draft) {
-        const photo = await db.getFirstAsync<
-          Row<"draft_photos", "data" | "thumbnail" | "width" | "height">
-        >(
-          "SELECT data, thumbnail, width, height FROM draft_photos WHERE id = ?",
-          reference.id,
-        );
-        if (!photo) throw new Error("This photo is no longer available.");
-        return photo;
-      }
       const photo = await db.getFirstAsync<Row<"media", "data" | "thumbnail">>(
         "SELECT data, thumbnail FROM media WHERE id = ?",
         Number(reference.key),
@@ -465,7 +416,9 @@ export class ChatRepository {
   // Internal readers take the connection they run on; public wrappers queue.
   private async readPhotoDraftFrom(db: Reader, chatId: string) {
     const rows = await db.getAllAsync<PhotoRow>(
-      "SELECT id, thumbnail, width, height, encoded_length FROM draft_photos WHERE chat_key = ? ORDER BY id",
+      `SELECT d.media_id, m.thumbnail, d.width, d.height, d.encoded_length
+        FROM draft_photos d JOIN media m ON m.id = d.media_id
+        WHERE d.chat_key = ? ORDER BY d.media_id`,
       chatId,
     );
     return rows.map(toAttachment);
@@ -485,20 +438,9 @@ export class ChatRepository {
     return row?.text ?? "";
   }
 
-  readPhotoDraft(chatId: string): Promise<PhotoAttachment[]> {
-    return this.db.run((db) => this.readPhotoDraftFrom(db, chatId));
-  }
-  readPhotoDraftData(chatId: string): Promise<PhotoInput[]> {
-    return this.db.run(async (db) => {
-      const rows = await db.getAllAsync<
-        Row<"draft_photos", "data" | "thumbnail" | "width" | "height">
-      >(
-        "SELECT data, thumbnail, width, height FROM draft_photos WHERE chat_key = ? ORDER BY id",
-        chatId,
-      );
-      return rows;
-    });
-  }
+  // Saves photos in `media` as the draft's, for a message sending them;
+  // they stay the draft's until the message's write takes them (see
+  // `writeLog`).
   addPhotoDraft(chatId: string, photos: PhotoInput[]) {
     return this.transaction(async (tx) => {
       if (
@@ -518,26 +460,35 @@ export class ChatRepository {
         throw new Error(
           `Choose up to ${MAX_PHOTOS} photos under ${megabytes(MAX_PHOTO_BYTES)} combined.`,
         );
-      for (const photo of photos)
-        await tx.runAsync(
-          "INSERT INTO draft_photos (chat_key, data, thumbnail, width, height, encoded_length) VALUES (?, ?, ?, ?, ?, ?)",
+      for (const photo of photos) {
+        const media = await tx.runAsync(
+          "INSERT INTO media (chat_id, data, thumbnail) VALUES (?, ?, ?)",
           chatId,
           photo.data,
           photo.thumbnail,
+        );
+        await tx.runAsync(
+          "INSERT INTO draft_photos (chat_key, media_id, width, height, encoded_length) VALUES (?, ?, ?, ?, ?)",
+          chatId,
+          media.lastInsertRowId,
           photo.width,
           photo.height,
           photo.data.length,
         );
+      }
       return this.readPhotoDraftFrom(tx, chatId);
     });
   }
-  removePhotoDraft(chatId: string, id: number) {
+  // Removes a photo from the draft, and its bytes.
+  removePhotoDraft(chatId: string, key: string) {
     return this.transaction(async (tx) => {
-      await tx.runAsync(
-        "DELETE FROM draft_photos WHERE chat_key = ? AND id = ?",
+      const removed = await tx.runAsync(
+        "DELETE FROM draft_photos WHERE chat_key = ? AND media_id = ?",
         chatId,
-        id,
+        Number(key),
       );
+      if (removed.changes === 1)
+        await tx.runAsync("DELETE FROM media WHERE id = ?", Number(key));
       return this.readPhotoDraftFrom(tx, chatId);
     });
   }

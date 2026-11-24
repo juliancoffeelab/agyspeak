@@ -115,7 +115,7 @@ compaction request, leaving that chat unable to compact.
 Version 17 deleted it; `git show 9589ac5:reactnative/src/migrations/history/v16.down.sql`
 holds it.
 
-## Version 17: a reply being written saved as failed; a draft's recording
+## Version 17: a reply being written saved as failed; a draft's recording and photos in `media`
 
 `reactnative/src/migrations/history/v17.ts` changes no entry shape; `entry`
 is version 16's. It adds one table, `draft_recordings`, empty after the
@@ -127,6 +127,20 @@ it; the write of the message naming it deletes the row in the same
 transaction, so the recording is in the draft or in the log, never both and
 never neither. A send given back leaves it in the draft. The startup sweep
 keeps a `media` row a draft recording names.
+
+It rewrites `draft_photos` as references, as `draft_recordings` is: a row
+is a photo of chat `chat_key`'s draft, its bytes and thumbnail in `media`
+row `media_id` (the primary key, so the draft lists its photos in the order
+they were attached), with the `width`, `height` and `encoded_length` its
+message's photo will name; the index `draft_photos_by_chat` is on
+`(chat_key, media_id)`. The app saves a photo there when it is attached,
+both rows in one transaction, and deletes both when it is removed by hand.
+The write of a message deletes exactly the rows whose keys the message
+names, in the same transaction. The startup sweep keeps a `media` row a
+draft photo names. The step moves each existing draft photo into `media`,
+keyed after every row there (the highest id plus the photo's old id), with
+`chat_id` its `chat_key`: a draft photo whose chat is gone fails the
+upgrade, through the dangling-reference check, rather than be dropped.
 
 From this version the app saves, with a message it sends, a `failed` reply
 with empty text, ending `closed` and every other field null, and replaces it
@@ -150,7 +164,10 @@ reply was discarded as failed, and the step gives it the failed reply back.
 A failed reply version 16's step made, empty and ending `closed` after a
 message, is dropped too; version 16 reads its chat the same way. It drops
 `draft_recordings`, losing the recordings drafts hold; their `media` rows
-stay until version 16's sweep deletes them at its next start.
+stay until version 16's sweep deletes them at its next start. It moves the
+drafts' photos back from `media` into `draft_photos` with their bytes, in
+the order they were attached, their ids renumbered from 1, and deletes
+their `media` rows.
 
 `tests/unit/migrations/migrations.test.mjs` runs the step on version 16's
 baseline with logs of each shape, and the undo on them and on logs the app

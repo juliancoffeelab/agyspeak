@@ -19,12 +19,11 @@ import X from "lucide-react-native/icons/x";
 import { useRecording } from "./useRecording";
 import { PhotoCamera } from "./PhotoCamera";
 import { AttachmentMenu } from "./AttachmentMenu";
-import { usePhotoAttachments } from "./usePhotoAttachments";
+import { edited, usePhotoAttachments } from "./usePhotoAttachments";
 import { recordingSeconds } from "./runtime/compaction";
 import type {
   AudioInput,
   PhotoAttachment,
-  PhotoInput,
   PhotoReference,
 } from "./storage/contracts";
 import { notify } from "../../ui/notice";
@@ -84,7 +83,7 @@ function Composer({
       disabled={busy}
       connected={connected}
       pending={pending}
-      onSendText={(text, photos) => commands.send(text, photos).then(sent)}
+      onSendText={() => commands.send().then(sent)}
       onStopReply={() => {
         const refused = commands.command({ kind: "stop" });
         if (refused) notify("Couldn’t stop", refused);
@@ -168,7 +167,7 @@ type Props = {
   // Whether a saved key is ready to send with; only sending waits for it.
   connected: boolean;
   pending: boolean;
-  onSendText: (text: string, photos: PhotoInput[]) => Promise<TurnResult>;
+  onSendText: () => Promise<TurnResult>;
   onStopReply: () => void;
   onStageRecording: (audio: AudioInput) => Promise<boolean>;
   onSendRecording: () => Promise<TurnResult>;
@@ -195,10 +194,13 @@ function DraftComposer({
   // The draft's recording, saved; a clip just recorded is the session's
   // until it is sent, which saves it here first.
   const saved = useSyncExternalStore(draft.subscribe, draft.getRecording);
-  const savedSending = useSyncExternalStore(
-    draft.subscribe,
-    () => draft.sendingRecording,
-  );
+  // While a message is sent from the draft, what it holds is the message's:
+  // nothing of it is shown or edited, and the field's text is left as it
+  // is, cleared once the message is saved.
+  const sending = useSyncExternalStore(draft.subscribe, () => draft.sending);
+  // A text send here: its field stays hidden until it is cleared.
+  const [clearing, setClearing] = useState(false);
+  const hidden = sending || clearing;
   const images = usePhotoAttachments(active, draft);
   const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<TextInputInstance>(null);
@@ -207,8 +209,13 @@ function DraftComposer({
   // the live draft there would write the field's own text back to it a
   // moment late, which can break a word a predictive keyboard is composing
   // and lose keys. The field gets the draft as it was when this composer was
-  // made; a restored draft is written to it directly.
-  const [initialText] = useState(() => draft.value.text);
+  // made, and keeps its text while a message is sent. A field made again
+  // shows the text a saved message left in the draft (see `send`).
+  const [field, setField] = useState(() => ({
+    key: 0,
+    text: draft.value.text,
+  }));
+  const { key: fieldKey, text: fieldText } = field;
   const hasText = useSyncExternalStore(
     draft.subscribe,
     () => draft.value.text.trim().length > 0,
@@ -232,12 +239,6 @@ function DraftComposer({
       aliveRef.current = false;
     };
   }, []);
-  // A message given back to the draft is written to the field.
-  useEffect(
-    () =>
-      draft.onRestored((text) => inputRef.current?.setNativeProps({ text })),
-    [draft],
-  );
 
   async function run(action: () => Promise<void>) {
     if (lockRef.current) return;
@@ -267,15 +268,18 @@ function DraftComposer({
     else if (hasAudio) {
       if (await recording.send()) await sendRecording();
     } else {
-      const photos = images.photos.length ? await images.read() : [];
-      if (!aliveRef.current || draft.suspended || !images.isActive()) return;
-      await draft.submit(
-        (text) => onSendText(text, photos),
-        () => {
-          inputRef.current?.clear();
-        },
-        images.photos.length > 0,
-      );
+      setClearing(true);
+      try {
+        // Saved, the field shows what the write left in the draft: nothing,
+        // as a message's write leaves it, or else a field made with it.
+        if ((await onSendText()) === "saved" && aliveRef.current) {
+          const left = draft.value.text;
+          if (left === "") inputRef.current?.clear();
+          else setField((shown) => ({ key: shown.key + 1, text: left }));
+        }
+      } finally {
+        if (aliveRef.current) setClearing(false);
+      }
     }
   }
 
@@ -286,6 +290,7 @@ function DraftComposer({
   const capture = recording.state;
   const hasAudio =
     saved !== null || capture.phase === "recording" || capture.clip !== null;
+  const shownAudio = hasAudio && !hidden;
   const canSend = hasAudio || hasText || images.photos.length > 0;
   // With nothing typed or attached the primary button records.
   const primaryIssue = pending
@@ -322,7 +327,7 @@ function DraftComposer({
     images.picking ||
     capture.phase === "preparing" ||
     capture.phase === "sending" ||
-    savedSending;
+    hidden;
   // A send stays in progress until its message is saved, and Stop is how
   // one that waits for room is taken back, so only `disabled` blocks Stop.
   const primaryBlocked = pending ? disabled : blocked || !connected;
@@ -345,18 +350,24 @@ function DraftComposer({
           }}
         />
       )}
-      {images.photos.length > 0 && (
+      {images.photos.length > 0 && !hidden && (
         <ScrollView
           horizontal
           style={styles.previewStrip}
           contentContainerStyle={styles.previews}
         >
           {images.photos.map((photo, index) => (
-            <View key={photo.id}>
+            <View key={photo.key}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Open attached photo ${index + 1}`}
-                onPress={() => onOpenPhoto({ id: photo.id, draft: true })}
+                onPress={() =>
+                  onOpenPhoto({
+                    key: photo.key,
+                    width: photo.width,
+                    height: photo.height,
+                  })
+                }
               >
                 <Image
                   source={{ uri: `data:image/jpeg;base64,${photo.thumbnail}` }}
@@ -369,7 +380,7 @@ function DraftComposer({
                 accessibilityLabel={`Remove photo ${index + 1}`}
                 disabled={blocked || pending}
                 onPress={() => {
-                  void run(() => images.remove(photo.id));
+                  void run(async () => edited(await images.remove(photo.key)));
                 }}
                 style={[styles.removePhoto, { backgroundColor: colors.button }]}
               >
@@ -391,10 +402,13 @@ function DraftComposer({
       <View style={styles.row}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={hasAudio ? "Discard recording" : "Add attachment"}
+          accessibilityLabel={
+            shownAudio ? "Discard recording" : "Add attachment"
+          }
           disabled={blocked || pending}
           onPress={() => {
-            if (saved) void run(() => draft.removeRecording());
+            if (saved)
+              void run(async () => edited(await draft.removeRecording()));
             else if (hasAudio) void recording.discard();
             else setMenuOpen(true);
           }}
@@ -403,13 +417,13 @@ function DraftComposer({
             { opacity: blocked || pending ? 0.35 : 1 },
           ]}
         >
-          {hasAudio ? (
+          {shownAudio ? (
             <X size={22} strokeWidth={2} color={colors.muted} />
           ) : (
             <Plus size={22} strokeWidth={2} color={colors.muted} />
           )}
         </Pressable>
-        {hasAudio && (
+        {shownAudio && (
           <View style={styles.recording}>
             <View style={styles.wave}>
               <LiveAudioWaveform
@@ -424,10 +438,18 @@ function DraftComposer({
             </Text>
           </View>
         )}
+        {hidden && (
+          <Text
+            style={[styles.input, styles.placeholder, { color: colors.muted }]}
+          >
+            Message…
+          </Text>
+        )}
         <TextInput
+          key={fieldKey}
           ref={inputRef}
-          defaultValue={initialText}
-          editable={!draft.suspended}
+          defaultValue={fieldText}
+          editable={!draft.suspended && !hidden}
           accessibilityLabel="Message"
           placeholder="Message…"
           placeholderTextColor={colors.muted}
@@ -438,7 +460,7 @@ function DraftComposer({
           style={[
             styles.input,
             { color: colors.text },
-            hasAudio && styles.hiddenInput,
+            (hasAudio || hidden) && styles.hiddenInput,
           ]}
         />
         <Pressable

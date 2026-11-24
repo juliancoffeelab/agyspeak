@@ -83,7 +83,7 @@ test("history persists across reopening; switching and new chat preserve message
       texts((await connection.store.activate("first")).chat.log),
       ["What's up?\n你好", "A reply"],
     );
-    const list = await appendTurn(
+    const { list } = await appendTurn(
       connection.store,
       "first",
       "Follow up",
@@ -239,8 +239,8 @@ test("a recording is kept by the entry or draft that names it; one neither names
       ]),
     );
     // The message's write took the recording from its draft.
-    assert.equal(await store.readRecordingDraft("voice"), null);
-    assert.deepEqual(await store.readRecordingDraft("other"), drafted);
+    assert.equal((await store.activate("voice")).draft.recording, null);
+    assert.deepEqual((await store.activate("other")).draft.recording, drafted);
     await assert.rejects(store.readMedia([unsent]), /no longer saved/);
   } finally {
     sqlite.close();
@@ -270,10 +270,16 @@ test("opening a chat never reads its recordings' or photos' bytes; a request rea
         1,
       );
     }
-    await store.addPhotoDraft("voice", [
-      { data: "/9j/", thumbnail: "/9j/", width: 100, height: 80 },
-    ]);
-    const { photos } = await store.stagePhotoDraft("voice");
+    const photos = (
+      await store.addPhotoDraft("voice", [
+        { data: "/9j/", thumbnail: "/9j/", width: 100, height: 80 },
+      ])
+    ).map(({ key, width, height, encodedLength }) => ({
+      key,
+      width,
+      height,
+      encodedLength,
+    }));
     await store.writeLog(
       "voice",
       8,

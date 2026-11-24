@@ -92,7 +92,7 @@ function OpenHistory({ onOpenChat }: { onOpenChat: (id: string) => void }) {
   return (
     <View style={styles.screen}>
       {error !== null && (
-        <Toast message={error} onDismiss={() => commands.dismissError()} />
+        <Toast failed={error} onDismiss={() => commands.dismissError()} />
       )}
       {deleting && (
         <ConfirmDialog

@@ -442,7 +442,6 @@ export function Conversation({
                       accessibilityLabel={`Open photo ${index + 1}`}
                       onPress={() =>
                         onOpenPhoto({
-                          draft: false,
                           key: photo.key,
                           width: photo.width,
                           height: photo.height,

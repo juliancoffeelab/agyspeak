@@ -10,8 +10,26 @@ import {
 } from "../../providers/openrouter/transport";
 import type { CameraCapturedPicture } from "expo-camera";
 import type { PhotoInput } from "./storage/contracts";
-import type { PersistentDraft } from "./runtime/PersistentDraft";
+import type { EditFailure, PersistentDraft } from "./runtime/PersistentDraft";
 import { removeFile } from "../../device/files";
+import type { Result } from "../../utils/result";
+
+// A photo the draft couldn't save is told as the composer's error.
+// A draft edit's outcome: a storage failure is thrown, to be shown under
+// the field as a thrown one is.
+export function edited(result: Result<void, EditFailure>) {
+  if (result.ok) return;
+  const failure = result.error;
+  switch (failure.kind) {
+    case "storage":
+      throw failure.cause;
+    case "sending":
+      // The composer is locked while a message is sent: not reached from it.
+      return;
+    default:
+      return failure satisfies never;
+  }
+}
 
 export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
   const photos = useSyncExternalStore(draft.subscribe, draft.getPhotos);
@@ -135,7 +153,8 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
         throw new Error(
           `Keep photos under ${megabytes(MAX_PHOTO_BYTES)} per message.`,
         );
-      if (activeRef.current && !draft.suspended) await draft.addPhotos(added);
+      if (activeRef.current && !draft.suspended)
+        edited(await draft.addPhotos(added));
     } finally {
       lockedRef.current = false;
       if (mountedRef.current) setPicking(false);
@@ -147,7 +166,7 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
     const input = await normalize(photo);
     if (!activeRef.current || draft.suspended)
       throw new Error("Return to the chat to attach your photo.");
-    await draft.addPhotos([input]);
+    edited(await draft.addPhotos([input]));
   }
   return {
     cameraOpen,
@@ -156,8 +175,6 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
     photos,
     picking,
     pick,
-    remove: (id: number) => draft.removePhoto(id),
-    read: () => draft.readPhotos(),
-    isActive: () => activeRef.current,
+    remove: (key: string) => draft.removePhoto(key),
   };
 }

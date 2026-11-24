@@ -7,7 +7,7 @@ import {
   type ChatView,
   type Input,
 } from "./chatRuntime.ts";
-import { validatePhotos } from "./inputLimits.ts";
+import { photosIssue, validatePhotos } from "./inputLimits.ts";
 import {
   replyRequest,
   summarizeLevels,
@@ -17,8 +17,8 @@ import {
   type PhotoRef,
 } from "./log.ts";
 import { openChat, refusal, step, type Command } from "./machine.ts";
-import { PersistentDraft } from "./PersistentDraft.ts";
-import type { TurnResult } from "./draft.ts";
+import { PersistentDraft, type DraftMessage } from "./PersistentDraft.ts";
+import { REFUSED, type SendOutcome, type TurnResult } from "./draft.ts";
 import type {
   ChatList,
   ChatRepository,
@@ -31,13 +31,14 @@ import type {
   AudioInput,
   ChatSummary,
   PhotoAttachment,
-  PhotoInput,
   PhotoReference,
 } from "../storage/contracts.ts";
 import {
   validateAudioPayload,
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
+import type { Failed } from "../../../ui/formatError.ts";
+import { captureAsync } from "../../../utils/result.ts";
 
 // The chats this session works with: the list, the open chat and its draft,
 // and one runtime for each chat opened, which goes on while another is
@@ -46,6 +47,7 @@ import {
 
 const DRAFT_UNSAVED =
   "Couldn’t save the message you were typing. Leaving the app will lose it.";
+const RECORDING_UNSAVED = "Couldn’t save the recording.";
 const KEPT_DRAFT_UNSAVED =
   "Couldn’t save the message you were typing in that chat. Leaving the app will lose it.";
 const NOT_REMOVED = "Couldn’t delete that chat. Please try again.";
@@ -66,7 +68,8 @@ export type WorkspaceState = {
   // The chat that couldn’t be opened (null: the new chat) and why, until
   // another is asked for.
   openFailure: { id: string | null; error: unknown } | null;
-  error: string | null;
+  // What the last command or the draft couldn't do, until dismissed.
+  error: Failed | null;
 };
 
 export type ModelInfo = {
@@ -88,6 +91,14 @@ export type WorkspaceOptions = {
   now: () => number;
 };
 
+// A draft's photo as a message sending it names it.
+const messagePhoto = (photo: PhotoAttachment): PhotoRef => ({
+  key: photo.key,
+  width: photo.width,
+  height: photo.height,
+  encodedLength: photo.encodedLength,
+});
+
 const RUNNING = ["making-room", "writing", "compacting", "continuing"];
 const errorText = (cause: unknown) =>
   cause instanceof Error ? cause.message : String(cause);
@@ -104,7 +115,7 @@ export class ChatWorkspace {
   private readonly retained = new Map<string, PersistentDraft>();
   // What each chat's message being sent is answered with, by chat: at most
   // one is sent and unsaved at a time.
-  private readonly sending = new Map<string, (result: TurnResult) => void>();
+  private readonly sending = new Map<string, (outcome: SendOutcome) => void>();
   private draftKey = 0;
   private chatsSeq = 0;
   private disposed = false;
@@ -182,10 +193,9 @@ export class ChatWorkspace {
       writeLog: (keep, entries, sent, model, now) =>
         store.writeLog(id, keep, entries, sent, model, now),
       onList: (list) => this.applyList(list),
-      onSaved: () => this.answer(id, "saved"),
-      // The message is the draft's again (see `PersistentDraft.submit`); a
-      // recording never left the saved draft.
-      onReturned: () => this.answer(id, "refused"),
+      onSaved: (_, draft) => this.answer(id, { kind: "saved", draft }),
+      // The message never left the saved draft (see `PersistentDraft`).
+      onReturned: () => this.answer(id, REFUSED),
       now: this.options.now,
     });
     runtime.view.subscribe((view, previous) => {
@@ -196,10 +206,10 @@ export class ChatWorkspace {
     return runtime;
   }
 
-  private answer(chatId: string, result: TurnResult) {
+  private answer(chatId: string, outcome: SendOutcome) {
     const resolve = this.sending.get(chatId);
     this.sending.delete(chatId);
-    resolve?.(result);
+    resolve?.(outcome);
   }
 
   private refreshRunning() {
@@ -223,18 +233,23 @@ export class ChatWorkspace {
       chatId,
       draft.text,
       (value) => store.saveDraft(chatId, value),
-      () => this.publish({ error: DRAFT_UNSAVED }),
+      (cause) => this.failed(DRAFT_UNSAVED, cause),
       {
         initial: draft.photos,
-        read: () => store.readPhotoDraftData(chatId),
-        add: (inputs) => store.addPhotoDraft(chatId, inputs),
-        remove: (id) => store.removePhotoDraft(chatId, id),
-        list: () => store.readPhotoDraft(chatId),
+        // A photo is checked once, as it is attached.
+        add: (inputs) => {
+          validatePhotos(inputs);
+          return store.addPhotoDraft(chatId, inputs);
+        },
+        remove: (key) => store.removePhotoDraft(chatId, key),
       },
       {
         initial: draft.recording,
-        read: () => store.readRecordingDraft(chatId),
         remove: () => store.removeRecordingDraft(chatId),
+      },
+      {
+        send: (message) => this.dispatchMessage(message),
+        sendRecording: (audio) => this.dispatchRecording(audio),
       },
     );
   }
@@ -257,12 +272,7 @@ export class ChatWorkspace {
         ? {
             kind: "send",
             text: message.text.trim(),
-            photos: message.photos.map((photo) => ({
-              key: String(photo.id),
-              width: photo.width,
-              height: photo.height,
-              encodedLength: photo.encodedLength,
-            })),
+            photos: message.photos.map(messagePhoto),
           }
         : {
             kind: "send-recording",
@@ -277,9 +287,13 @@ export class ChatWorkspace {
     return step(chat, command, this.options.now()).refused;
   }
 
-  private reject(issue: string): TurnResult {
-    this.publish({ error: issue });
-    return "refused";
+  private reject(issue: string): SendOutcome {
+    this.publish({ error: { message: issue, cause: null } });
+    return REFUSED;
+  }
+  // Tells that something couldn't be done, with the error behind it.
+  private failed(message: string, cause: Error) {
+    this.publish({ error: { message, cause } });
   }
 
   // Runs a command that makes requests in the open chat; its refusal, or
@@ -299,48 +313,34 @@ export class ChatWorkspace {
   // How a message chat `chatId` took is answered: "saved" once the write
   // of it commits, which takes it from the draft; "refused" when the chat
   // gives it back unsent. Until then the message is the draft's.
-  private answered(chatId: string): Promise<TurnResult> {
+  private answered(chatId: string): Promise<SendOutcome> {
     return new Promise((resolve) => this.sending.set(chatId, resolve));
   }
 
-  // Sends words and photos in the open chat. The photos are the draft's,
-  // as it holds them now; they are saved for the message before it is sent,
-  // and shown taken from the draft once the chat takes it.
-  async send(text: string, photos: PhotoInput[]): Promise<TurnResult> {
+  // Sends the open draft's text and photos, as saved, in the open chat.
+  send(): Promise<TurnResult> {
+    return this.current.draft.send();
+  }
+  private async dispatchMessage(message: DraftMessage): Promise<SendOutcome> {
+    // Disposed while its text was saved, it is the draft's still.
+    if (this.disposed) return REFUSED;
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
-    const draft = this.current.draft;
     const runtime = this.openRuntime;
-    const chatId = runtime.view.getState().id;
-    try {
-      if (photos.length) validatePhotos(photos);
-    } catch (cause) {
-      return this.reject(errorText(cause));
-    }
-    const issue = this.sendIssue({
-      kind: "text",
-      text,
-      photos: draft.getPhotos(),
-    });
+    const { text, photos } = message;
+    const issue =
+      photosIssue(photos) ?? this.sendIssue({ kind: "text", text, photos });
     if (issue) return this.reject(issue);
-    let refs: PhotoRef[] = [];
-    if (photos.length) {
-      try {
-        const staged = await this.options.store.stagePhotoDraft(chatId);
-        refs = staged.photos;
-        runtime.addThumbnails(staged.thumbnails);
-      } catch (cause) {
-        console.error("Couldn’t save the photos.", cause);
-        return this.reject(errorText(cause));
-      }
-    }
+    runtime.addThumbnails(
+      Object.fromEntries(photos.map((photo) => [photo.key, photo.thumbnail])),
+    );
     const refused = runtime.dispatch({
       kind: "send",
       text: text.trim(),
-      photos: refs,
+      photos: photos.map(messagePhoto),
     });
-    if (refused) return this.reject(refused);
-    if (photos.length) draft.consumePhotos();
-    return this.answered(chatId);
+    return refused
+      ? this.reject(refused)
+      : this.answered(runtime.view.getState().id);
   }
 
   // Saves a recording as the open draft's, to be sent with
@@ -367,29 +367,29 @@ export class ChatWorkspace {
       return false;
     }
     const draft = this.current.draft;
-    try {
-      draft.showRecording(
-        await this.options.store.stageRecording(draft.chatId, audio.data, {
-          format: audio.format,
-          durationMillis: audio.durationMillis ?? null,
-          levels: audio.levels ? summarizeLevels(audio.levels) : null,
-        }),
-      );
-      return true;
-    } catch (cause) {
-      console.error("Couldn’t save the recording.", cause);
-      this.reject(errorText(cause));
+    const staged = await captureAsync([Error], () =>
+      this.options.store.stageRecording(draft.chatId, audio.data, {
+        format: audio.format,
+        durationMillis: audio.durationMillis ?? null,
+        levels: audio.levels ? summarizeLevels(audio.levels) : null,
+      }),
+    );
+    if (!staged.ok) {
+      this.failed(RECORDING_UNSAVED, staged.error);
       return false;
     }
+    draft.showRecording(staged.value);
+    return true;
   }
 
   // Sends the open draft's recording, saved already, so its bytes are
   // stored once however often it is sent.
   sendRecording(): Promise<TurnResult> {
-    const draft = this.current.draft;
-    return draft.submitRecording((audio) => this.dispatchRecording(audio));
+    return this.current.draft.sendRecording();
   }
-  private async dispatchRecording(audio: AudioRef): Promise<TurnResult> {
+  private async dispatchRecording(audio: AudioRef): Promise<SendOutcome> {
+    // Disposed while the draft's text was saved, it is the draft's still.
+    if (this.disposed) return REFUSED;
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
     const runtime = this.openRuntime;
     const issue = this.sendIssue({
@@ -457,13 +457,9 @@ export class ChatWorkspace {
   }
 
   async flushDraft() {
-    try {
-      await this.current.draft.flush();
-      return true;
-    } catch {
-      this.publish({ error: DRAFT_UNSAVED });
-      return false;
-    }
+    const flushed = await this.current.draft.flush();
+    if (!flushed.ok) this.failed(DRAFT_UNSAVED, flushed.error.cause);
+    return flushed.ok;
   }
 
   private open(workspace: Workspace) {
@@ -491,14 +487,11 @@ export class ChatWorkspace {
     const previous = this.current.draft;
     previous.suspended = true;
     this.publish({ busy: true, error: null, openFailure: null });
-    // A failed draft save does not block navigation; the draft is kept, as
-    // one whose message is being sent is.
-    const failed = await previous.flush().then(
-      () => false,
-      () => true,
-    );
-    const kept = failed || previous.sending;
     try {
+      // A failed draft save does not block navigation; the draft is kept, as
+      // one whose message is being sent is.
+      const flushed = await previous.flush();
+      const kept = !flushed.ok || previous.sending;
       const { store } = this.options;
       const workspace = await (id === null
         ? store.activateNew()
@@ -506,8 +499,8 @@ export class ChatWorkspace {
       if (kept) this.retained.set(previous.chatId, previous);
       else previous.close();
       this.open(workspace);
-      if (failed && this.retained.get(previous.chatId) === previous)
-        this.publish({ error: KEPT_DRAFT_UNSAVED });
+      if (!flushed.ok && this.retained.get(previous.chatId) === previous)
+        this.failed(KEPT_DRAFT_UNSAVED, flushed.error.cause);
       return true;
     } catch (error) {
       console.error("Couldn’t open the chat.", error);
@@ -546,33 +539,36 @@ export class ChatWorkspace {
     const previous = this.current.draft;
     const deletingCurrent = previous.chatId === id;
     if (deletingCurrent) previous.suspended = true;
+    // Cleared however it ends, a throw that isn't an Error included.
+    let deleted = false;
     try {
-      const runtime = this.runtimes.get(id);
-      await runtime?.settle();
-      const replacement = await this.options.store.remove(id);
-      this.runtimes.delete(id);
-      this.chosen.delete(id);
-      // A send from a deleted chat is never answered; its composer is gone.
-      this.sending.delete(id);
-      await runtime?.dispose();
-      this.refreshRunning();
-      const kept = this.retained.get(id);
-      if (kept) {
-        kept.close();
-        this.retained.delete(id);
-      }
-      if (deletingCurrent) {
-        previous.close();
-        this.open(replacement);
-      } else this.applyList(replacement);
-      return true;
-    } catch (cause) {
-      console.error("Couldn’t delete the chat.", cause);
-      if (deletingCurrent) previous.suspended = false;
-      this.publish({ error: NOT_REMOVED });
+      const removed = await captureAsync([Error], async () => {
+        const runtime = this.runtimes.get(id);
+        await runtime?.settle();
+        const replacement = await this.options.store.remove(id);
+        deleted = true;
+        this.runtimes.delete(id);
+        this.chosen.delete(id);
+        // A send from a deleted chat is never answered; its composer is gone.
+        this.sending.delete(id);
+        await runtime?.dispose();
+        this.refreshRunning();
+        const kept = this.retained.get(id);
+        if (kept) {
+          kept.close();
+          this.retained.delete(id);
+        }
+        if (deletingCurrent) {
+          previous.close();
+          this.open(replacement);
+        } else this.applyList(replacement);
+      });
+      if (removed.ok) return true;
+      this.failed(NOT_REMOVED, removed.error);
       return false;
     } finally {
       this.publish({ busy: false });
+      if (deletingCurrent && !deleted) previous.suspended = false;
     }
   }
 
@@ -580,15 +576,14 @@ export class ChatWorkspace {
     this.disposed = true;
     for (const runtime of this.runtimes.values()) await runtime.dispose();
     this.runtimes.clear();
-    // A message no write took is given back, so its draft saves it with
-    // what was typed since.
-    for (const id of [...this.sending.keys()]) this.answer(id, "refused");
-    for (const draft of [this.current.draft, ...this.retained.values()])
-      await draft.settled();
+    // A message no write took is given back; it never left its draft.
+    for (const id of [...this.sending.keys()]) this.answer(id, REFUSED);
     await this.flushDraft();
     this.current.draft.close();
+    // A kept draft that still can't be saved is lost: nothing is left
+    // open to tell.
     for (const draft of this.retained.values()) {
-      await draft.flush().catch(() => {});
+      await draft.flush();
       draft.close();
     }
     this.retained.clear();
