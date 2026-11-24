@@ -152,7 +152,8 @@ export type Command =
   | { kind: "discard" }
   | { kind: "save-again" };
 export type CommandKind = Command["kind"];
-export type Result =
+// What a request reports back.
+export type Report =
   // The text request `request` has written so far.
   | { kind: "chunk"; request: number; text: string }
   // How long each request took, as the runtime measured it.
@@ -177,7 +178,7 @@ export type Result =
   // What is known about the chat's model changed, as when the catalog is
   // refreshed or an alias moves.
   | { kind: "capabilities"; model: ModelFacts };
-export type Event = Command | Result;
+export type Event = Command | Report;
 
 export type Chat = {
   log: Log;
@@ -1129,7 +1130,7 @@ function command(chat: Chat, event: Command): Outcome {
 function whileUnsaved(
   chat: Chat,
   phase: Extract<Phase, { kind: "unsaved" }>,
-  event: Result,
+  event: Report,
 ): Outcome {
   const held: WriteEffect = { kind: "write", keep: 0, entries: [], sent: null };
   const inner = stepAt(
