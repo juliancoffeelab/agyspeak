@@ -306,7 +306,7 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
   if (
     kind === "retry" &&
     phase.kind === "ready" &&
-    !log.some((entry) => entry.kind === "user")
+    replyParts(log).length === 0
   )
     return NOTHING_TO_RETRY;
   if (kind === "continue") {
@@ -339,8 +339,8 @@ export function openChat(log: Log, model: ModelFacts, now: number): Chat {
 // failed, as one the app closed on while it was written did (see
 // `INTERRUPTED`), or its continuation never arrived (saved so before
 // version 17). A log ending on a message is ready: its reply was discarded,
-// and the message waits for a retry, or for the next one, which is sent
-// with it (see `replyRequest`).
+// and the message waits for the next one, which is sent with it (see
+// `replyRequest`).
 function settledPhase(log: Log): Phase {
   const last = log.at(-1);
   return (last?.kind === "reply" && last.status === "failed") ||
