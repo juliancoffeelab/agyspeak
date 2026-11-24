@@ -147,11 +147,14 @@ export class PersistentDraft {
         result = await save(recording);
         return result;
       } finally {
-        // Unread, it shows when the draft is opened again.
+        // Unread, the recording shown stays, and the failure is told.
         const shown =
           result === "saved"
             ? null
-            : await this.recordingStorage.read().catch(() => null);
+            : await this.recordingStorage.read().catch(() => {
+                this.onError();
+                return recording;
+              });
         this.submittingRecording = false;
         if (!this.closed) this.recordingSnapshot = shown;
         this.notify();
@@ -209,7 +212,9 @@ export class PersistentDraft {
   }
   // Sends the draft as a message with `save`. A message refused, or given
   // back unsent, is the draft's again (see `submitDraft`); its photos never
-  // left the saved draft, which shows them again.
+  // left the saved draft, which shows them again. It resolves with the
+  // turn's result: what fails to be saved or read after it is told with
+  // `onError`.
   submit(
     save: (text: string) => Promise<TurnResult>,
     clear: () => void,
@@ -250,15 +255,18 @@ export class PersistentDraft {
         },
         allowEmpty,
       );
+      // Unread, the photos shown stay, and the failure is told.
       if (result === "refused" && !this.closed)
-        this.showPhotos(await this.photoStorage.list());
+        await this.photoStorage
+          .list()
+          .then((photos) => this.showPhotos(photos), this.onError);
       return result;
     } finally {
       this.submitting = false;
       // The message's write took the saved draft, or it was given back:
       // save what the draft holds now, typed meanwhile or given back.
       this.dirty = true;
-      if (!this.closed) await this.flush();
+      if (!this.closed) await this.flush().catch(this.onError);
     }
   }
   close() {
