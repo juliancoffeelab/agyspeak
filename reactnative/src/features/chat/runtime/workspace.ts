@@ -501,11 +501,11 @@ export class ChatWorkspace {
     const previous = this.current.draft;
     previous.suspended = true;
     this.publish({ busy: true, error: null, openFailure: null });
-    // A failed draft save does not block navigation; the draft is kept, as
-    // one whose message is being sent is.
-    const flushed = await previous.flush();
-    const kept = !flushed.ok || previous.sending;
     try {
+      // A failed draft save does not block navigation; the draft is kept, as
+      // one whose message is being sent is.
+      const flushed = await previous.flush();
+      const kept = !flushed.ok || previous.sending;
       const { store } = this.options;
       const workspace = await (id === null
         ? store.activateNew()
@@ -553,31 +553,37 @@ export class ChatWorkspace {
     const previous = this.current.draft;
     const deletingCurrent = previous.chatId === id;
     if (deletingCurrent) previous.suspended = true;
-    const removed = await captureAsync([Error], async () => {
-      const runtime = this.runtimes.get(id);
-      await runtime?.settle();
-      const replacement = await this.options.store.remove(id);
-      this.runtimes.delete(id);
-      this.chosen.delete(id);
-      // A send from a deleted chat is never answered; its composer is gone.
-      this.sending.delete(id);
-      await runtime?.dispose();
-      this.refreshRunning();
-      const kept = this.retained.get(id);
-      if (kept) {
-        kept.close();
-        this.retained.delete(id);
-      }
-      if (deletingCurrent) {
-        previous.close();
-        this.open(replacement);
-      } else this.applyList(replacement);
-    });
-    this.publish({ busy: false });
-    if (removed.ok) return true;
-    if (deletingCurrent) previous.suspended = false;
-    this.failed(NOT_REMOVED, removed.error);
-    return false;
+    // Cleared however it ends, a throw that isn't an Error included.
+    let deleted = false;
+    try {
+      const removed = await captureAsync([Error], async () => {
+        const runtime = this.runtimes.get(id);
+        await runtime?.settle();
+        const replacement = await this.options.store.remove(id);
+        deleted = true;
+        this.runtimes.delete(id);
+        this.chosen.delete(id);
+        // A send from a deleted chat is never answered; its composer is gone.
+        this.sending.delete(id);
+        await runtime?.dispose();
+        this.refreshRunning();
+        const kept = this.retained.get(id);
+        if (kept) {
+          kept.close();
+          this.retained.delete(id);
+        }
+        if (deletingCurrent) {
+          previous.close();
+          this.open(replacement);
+        } else this.applyList(replacement);
+      });
+      if (removed.ok) return true;
+      this.failed(NOT_REMOVED, removed.error);
+      return false;
+    } finally {
+      this.publish({ busy: false });
+      if (deletingCurrent && !deleted) previous.suspended = false;
+    }
   }
 
   async dispose() {

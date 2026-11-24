@@ -129,6 +129,25 @@ test("Stop reaches only the open chat; a stopped reply keeps what it wrote and l
   }
 });
 
+test("a delete whose store throws something that isn't an Error still leaves the workspace free and the draft editable", async () => {
+  const { store, sqlite, workspace } = await setup();
+  try {
+    const draft = workspace.state.getState().draft;
+    store.remove = async () => {
+      throw "not an error";
+    };
+    await assert.rejects(workspace.remove(draft.chatId), (thrown) => {
+      assert.equal(thrown, "not an error");
+      return true;
+    });
+    assert.equal(workspace.state.getState().busy, false);
+    assert.equal(draft.suspended, false);
+  } finally {
+    await workspace.dispose();
+    sqlite.close();
+  }
+});
+
 test("deleting a chat that is writing stops it, and nothing it was doing writes it again", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
