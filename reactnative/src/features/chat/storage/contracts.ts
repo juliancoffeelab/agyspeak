@@ -29,9 +29,16 @@ export type PhotoAttachment = Omit<PhotoInput, "data"> & {
   encodedLength: number;
 };
 // What a chat's unsent draft holds; null when it holds nothing.
-export type DraftSummary = { text: string; photos: number } | null;
-export function summarizeDraft(text: string, photos: number): DraftSummary {
-  return text.trim() !== "" || photos > 0 ? { text, photos } : null;
+export type DraftSummary = {
+  text: string;
+  photos: number;
+  recording: boolean;
+} | null;
+export function summarizeDraft(draft: NonNullable<DraftSummary>): DraftSummary {
+  const { text, photos, recording } = draft;
+  return text.trim() !== "" || photos > 0 || recording
+    ? { text, photos, recording }
+    : null;
 }
 // A chat as History lists it. `title` is null until its first message saves
 // it: that chat is the new chat.

@@ -180,6 +180,7 @@ export class ChatRepository {
         preview: string;
         draft_text: string;
         draft_photos: number;
+        draft_recording: number;
       }
     >(`
       SELECT c.id, c.title, c.updated_at,
@@ -189,7 +190,8 @@ export class ChatRepository {
             AND json_extract(body, '$.text') != ''
           ORDER BY position DESC LIMIT 1), '') AS preview,
         COALESCE((SELECT text FROM drafts WHERE chat_key = c.id), '') AS draft_text,
-        (SELECT COUNT(*) FROM draft_photos WHERE chat_key = c.id) AS draft_photos
+        (SELECT COUNT(*) FROM draft_photos WHERE chat_key = c.id) AS draft_photos,
+        EXISTS (SELECT 1 FROM draft_recordings WHERE chat_key = c.id) AS draft_recording
       FROM chats c ORDER BY saved, c.updated_at DESC, c.rowid DESC
     `);
     return rows.map((row) => ({
@@ -197,7 +199,11 @@ export class ChatRepository {
       title: row.saved ? row.title : null,
       updatedAt: row.updated_at,
       preview: row.preview,
-      draft: summarizeDraft(row.draft_text, row.draft_photos),
+      draft: summarizeDraft({
+        text: row.draft_text,
+        photos: row.draft_photos,
+        recording: row.draft_recording === 1,
+      }),
     }));
   }
 
