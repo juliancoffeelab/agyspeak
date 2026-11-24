@@ -546,6 +546,10 @@ export let reached = {
   "closed on a first reply": 0,
   "closed on a retried reply": 0,
   "closed on a continuation": 0,
+  // The app closed while a reply was compacted to go on, cut by its line
+  // or continued by hand.
+  "closed while a cut reply makes room": 0,
+  "closed while a continued reply makes room": 0,
   // A summary request whose instruction is joined onto a user message.
   "summary request ending on a user message": 0,
 };
@@ -1102,10 +1106,10 @@ export class World {
   }
 
   // The app closes and opens the chat again from what was saved; a write
-  // in flight `landed` or not. A reply whose request was out, or that was
-  // compacted to go on after its cut part, opens failed because the app
-  // closed, to be retried or discarded, and discarding it leaves its
-  // message.
+  // in flight `landed` or not. A reply whose request was out opens failed
+  // because the app closed, to be retried or discarded, and discarding it
+  // leaves its message. One compacted to go on opens with what it wrote
+  // and the passes made for it, cut off, to be continued by hand.
   close(landed) {
     const { chat } = this;
     if (this.write !== null && landed)
@@ -1115,15 +1119,28 @@ export class World {
       ];
     const { phase } = chat;
     const interrupted =
-      (phase.kind === "writing" && this.pending.has(phase.reply.request)) ||
-      (phase.kind === "continuing" &&
-        phase.cut.part !== null &&
-        chat.saving === null);
+      phase.kind === "writing" && this.pending.has(phase.reply.request);
+    const makingRoom = phase.kind === "continuing" && chat.saving === null;
     const reopened = openChat(this.stored, chat.model, this.clock);
-    if (interrupted) {
-      const asked = [...chat.log, ...passes(phase)].at(-1);
+    if (makingRoom) {
+      const { part, passes } = phase.cut;
       reached[
-        asked.kind === "compaction" || phase.kind === "continuing"
+        part === null
+          ? "closed while a continued reply makes room"
+          : "closed while a cut reply makes room"
+      ]++;
+      assert.deepEqual(reopened.log, [
+        ...chat.log,
+        ...(part ? [{ ...part, status: "stopped", ending: "cut-off" }] : []),
+        ...passes,
+      ]);
+      assert.equal(reopened.phase.kind, "ready");
+      assert.equal(refusal(reopened, "continue"), null);
+    }
+    if (interrupted) {
+      const asked = chat.log.at(-1);
+      reached[
+        asked.kind === "compaction"
           ? "closed on a continuation"
           : this.retried
             ? "closed on a retried reply"
@@ -1150,6 +1167,9 @@ export class World {
     this.at = new Map();
     this.answered = new Map();
     this.retried = false;
+    // The reply goes on from what was saved; `drain` sees it through.
+    if (makingRoom)
+      assert.equal(this.apply({ kind: "continue" }).refused, null);
   }
 
   // e. Answering everything well leaves the chat settled.
