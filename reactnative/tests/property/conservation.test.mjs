@@ -16,6 +16,7 @@ import {
   CONTEXT_FLOOR,
   messageEstimate,
 } from "../../src/features/chat/runtime/compaction.ts";
+import { refusal } from "../../src/features/chat/runtime/machine.ts";
 import { RecordingSession } from "../../src/device/recording/RecordingSession.ts";
 import { createAudioArbiter } from "../../src/device/audio.ts";
 
@@ -80,6 +81,10 @@ const REACHED = {
   "a recording discarded": 0,
   "a failed write": 0,
   "a restart": 0,
+  // The app closed while a reply was written, by what asked for it.
+  "closed on a first reply": 0,
+  "closed on a retried reply": 0,
+  "closed on a continuation": 0,
 };
 
 const action = fc.oneof(
@@ -127,6 +132,15 @@ const action = fc.oneof(
     arbitrary: fc.record({ t: fc.constant("delete"), pick: fc.nat() }),
   },
   { weight: 1, arbitrary: fc.constant({ t: "restart" }) },
+  // A message sent, retried or answered cut at the cut line, the app
+  // closed while its reply is written, and the reply discarded.
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      t: fc.constant("close-mid-reply"),
+      on: fc.constantFrom("first", "retry", "continuation"),
+    }),
+  },
   // Two long messages answered in a row: the second, with a photo or
   // not, waits for room, may have text typed after it, and is stopped or
   // has its compaction fail.
@@ -152,6 +166,17 @@ const crowd = ({ photo, typed, end }) =>
     end,
   ].map((t) => ({ t }));
 
+const closeMidReply = ({ on }) =>
+  [
+    "type",
+    "send",
+    ...{ first: [], retry: ["fail", "retry"], continuation: ["cut", "answer"] }[
+      on
+    ],
+    "restart",
+    "discard",
+  ].map((t) => ({ t }));
+
 const settle = async () => {
   for (let turn = 0; turn < 40; turn++) await tick();
 };
@@ -168,6 +193,8 @@ class Run {
     this.full = false;
     // The composer's pending sends, by chat: what each message carried.
     this.pending = new Map();
+    // The chats whose last message was retried since it was sent.
+    this.retried = new Set();
   }
 
   async start(openAt) {
@@ -346,10 +373,12 @@ class Run {
             })) === "saved",
         )
         .finally(() => this.pending.delete(chatId));
+      this.retried.delete(chatId);
       return;
     }
     const draft = this.draft;
     if (draft.sending || draft.suspended) return;
+    this.retried.delete(chatId);
     const photos = draft.getPhotos().length > 0;
     const text = typed(draft.value.text);
     this.pending.set(chatId, { text, photos });
@@ -459,7 +488,8 @@ class Run {
         break;
       }
       case "retry":
-        controller.command({ kind: "retry" });
+        if (controller.command({ kind: "retry" }) === null)
+          this.retried.add(this.openId);
         break;
       case "compact":
         controller.command({ kind: "compact" });
@@ -474,6 +504,18 @@ class Run {
         if (!request) break;
         request.settled = true;
         request.answer(request.summary ? "the record" : "ok");
+        break;
+      }
+      // A reply that reached its length limit, with paragraphs to cut at.
+      case "cut": {
+        const request = this.waiting();
+        if (!request || request.summary) break;
+        request.settled = true;
+        request.answer(
+          "A first paragraph.\n\nA second paragraph.\n\nA third",
+          request.settings.model,
+          "length",
+        );
         break;
       }
       case "fail": {
@@ -532,6 +574,9 @@ class Run {
       case "crowd":
         for (const part of crowd(next)) await this.step(part);
         break;
+      case "close-mid-reply":
+        for (const part of closeMidReply(next)) await this.step(part);
+        break;
       case "restart":
         REACHED["a restart"]++;
         await this.restart();
@@ -553,14 +598,49 @@ class Run {
       .map((row) => row.id);
   }
 
+  // The app closes and opens again. A reply whose write was saved, with
+  // its request out or compacted to go on after its cut part, opens failed
+  // because the app closed, to be retried or discarded.
   async restart() {
     const openAt = this.openId;
+    const chat = openChat(this.controller);
+    const { phase } = chat;
+    const interrupted =
+      chat.saving === null &&
+      (phase.kind === "writing" ||
+        (phase.kind === "continuing" && phase.cut.part !== null));
+    const on =
+      phase.kind === "continuing" || chat.log.at(-1)?.kind === "compaction"
+        ? "a continuation"
+        : this.retried.has(openAt)
+          ? "a retried reply"
+          : "a first reply";
     this.leave();
     await this.controller.dispose();
     this.sqlite.close();
     this.full = false;
     this.pending.clear();
+    this.retried.clear();
     await this.start(openAt);
+    if (!interrupted) return;
+    REACHED[`closed on ${on}`]++;
+    const reopened = openChat(this.controller);
+    assert.equal(reopened.phase.kind, "failed");
+    assert.deepEqual(reopened.log.at(-1), {
+      kind: "reply",
+      status: "failed",
+      text: "",
+      ending: "closed",
+      providerMessage: null,
+      model: null,
+      usage: null,
+      maxTokens: null,
+      compaction: null,
+      postedAt: null,
+      elapsedMillis: null,
+    });
+    assert.equal(refusal(reopened, "retry"), null);
+    assert.equal(refusal(reopened, "discard"), null);
   }
 
   async end() {

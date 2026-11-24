@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import * as compactionModule from "../../src/features/chat/runtime/compaction.ts";
 import * as logModule from "../../src/features/chat/runtime/log.ts";
 import * as machineModule from "../../src/features/chat/runtime/machine.ts";
-import { entry as savedEntry } from "../../src/migrations/history/v16.ts";
+import { historyEntry as savedEntry } from "../../src/migrations/index.ts";
 import {
   chatBudget,
   COMPACT_AT_MEDIA_BYTES,
@@ -527,6 +527,10 @@ export let reached = {
   "provider message": 0,
   // A pass that would have kept the exchange but for a send's room.
   "kept but for the send": 0,
+  // The app closed while a reply was written, by what asked for it.
+  "closed on a first reply": 0,
+  "closed on a retried reply": 0,
+  "closed on a continuation": 0,
 };
 
 // Runs effects and answers them, checking the machine after every step.
@@ -544,6 +548,8 @@ export class World {
     this.made = new Map();
     // The summary requests answered, with what they were answered with.
     this.answered = new Map();
+    // Whether the message being answered was retried rather than sent.
+    this.retried = false;
   }
 
   apply(event) {
@@ -552,6 +558,8 @@ export class World {
     const outcome = step(before, event, (this.clock += 1000));
     const { chat, effects, refused } = outcome;
     this.chat = chat;
+    if (refused === null && event.kind === "retry") this.retried = true;
+    if (refused === null && event.kind.startsWith("send")) this.retried = false;
     // c. A refusal changes nothing; an allowed command is never refused
     // for the phase.
     if (refused !== null) {
@@ -1025,6 +1033,44 @@ export class World {
         );
         return exchange(action.tokens, []);
       }
+      case "close":
+        return this.close(action.landed);
+      // A message on the smallest window, its reply cut at the cut line,
+      // its continuation's compaction answered `summaries` times, and the
+      // app closed.
+      case "cut-close": {
+        const saveAll = () => {
+          while (this.write !== null) this.act({ t: "save", ok: true });
+        };
+        saveAll();
+        if (this.chat.phase.kind !== "ready") return;
+        this.apply({ kind: "change-model", model: MOCK_SMALL_WINDOW });
+        this.act({
+          t: "send",
+          tokens: action.tokens,
+          seed: action.seed,
+          photos: [],
+        });
+        saveAll();
+        if (this.chat.phase.kind !== "writing") return;
+        const answer = (fill, stopped) =>
+          this.act({
+            t: "answer",
+            fill,
+            stopped,
+            reported: true,
+            other: false,
+            seed: action.seed,
+          });
+        answer(1, "length");
+        saveAll();
+        for (let pass = 0; pass < action.summaries; pass++) {
+          if (this.latest() === null) break;
+          answer(0.5, null);
+          saveAll();
+        }
+        return this.close(action.landed);
+      }
       case "stop":
         return this.apply({
           kind: "stop",
@@ -1034,6 +1080,57 @@ export class World {
       default:
         return this.apply({ kind: action.t });
     }
+  }
+
+  // The app closes and opens the chat again from what was saved; a write
+  // in flight `landed` or not. A reply whose request was out, or that was
+  // compacted to go on after its cut part, opens failed because the app
+  // closed, to be retried or discarded, and discarding it leaves its
+  // message.
+  close(landed) {
+    const { chat } = this;
+    if (this.write !== null && landed)
+      this.stored = [
+        ...this.stored.slice(0, this.write.keep),
+        ...this.write.entries,
+      ];
+    const { phase } = chat;
+    const interrupted =
+      (phase.kind === "writing" && this.pending.has(phase.reply.request)) ||
+      (phase.kind === "continuing" &&
+        phase.cut.part !== null &&
+        chat.saving === null);
+    const reopened = openChat(this.stored, chat.model, this.clock);
+    if (interrupted) {
+      const asked = [...chat.log, ...passes(phase)].at(-1);
+      reached[
+        asked.kind === "compaction" || phase.kind === "continuing"
+          ? "closed on a continuation"
+          : this.retried
+            ? "closed on a retried reply"
+            : "closed on a first reply"
+      ]++;
+      assert.equal(reopened.phase.kind, "failed");
+      const last = reopened.log.at(-1);
+      assert.equal(last.kind, "reply");
+      assert.equal(last.status, "failed");
+      assert.equal(last.ending, "closed");
+      assert.equal(last.text, "");
+      assert.equal(refusal(reopened, "retry"), null);
+      assert.equal(refusal(reopened, "discard"), null);
+      const message = reopened.log.findLast((entry) => entry.kind === "user");
+      const discarded = step(reopened, { kind: "discard" }, this.clock);
+      assert.equal(discarded.chat.log.at(-1), message);
+      assert.equal(discarded.chat.phase.kind, "ready");
+    }
+    this.chat = reopened;
+    this.pending = new Map();
+    this.aborted = [];
+    this.write = null;
+    this.facts = new Map();
+    this.at = new Map();
+    this.answered = new Map();
+    this.retried = false;
   }
 
   // e. Answering everything well leaves the chat settled.

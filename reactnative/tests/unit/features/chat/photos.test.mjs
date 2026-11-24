@@ -279,7 +279,10 @@ test("a photo message's retry keeps its photos, and is refused on a model that c
     assert.deepEqual(requests[1].messages[0].media, [
       { kind: "photo", data: MOCK_JPEG_PHOTO.data },
     ]);
-    assert.equal((await readLatest(store)).log.length, 1);
+    // While its reply is written, it is saved as one the app closed on.
+    const saved = (await readLatest(store)).log;
+    assert.equal(saved.length, 2);
+    assert.equal(saved[1].ending, "closed");
   } finally {
     await controller.dispose();
     sqlite.close();

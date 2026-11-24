@@ -223,10 +223,14 @@ export default defineConfig([
     },
   },
   {
-    // Every migration step is required to export its `version`.
+    // Every migration step is required to export its `version` and its
+    // `upgrade`.
     files: ["src/migrations/history/v*.ts"],
     rules: {
-      "local/constant-case": ["error", { allowExports: ["version"], note: "" }],
+      "local/constant-case": [
+        "error",
+        { allowExports: ["version", "upgrade"], note: "" },
+      ],
     },
   },
   {
