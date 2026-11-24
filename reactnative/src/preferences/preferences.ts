@@ -39,12 +39,12 @@ export function createPreferences(db: OrderedDatabase, initial: Preferences) {
   async function save(
     column: string,
     update: Partial<Preferences>,
-    value: unknown,
+    value: string | null,
   ) {
     const { changes } = await db.run((connection) =>
       connection.runAsync(
         `UPDATE preferences SET ${column} = ? WHERE id = 1`,
-        value as string | null,
+        value,
       ),
     );
     if (changes !== 1) throw new Error("Saved preferences are missing.");

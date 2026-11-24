@@ -89,6 +89,14 @@ export default defineConfig([
     rules: {
       ...duplicateHookRules,
       "@typescript-eslint/no-deprecated": "error",
+      // A type is narrowed by a check the reader can see: invariant and
+      // present (src/utils/invariant.ts), a parse at the boundary, or a
+      // tighter type, not asserted.
+      "@typescript-eslint/consistent-type-assertions": [
+        "error",
+        { assertionStyle: "never" },
+      ],
+      "@typescript-eslint/no-non-null-assertion": "error",
       "@eslint-react/no-leaked-conditional-rendering": "error",
       "@react-native/platform-colors": "error",
       "@react-native/no-deep-imports": "error",

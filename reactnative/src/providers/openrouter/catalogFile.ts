@@ -6,7 +6,7 @@ const file = new File(Paths.document, "openrouter-models.json");
 
 export const catalogStorage = {
   read: async (): Promise<RouterModel[]> =>
-    decodeCatalog(JSON.parse(await file.text()) as unknown),
+    decodeCatalog(JSON.parse(await file.text())),
   write: async (models: RouterModel[]) => {
     await file.write(JSON.stringify(models));
   },

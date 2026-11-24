@@ -1,4 +1,5 @@
 import type { SQLiteDatabase } from "expo-sqlite";
+import { z } from "zod";
 
 import { historyEntry, type HistoryRows } from "../../../migrations/index.ts";
 import type { Connection, OrderedDatabase } from "../../../storage/database.ts";
@@ -46,12 +47,14 @@ type RecordingRow = Row<
   "draft_recordings",
   "media_id" | "format" | "encoded_length" | "duration_millis" | "levels"
 >;
+// A recording's loudness bars, stored as JSON.
+const levels = z.array(z.number());
 const toRecording = (row: RecordingRow): AudioRef => ({
   key: String(row.media_id),
   format: row.format,
   encodedLength: row.encoded_length,
   durationMillis: row.duration_millis,
-  levels: row.levels === null ? null : (JSON.parse(row.levels) as number[]),
+  levels: row.levels === null ? null : levels.parse(JSON.parse(row.levels)),
 });
 
 // What a chat's draft holds: its text, its photos, and the recording a
@@ -225,7 +228,10 @@ export class ChatRepository {
         throw new Error(`Entry ${index} is missing from this chat.`);
       return parseEntry(row.body, index);
     });
-    const thumbnails = await db.getAllAsync<Row<"media", "id" | "thumbnail">>(
+    // The query keeps only rows with a thumbnail.
+    const thumbnails = await db.getAllAsync<
+      Row<"media", "id"> & { thumbnail: string }
+    >(
       "SELECT id, thumbnail FROM media WHERE chat_id = ? AND thumbnail IS NOT NULL",
       id,
     );
@@ -234,7 +240,7 @@ export class ChatRepository {
       log,
       selectedModel: chat.selected_model,
       thumbnails: Object.fromEntries(
-        thumbnails.map((row) => [String(row.id), row.thumbnail as string]),
+        thumbnails.map((row) => [String(row.id), row.thumbnail]),
       ),
     };
   }
