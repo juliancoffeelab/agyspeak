@@ -302,13 +302,15 @@ test("opening a chat never reads its recordings' or photos' bytes; a request rea
   }
 });
 
-test("drafts survive reopening alongside existing conversations", async () => {
+test("drafts survive reopening alongside existing conversations, listed by what they hold", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agyspeak-drafts-"));
   const path = join(directory, "history.db");
   try {
     const first = connect(path);
     await first.store.initialize();
     await appendTurn(first.store, "chat", "Hello", "Hi", 1);
+    await appendTurn(first.store, "voice", "Say it", "Go on", 2);
+    await first.store.stageRecording("voice", "UklGRg==", MOCK_CLIP);
     first.sqlite.close();
     const second = connect(path);
     await second.store.initialize();
@@ -327,6 +329,15 @@ test("drafts survive reopening alongside existing conversations", async () => {
       draft: { text: "new unfinished", photos: [], recording: null },
     });
     assert.equal((await readLatest(third.store)).log.length, 2);
+    // A draft of only a recording is one.
+    assert.deepEqual(
+      (await third.store.readChats()).chats.map(({ id, draft }) => [id, draft]),
+      [
+        [fresh, { text: "new unfinished", photos: 0, recording: false }],
+        ["voice", { text: "", photos: 0, recording: true }],
+        ["chat", { text: "  unfinished\n", photos: 0, recording: false }],
+      ],
+    );
     third.sqlite.close();
   } finally {
     await rm(directory, { recursive: true, force: true });

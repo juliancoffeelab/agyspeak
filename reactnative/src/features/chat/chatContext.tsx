@@ -10,7 +10,7 @@ import type { ConnectionState } from "../../connections/openrouter";
 import type { ChatWorkspace, WorkspaceState } from "./runtime/workspace";
 import type { ChatView } from "./runtime/chatRuntime";
 import { budgetOf } from "./runtime/log";
-import { summarizeDraft, type DraftSummary } from "./storage/contracts";
+import type { DraftSummary } from "./storage/contracts";
 import type { PreferencesOwner } from "../../preferences/preferences";
 import type { AudioArbiter } from "../../device/audio";
 import type { SpeechSession } from "../../device/speech/SpeechSession";
@@ -80,14 +80,9 @@ export function useDraftPreview(
   stored: DraftSummary,
 ): DraftSummary {
   const draft = useChatState((state) => state.draft);
-  const text = useSyncExternalStore(draft.subscribe, () =>
-    draft.chatId === id ? draft.value.text : null,
+  return useSyncExternalStore(draft.subscribe, () =>
+    draft.chatId === id ? draft.summary : stored,
   );
-  const photos = useSyncExternalStore(draft.subscribe, () =>
-    draft.chatId === id ? draft.getPhotos().length : 0,
-  );
-  if (text !== null) return summarizeDraft(text, photos);
-  return stored;
 }
 
 // Whether chat `id` holds an unsent draft, for what is shown while the draft
@@ -95,9 +90,7 @@ export function useDraftPreview(
 export function useDrafted(id: string, stored: DraftSummary): boolean {
   const draft = useChatState((state) => state.draft);
   return useSyncExternalStore(draft.subscribe, () =>
-    draft.chatId === id
-      ? summarizeDraft(draft.value.text, draft.getPhotos().length) !== null
-      : stored !== null,
+    draft.chatId === id ? draft.summary !== null : stored !== null,
   );
 }
 
