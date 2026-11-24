@@ -9,7 +9,11 @@ import {
 } from "./machine.ts";
 import type { Entry, RequestMessage, UserEntry } from "./log.ts";
 import { StreamingText } from "./StreamingText.ts";
-import type { ChatList } from "../storage/repository.ts";
+import type {
+  ChatList,
+  DraftContents,
+  WrittenLog,
+} from "../storage/repository.ts";
 import {
   ProviderError,
   type ProviderMessage,
@@ -28,18 +32,19 @@ export type RuntimePorts = {
   reply: StreamReply;
   readMedia: (keys: readonly string[]) => Promise<Map<string, string>>;
   // Writes the log as a write effect says, taking `sent` from the draft
-  // in the same transaction.
+  // in the same transaction, and reads what it left.
   writeLog: (
     keep: number,
     entries: readonly Entry[],
     sent: UserEntry | null,
     model: string,
     now: number,
-  ) => Promise<ChatList>;
+  ) => Promise<WrittenLog>;
   // A write's result: the list of chats as it left it.
   onList: (list: ChatList) => void;
-  // A message sent from the chat, now saved.
-  onSaved: (message: UserEntry) => void;
+  // A message sent from the chat, now saved, and its chat's draft as the
+  // write of it left it.
+  onSaved: (message: UserEntry, draft: DraftContents) => void;
   // A message the chat gives back to be edited.
   onReturned: (message: UserEntry) => void;
   now: () => number;
@@ -169,14 +174,14 @@ export class ChatRuntime {
       this.writing = this.ports
         .writeLog(effect.keep, effect.entries, effect.sent, model, now)
         .then(
-          (list) => {
+          ({ list, draft }) => {
             // A message saved is answered even as the chat closes, so its
             // draft knows it is taken.
             if (!this.disposed) {
               this.ports.onList(list);
               this.dispatch({ kind: "saved" });
             }
-            if (effect.sent) this.ports.onSaved(effect.sent);
+            if (effect.sent) this.ports.onSaved(effect.sent, draft);
           },
           (cause: unknown) => {
             if (this.disposed) return;

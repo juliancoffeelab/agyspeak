@@ -124,6 +124,34 @@ test("a photo message whose write fails leaves its photos in the draft until it 
   }
 });
 
+test("a saved message's draft shows what its write left there, even what a write wrongly kept", async () => {
+  const { store, sqlite, controller } = await setup();
+  try {
+    await controller.chooseModel("vision");
+    const draft = controller.state.getState().draft;
+    await draft.addPhotos([MOCK_JPEG_PHOTO]);
+    const [photo] = draft.getPhotos();
+    // A write that takes neither the message's text nor its photo from
+    // the draft, as a broken one might.
+    const write = store.writeLog.bind(store);
+    store.writeLog = (chatId, keep, entries, sent, ...rest) =>
+      write(
+        chatId,
+        keep,
+        entries,
+        sent && { ...sent, photos: [], audio: { key: "0" } },
+        ...rest,
+      );
+    assert.equal(await say(controller, "caption"), "saved");
+    assert.equal(draft.value.text, "caption");
+    assert.deepEqual(draft.getPhotos(), [photo]);
+    assert.deepEqual(savedPhotos(sqlite, "chat"), [photo]);
+  } finally {
+    await controller.dispose();
+    sqlite.close();
+  }
+});
+
 test("image-only messages are sent and photos share the bounded media budget", async () => {
   const ref = (key, encodedLength) => ({
     key,

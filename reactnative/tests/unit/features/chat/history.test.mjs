@@ -83,7 +83,7 @@ test("history persists across reopening; switching and new chat preserve message
       texts((await connection.store.activate("first")).chat.log),
       ["What's up?\n你好", "A reply"],
     );
-    const list = await appendTurn(
+    const { list } = await appendTurn(
       connection.store,
       "first",
       "Follow up",

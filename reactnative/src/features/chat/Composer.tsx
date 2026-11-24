@@ -19,7 +19,7 @@ import X from "lucide-react-native/icons/x";
 import { useRecording } from "./useRecording";
 import { PhotoCamera } from "./PhotoCamera";
 import { AttachmentMenu } from "./AttachmentMenu";
-import { usePhotoAttachments } from "./usePhotoAttachments";
+import { edited, usePhotoAttachments } from "./usePhotoAttachments";
 import { recordingSeconds } from "./runtime/compaction";
 import type {
   AudioInput,
@@ -37,8 +37,7 @@ import {
 } from "./chatContext";
 import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
-import type { DraftFailure, PersistentDraft } from "./runtime/PersistentDraft";
-import { mapErr, orThrow, type Result } from "../../utils/result";
+import type { PersistentDraft } from "./runtime/PersistentDraft";
 import { LiveAudioWaveform, audioTime } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
@@ -174,11 +173,6 @@ type Props = {
   onSendRecording: () => Promise<TurnResult>;
 };
 
-// A draft edit's failure, shown under the field as a thrown one is.
-function edited(result: Result<void, DraftFailure>) {
-  orThrow(mapErr(result, (failure) => failure.cause));
-}
-
 function DraftComposer({
   draft,
   onOpenPhoto,
@@ -215,8 +209,13 @@ function DraftComposer({
   // the live draft there would write the field's own text back to it a
   // moment late, which can break a word a predictive keyboard is composing
   // and lose keys. The field gets the draft as it was when this composer was
-  // made, and keeps its text while a message is sent.
-  const [initialText] = useState(() => draft.value.text);
+  // made, and keeps its text while a message is sent. A field made again
+  // shows the text a saved message left in the draft (see `send`).
+  const [field, setField] = useState(() => ({
+    key: 0,
+    text: draft.value.text,
+  }));
+  const { key: fieldKey, text: fieldText } = field;
   const hasText = useSyncExternalStore(
     draft.subscribe,
     () => draft.value.text.trim().length > 0,
@@ -271,8 +270,13 @@ function DraftComposer({
     } else {
       setClearing(true);
       try {
-        if ((await onSendText()) === "saved" && aliveRef.current)
-          inputRef.current?.clear();
+        // Saved, the field shows what the write left in the draft: nothing,
+        // as a message's write leaves it, or else a field made with it.
+        if ((await onSendText()) === "saved" && aliveRef.current) {
+          const left = draft.value.text;
+          if (left === "") inputRef.current?.clear();
+          else setField((shown) => ({ key: shown.key + 1, text: left }));
+        }
       } finally {
         if (aliveRef.current) setClearing(false);
       }
@@ -442,8 +446,9 @@ function DraftComposer({
           </Text>
         )}
         <TextInput
+          key={fieldKey}
           ref={inputRef}
-          defaultValue={initialText}
+          defaultValue={fieldText}
           editable={!draft.suspended && !hidden}
           accessibilityLabel="Message"
           placeholder="Message…"
