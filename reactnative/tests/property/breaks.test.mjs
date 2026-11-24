@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fc from "fast-check";
+import { assertBatch, unreached } from "../helpers/seed.mjs";
 import { cleanBreak } from "../../src/features/chat/runtime/breaks.ts";
 
 // Markdown-ish text: paragraphs, headings and fenced code that may hold blank
@@ -72,7 +73,7 @@ function lineFacts(text) {
 let headingRuns = 0;
 
 test("a cut is the last block start the look-back reaches, else the last line end it reaches, never after a heading, else the end", () => {
-  fc.assert(
+  assertBatch(
     fc.property(
       markdown.chain((text) =>
         fc.tuple(fc.constant(text), fc.integer({ min: 0, max: text.length })),
@@ -107,7 +108,8 @@ test("a cut is the last block start the look-back reaches, else the last line en
         }
       },
     ),
-    { numRuns: 2_000 },
+    2_000,
+    0,
   );
-  assert.ok(headingRuns > 0, "never reached: heading run before the cut");
+  assert.ok(headingRuns > 0, unreached("heading run before the cut", 1));
 });

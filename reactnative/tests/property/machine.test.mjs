@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fc from "fast-check";
+import { assertBatch, unreached } from "../helpers/seed.mjs";
 import { openChat } from "../../src/features/chat/runtime/machine.ts";
 import {
   MOCK_MODELS,
@@ -238,8 +239,9 @@ test("the chat machine keeps its invariants whatever happens", () => {
   );
   // The rarer paths are reached by chance: the runs go on, a batch at a
   // time, until each has been.
-  for (let batch = 0; batch < 5 && Object.values(reached).includes(0); batch++)
-    fc.assert(property, { numRuns: 300 });
+  let batch = 0;
+  for (; batch < 5 && Object.values(reached).includes(0); batch++)
+    assertBatch(property, 300, batch);
   for (const [path, count] of Object.entries(reached))
-    assert.ok(count > 0, `never reached: ${path}`);
+    assert.ok(count > 0, unreached(path, batch));
 });
