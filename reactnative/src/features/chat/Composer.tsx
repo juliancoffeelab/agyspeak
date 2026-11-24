@@ -356,11 +356,17 @@ function DraftComposer({
           contentContainerStyle={styles.previews}
         >
           {images.photos.map((photo, index) => (
-            <View key={photo.id}>
+            <View key={photo.key}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Open attached photo ${index + 1}`}
-                onPress={() => onOpenPhoto({ id: photo.id, draft: true })}
+                onPress={() =>
+                  onOpenPhoto({
+                    key: photo.key,
+                    width: photo.width,
+                    height: photo.height,
+                  })
+                }
               >
                 <Image
                   source={{ uri: `data:image/jpeg;base64,${photo.thumbnail}` }}
@@ -373,7 +379,7 @@ function DraftComposer({
                 accessibilityLabel={`Remove photo ${index + 1}`}
                 disabled={blocked || pending}
                 onPress={() => {
-                  void run(() => images.remove(photo.id));
+                  void run(() => images.remove(photo.key));
                 }}
                 style={[styles.removePhoto, { backgroundColor: colors.button }]}
               >

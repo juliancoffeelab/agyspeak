@@ -87,7 +87,7 @@ test("photos are saved for their message, which names them; a request reads them
       },
     ]);
     assert.deepEqual(
-      await controller.readPhoto({ draft: false, ...message.photos[0] }),
+      await controller.readPhoto(message.photos[0]),
       MOCK_JPEG_PHOTO,
     );
     await controller.remove("chat");
@@ -98,23 +98,40 @@ test("photos are saved for their message, which names them; a request reads them
   }
 });
 
-test("photos that fail to be saved for a message stay in the draft, and nothing is sent", async () => {
+test("a photo message whose write fails leaves its photos in the draft until it is saved again", async () => {
   const { store, sqlite, failRead, controller, requests } = await setup();
+  const media = () => sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n;
   try {
     await controller.chooseModel("vision");
     const draft = controller.state.getState().draft;
     await draft.addPhotos([MOCK_JPEG_PHOTO]);
     draft.edit("keep me");
     await draft.flush();
+    const [photo] = draft.getPhotos();
     const photos = await draftPhotos(draft);
     failRead();
-    assert.equal(await controller.send("keep me", photos), "refused");
+    const sent = draft.submit(
+      () => controller.send("keep me", photos),
+      () => {},
+      true,
+    );
     await tick();
-    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n, 0);
+    assert.equal(media(), 1);
     assert.deepEqual(await savedChats(store), []);
-    assert.equal(draft.value.text, "keep me");
-    assert.equal(draft.getPhotos().length, 1);
+    assert.deepEqual(await store.readPhotoDraft("chat"), [photo]);
     assert.equal(requests.length, 0);
+    assert.equal(controller.command({ kind: "save-again" }), null);
+    assert.equal(await sent, "saved");
+    assert.deepEqual(await store.readPhotoDraft("chat"), []);
+    assert.deepEqual((await startAt(store, "chat")).log[0].photos, [
+      {
+        key: photo.key,
+        width: photo.width,
+        height: photo.height,
+        encodedLength: photo.encodedLength,
+      },
+    ]);
+    assert.equal(media(), 1);
   } finally {
     await controller.dispose();
     sqlite.close();
@@ -316,7 +333,7 @@ test("photo drafts survive reopening, stay with their chat, and go with it", asy
       selectedModel: null,
       draft: { text: "caption", photos: metadata, recording: null },
     });
-    assert.deepEqual(await store.readPhotoDraftData(id), [MOCK_JPEG_PHOTO]);
+    assert.deepEqual(await store.readPhoto(metadata[0]), MOCK_JPEG_PHOTO);
     // A voice message saves the chat and leaves its draft with it.
     const { key } = await store.stageRecording(id, "UklGRg==", {
       format: "wav",
@@ -345,11 +362,11 @@ test("photo drafts survive reopening, stay with their chat, and go with it", asy
       "vision",
       1,
     );
-    assert.deepEqual(await store.readPhotoDraftData(id), [MOCK_JPEG_PHOTO]);
+    assert.deepEqual(await store.readPhotoDraft(id), metadata);
     // The next new chat starts empty and keeps its own photos.
     const fresh = (await store.activateNew()).chat.id;
     assert.notEqual(fresh, id);
-    assert.deepEqual(await store.readPhotoDraftData(fresh), []);
+    assert.deepEqual(await store.readPhotoDraft(fresh), []);
     await store.addPhotoDraft(fresh, [{ ...MOCK_JPEG_PHOTO, width: 200 }]);
     assert.equal((await store.readPhotoDraft(fresh))[0].width, 200);
     assert.equal((await store.readPhotoDraft(id))[0].width, 100);
@@ -365,27 +382,28 @@ test("photo drafts survive reopening, stay with their chat, and go with it", asy
   }
 });
 
-test("draft photo add/remove and staging roll back without losing attachments", async () => {
+test("a draft photo is saved in media with its reference, and removed with it, or neither", async () => {
   const { store, sqlite, failRead } = connect();
+  const media = () => sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n;
   try {
     await store.initialize();
     const { id } = await store.readNewChat();
     failRead();
     await assert.rejects(store.addPhotoDraft(id, [MOCK_JPEG_PHOTO]));
     assert.equal((await store.readPhotoDraft(id)).length, 0);
+    assert.equal(media(), 0);
     const [saved] = await store.addPhotoDraft(id, [MOCK_JPEG_PHOTO]);
+    assert.equal(media(), 1);
     failRead();
-    await assert.rejects(store.removePhotoDraft(id, saved.id));
+    await assert.rejects(store.removePhotoDraft(id, saved.key));
     assert.equal((await store.readPhotoDraft(id)).length, 1);
-    failRead();
-    await assert.rejects(store.stagePhotoDraft(id));
-    assert.deepEqual(await store.readPhotoDraftData(id), [MOCK_JPEG_PHOTO]);
-    assert.deepEqual(
-      await store.readPhoto({ id: saved.id, draft: true }),
-      MOCK_JPEG_PHOTO,
-    );
-    await store.removePhotoDraft(id, saved.id);
+    assert.deepEqual(await store.readPhoto(saved), MOCK_JPEG_PHOTO);
+    // The startup sweep keeps it, as the draft's.
+    await store.initialize();
+    assert.equal(media(), 1);
+    await store.removePhotoDraft(id, saved.key);
     assert.equal((await store.readPhotoDraft(id)).length, 0);
+    assert.equal(media(), 0);
   } finally {
     sqlite.close();
   }

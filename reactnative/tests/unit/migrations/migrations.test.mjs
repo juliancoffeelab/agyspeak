@@ -52,6 +52,30 @@ const schema = (sqlite) =>
       ),
   );
 
+// Version 17's move of the drafts' photos: each is saved in `media`, after
+// every row there, its thumbnail with it, and the draft lists it by key.
+function draftPhotosMoved(draftPhotos, media) {
+  const last = Math.max(0, ...media.map(({ id }) => id));
+  return {
+    draft_photos: draftPhotos.map((photo) => ({
+      chat_key: photo.chat_key,
+      media_id: last + photo.id,
+      width: photo.width,
+      height: photo.height,
+      encoded_length: photo.encoded_length,
+    })),
+    media: [
+      ...media,
+      ...draftPhotos.map((photo) => ({
+        id: last + photo.id,
+        chat_id: photo.chat_key,
+        data: photo.data,
+        thumbnail: photo.thumbnail,
+      })),
+    ],
+  };
+}
+
 // Every table has a row type, and every stored row matches it exactly.
 function assertRowTypes(sqlite) {
   assert.deepEqual(tables(sqlite), Object.keys(historyRows).sort());
@@ -64,7 +88,8 @@ function assertRowTypes(sqlite) {
 // 17's, which changes none of its chats: the messages and photos tables
 // become a log of entries and the media they name. A failed reply with a
 // message after it is dropped; the reply the app closed before finishing
-// ends its chat, and is kept as failed.
+// ends its chat, and is kept as failed. Version 17 moves the draft's photo
+// into `media`.
 function upgradedCells(before) {
   const kept = { ...before };
   delete kept.messages;
@@ -144,7 +169,7 @@ function upgradedCells(before) {
       position: index - entries.findIndex(([chat]) => chat === chat_id),
       body,
     })),
-    media: [
+    ...draftPhotosMoved(before.draft_photos, [
       {
         id: 1,
         chat_id: "chat-a",
@@ -152,7 +177,7 @@ function upgradedCells(before) {
         thumbnail: "/9j/thumb",
       },
       { id: 2, chat_id: "chat-a", data: "UklGRiQAAABXQVZF", thumbnail: null },
-    ],
+    ]),
     // Version 17: no draft holds a recording yet.
     draft_recordings: [],
   };
@@ -202,6 +227,25 @@ test("the baseline database upgrades with only the declared change, after a copy
     draft: { text: "  new chat draft\n", photos: [], recording: null },
   });
   assert.deepEqual(cells(sqlite), stored, "opening it creates nothing");
+  // A saved chat's draft keeps its photo, by its key in `media`.
+  assert.deepEqual((await store.activate("chat-a")).draft.photos, [
+    {
+      key: "3",
+      thumbnail: "/9j/dthumb",
+      width: 100,
+      height: 200,
+      encodedLength: 14,
+    },
+  ]);
+  assert.deepEqual(
+    await store.readPhoto({ key: "3", width: 100, height: 200 }),
+    {
+      data: "/9j/draftphoto",
+      thumbnail: "/9j/dthumb",
+      width: 100,
+      height: 200,
+    },
+  );
 });
 
 test("the current version opens unchanged, without a copy", async () => {
@@ -225,6 +269,11 @@ test("other versions, unversioned tables and failed upgrades are rejected unchan
     // The integrity gate rejects a dangling reference foreign keys let through.
     [
       `PRAGMA foreign_keys = OFF;\n${baseline}\nINSERT INTO messages (chat_id, role, text) VALUES ('gone', 'user', 'orphan');`,
+      /dangling references/,
+    ],
+    // A draft photo whose chat is gone has no chat for its media row.
+    [
+      `${baseline}\nINSERT INTO draft_photos (chat_key, data, thumbnail, width, height, encoded_length) VALUES ('gone', 'x', 'x', 1, 1, 1);`,
       /dangling references/,
     ],
   ]) {
@@ -366,7 +415,11 @@ test("version 16's chats ending on a message upgrade with their reply failed as 
   );
   assert.deepEqual(
     { ...after, entries: after.entries.filter((row) => !added.includes(row)) },
-    { ...before, draft_recordings: [] },
+    {
+      ...before,
+      ...draftPhotosMoved(before.draft_photos, before.media),
+      draft_recordings: [],
+    },
   );
   assertRowTypes(sqlite);
 });
@@ -389,16 +442,28 @@ test("the undo takes the upgraded baseline and version 16's logs back to version
     durationMillis: 1200,
     levels: [0.5, 1],
   });
+  const photo = { data: "/9j/later", thumbnail: "/9j/t", width: 3, height: 4 };
+  await store.addPhotoDraft("empty", [photo]);
   assertRowTypes(sqlite);
   sqlite.exec(undo);
   assert.equal(version(sqlite), 16);
   assert.equal(schema(sqlite), schema(fixture.sqlite));
   assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
   // The declared loss: the draft's recording, its bytes left for version
-  // 16 to delete at its next start.
+  // 16 to delete at its next start. The drafts' photos are back in
+  // `draft_photos`, in the order they were attached, numbered from 1.
   const expected = cells(fixture.sqlite);
   assert.deepEqual(cells(sqlite), {
     ...expected,
+    draft_photos: [
+      ...expected.draft_photos,
+      {
+        id: expected.draft_photos.length + 1,
+        chat_key: "empty",
+        ...photo,
+        encoded_length: photo.data.length,
+      },
+    ],
     media: [
       ...expected.media,
       {
