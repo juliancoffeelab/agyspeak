@@ -598,17 +598,15 @@ class Run {
       .map((row) => row.id);
   }
 
-  // The app closes and opens again. A reply whose write was saved, with
-  // its request out or compacted to go on after its cut part, opens failed
-  // because the app closed, to be retried or discarded.
+  // The app closes and opens again. A reply whose write was saved with its
+  // request out opens failed because the app closed, to be retried or
+  // discarded; one compacted to go on opens cut off, to be continued.
   async restart() {
     const openAt = this.openId;
     const chat = openChat(this.controller);
     const { phase } = chat;
-    const interrupted =
-      chat.saving === null &&
-      (phase.kind === "writing" ||
-        (phase.kind === "continuing" && phase.cut.part !== null));
+    const interrupted = chat.saving === null && phase.kind === "writing";
+    const makingRoom = chat.saving === null && phase.kind === "continuing";
     const on =
       phase.kind === "continuing" || chat.log.at(-1)?.kind === "compaction"
         ? "a continuation"
@@ -622,6 +620,11 @@ class Run {
     this.pending.clear();
     this.retried.clear();
     await this.start(openAt);
+    if (makingRoom) {
+      const reopened = openChat(this.controller);
+      assert.equal(reopened.phase.kind, "ready");
+      assert.equal(refusal(reopened, "continue"), null);
+    }
     if (!interrupted) return;
     REACHED[`closed on ${on}`]++;
     const reopened = openChat(this.controller);

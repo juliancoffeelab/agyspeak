@@ -57,8 +57,8 @@ export type Writing = {
 export type Compacting = { request: number; plan: Plan; at: number };
 // A reply to continue once it is compacted: its part cut at the cut line,
 // or null when its last part is in the log (continued by hand), and the
-// passes made for it so far. They are written together once the final
-// pass arrives, or with the part ended where it was cut when none does.
+// passes made for it so far. Until the final pass arrives they are saved
+// as a reply cut off and not continued (see `saved`).
 export type Cut = {
   part: ReplyEntry | null;
   passes: CompactionEntry[];
@@ -416,13 +416,15 @@ const INTERRUPTED: ReplyEntry = {
   postedAt: null,
   elapsedMillis: null,
 };
-// The log as it is saved in `phase`: while a reply is written, or compacted
-// to go on after its cut part, with the part saying it was interrupted.
+// The log as it is saved in `phase`: while a reply is written, with the
+// part saying it was interrupted; while one is compacted to go on, as a
+// reply cut off that wasn't continued, which a chat the app closes on opens
+// with, to continue by hand.
 function saved(log: Log, phase: Phase): Log {
-  return phase.kind === "writing" ||
-    (phase.kind === "continuing" && phase.cut.part !== null)
-    ? [...log, INTERRUPTED]
-    : log;
+  if (phase.kind === "writing") return [...log, INTERRUPTED];
+  if (phase.kind === "continuing")
+    return uncontinued(log, phase.cut, "cut-off");
+  return log;
 }
 
 // Moves the chat to `log` and `phase`, writing what changed first.
