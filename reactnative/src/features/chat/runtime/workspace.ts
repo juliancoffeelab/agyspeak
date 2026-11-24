@@ -17,7 +17,7 @@ import {
   type PhotoRef,
 } from "./log.ts";
 import { openChat, refusal, step, type Command } from "./machine.ts";
-import { PersistentDraft } from "./PersistentDraft.ts";
+import { PersistentDraft, type DraftOperation } from "./PersistentDraft.ts";
 import type { TurnResult } from "./draft.ts";
 import type {
   ChatList,
@@ -38,6 +38,8 @@ import {
   validateAudioPayload,
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
+import type { Failed } from "../../../ui/formatError.ts";
+import { captureAsync } from "../../../utils/result.ts";
 
 // The chats this session works with: the list, the open chat and its draft,
 // and one runtime for each chat opened, which goes on while another is
@@ -46,6 +48,14 @@ import {
 
 const DRAFT_UNSAVED =
   "Couldn’t save the message you were typing. Leaving the app will lose it.";
+const PHOTOS_UNSHOWN =
+  "Couldn’t show the photos given back to the message you were typing. They are still saved with it.";
+const PHOTOS_UNREAD =
+  "Couldn’t read the photos of the message you were typing. They are still saved with it.";
+const RECORDING_UNSHOWN =
+  "Couldn’t show the recording given back to the message you were typing. It is still saved with it.";
+const PHOTOS_UNSAVED = "Couldn’t save the photos for the message.";
+const RECORDING_UNSAVED = "Couldn’t save the recording.";
 const KEPT_DRAFT_UNSAVED =
   "Couldn’t save the message you were typing in that chat. Leaving the app will lose it.";
 const NOT_REMOVED = "Couldn’t delete that chat. Please try again.";
@@ -66,7 +76,8 @@ export type WorkspaceState = {
   // The chat that couldn’t be opened (null: the new chat) and why, until
   // another is asked for.
   openFailure: { id: string | null; error: unknown } | null;
-  error: string | null;
+  // What the last command or the draft couldn't do, until dismissed.
+  error: Failed | null;
 };
 
 export type ModelInfo = {
@@ -91,6 +102,15 @@ export type WorkspaceOptions = {
 const RUNNING = ["making-room", "writing", "compacting", "continuing"];
 const errorText = (cause: unknown) =>
   cause instanceof Error ? cause.message : String(cause);
+
+// What the person is told when the draft's `operation` fails: a read
+// leaves what was saved as it was.
+const DRAFT_FAILED: Record<DraftOperation, string> = {
+  save: DRAFT_UNSAVED,
+  "list-photos": PHOTOS_UNSHOWN,
+  "read-photos": PHOTOS_UNREAD,
+  "read-recording": RECORDING_UNSHOWN,
+};
 
 export class ChatWorkspace {
   readonly state: StoreApi<WorkspaceState>;
@@ -223,7 +243,7 @@ export class ChatWorkspace {
       chatId,
       draft.text,
       (value) => store.saveDraft(chatId, value),
-      () => this.publish({ error: DRAFT_UNSAVED }),
+      (failure) => this.failed(DRAFT_FAILED[failure.operation], failure.cause),
       {
         initial: draft.photos,
         read: () => store.readPhotoDraftData(chatId),
@@ -278,8 +298,12 @@ export class ChatWorkspace {
   }
 
   private reject(issue: string): TurnResult {
-    this.publish({ error: issue });
+    this.publish({ error: { message: issue, cause: null } });
     return "refused";
+  }
+  // Tells that something couldn't be done, with the error behind it.
+  private failed(message: string, cause: Error) {
+    this.publish({ error: { message, cause } });
   }
 
   // Runs a command that makes requests in the open chat; its refusal, or
@@ -324,14 +348,15 @@ export class ChatWorkspace {
     if (issue) return this.reject(issue);
     let refs: PhotoRef[] = [];
     if (photos.length) {
-      try {
-        const staged = await this.options.store.stagePhotoDraft(chatId);
-        refs = staged.photos;
-        runtime.addThumbnails(staged.thumbnails);
-      } catch (cause) {
-        console.error("Couldn’t save the photos.", cause);
-        return this.reject(errorText(cause));
+      const staged = await captureAsync([Error], () =>
+        this.options.store.stagePhotoDraft(chatId),
+      );
+      if (!staged.ok) {
+        this.failed(PHOTOS_UNSAVED, staged.error);
+        return "refused";
       }
+      refs = staged.value.photos;
+      runtime.addThumbnails(staged.value.thumbnails);
     }
     const refused = runtime.dispatch({
       kind: "send",
@@ -367,20 +392,19 @@ export class ChatWorkspace {
       return false;
     }
     const draft = this.current.draft;
-    try {
-      draft.showRecording(
-        await this.options.store.stageRecording(draft.chatId, audio.data, {
-          format: audio.format,
-          durationMillis: audio.durationMillis ?? null,
-          levels: audio.levels ? summarizeLevels(audio.levels) : null,
-        }),
-      );
-      return true;
-    } catch (cause) {
-      console.error("Couldn’t save the recording.", cause);
-      this.reject(errorText(cause));
+    const staged = await captureAsync([Error], () =>
+      this.options.store.stageRecording(draft.chatId, audio.data, {
+        format: audio.format,
+        durationMillis: audio.durationMillis ?? null,
+        levels: audio.levels ? summarizeLevels(audio.levels) : null,
+      }),
+    );
+    if (!staged.ok) {
+      this.failed(RECORDING_UNSAVED, staged.error);
       return false;
     }
+    draft.showRecording(staged.value);
+    return true;
   }
 
   // Sends the open draft's recording, saved already, so its bytes are
@@ -457,13 +481,9 @@ export class ChatWorkspace {
   }
 
   async flushDraft() {
-    try {
-      await this.current.draft.flush();
-      return true;
-    } catch {
-      this.publish({ error: DRAFT_UNSAVED });
-      return false;
-    }
+    const flushed = await this.current.draft.flush();
+    if (!flushed.ok) this.failed(DRAFT_UNSAVED, flushed.error.cause);
+    return flushed.ok;
   }
 
   private open(workspace: Workspace) {
@@ -493,11 +513,8 @@ export class ChatWorkspace {
     this.publish({ busy: true, error: null, openFailure: null });
     // A failed draft save does not block navigation; the draft is kept, as
     // one whose message is being sent is.
-    const failed = await previous.flush().then(
-      () => false,
-      () => true,
-    );
-    const kept = failed || previous.sending;
+    const flushed = await previous.flush();
+    const kept = !flushed.ok || previous.sending;
     try {
       const { store } = this.options;
       const workspace = await (id === null
@@ -506,8 +523,8 @@ export class ChatWorkspace {
       if (kept) this.retained.set(previous.chatId, previous);
       else previous.close();
       this.open(workspace);
-      if (failed && this.retained.get(previous.chatId) === previous)
-        this.publish({ error: KEPT_DRAFT_UNSAVED });
+      if (!flushed.ok && this.retained.get(previous.chatId) === previous)
+        this.failed(KEPT_DRAFT_UNSAVED, flushed.error.cause);
       return true;
     } catch (error) {
       console.error("Couldn’t open the chat.", error);
@@ -546,7 +563,7 @@ export class ChatWorkspace {
     const previous = this.current.draft;
     const deletingCurrent = previous.chatId === id;
     if (deletingCurrent) previous.suspended = true;
-    try {
+    const removed = await captureAsync([Error], async () => {
       const runtime = this.runtimes.get(id);
       await runtime?.settle();
       const replacement = await this.options.store.remove(id);
@@ -565,15 +582,12 @@ export class ChatWorkspace {
         previous.close();
         this.open(replacement);
       } else this.applyList(replacement);
-      return true;
-    } catch (cause) {
-      console.error("Couldn’t delete the chat.", cause);
-      if (deletingCurrent) previous.suspended = false;
-      this.publish({ error: NOT_REMOVED });
-      return false;
-    } finally {
-      this.publish({ busy: false });
-    }
+    });
+    this.publish({ busy: false });
+    if (removed.ok) return true;
+    if (deletingCurrent) previous.suspended = false;
+    this.failed(NOT_REMOVED, removed.error);
+    return false;
   }
 
   async dispose() {
@@ -587,8 +601,10 @@ export class ChatWorkspace {
       await draft.settled();
     await this.flushDraft();
     this.current.draft.close();
+    // A kept draft that still can't be saved is lost: nothing is left
+    // open to tell.
     for (const draft of this.retained.values()) {
-      await draft.flush().catch(() => {});
+      await draft.flush();
       draft.close();
     }
     this.retained.clear();

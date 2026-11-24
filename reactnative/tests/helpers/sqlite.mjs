@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
   CONTEXT_FLOOR,
@@ -252,6 +253,13 @@ export const tick = () => new Promise((resolve) => setImmediate(resolve));
 // The open chat's machine state.
 export const openChat = (workspace) =>
   workspace.state.getState().open.getState().chat;
+
+// The draft's photos read whole, as the composer reads them to send.
+export async function draftPhotos(draft) {
+  const read = await draft.readPhotos();
+  assert.ok(read.ok, "the draft's photos are read");
+  return read.value;
+}
 
 // Sends a recording as the composer does: saved as the draft's, then sent.
 export const sendAudio = async (workspace, audio) =>

@@ -9,6 +9,7 @@ import {
   tick,
   workspace,
   sendAudio,
+  draftPhotos,
 } from "../../../helpers/sqlite.mjs";
 import {
   COMPACT_AT_MEDIA_BYTES,
@@ -93,7 +94,7 @@ test("a message or recording over its share is refused before it is saved, as is
       await controller.send(words(BUDGET.message + 1), []),
       "refused",
     );
-    assert.equal(controller.state.getState().error, MESSAGE_TOO_LONG);
+    assert.equal(controller.state.getState().error?.message, MESSAGE_TOO_LONG);
     // A recording's size is its duration's.
     let seconds = 1;
     const recording = (seconds) => ({
@@ -106,10 +107,13 @@ test("a message or recording over its share is refused before it is saved, as is
     )
       seconds++;
     assert.equal(await sendAudio(controller, recording(seconds)), "refused");
-    assert.equal(controller.state.getState().error, RECORDING_TOO_LONG);
+    assert.equal(
+      controller.state.getState().error?.message,
+      RECORDING_TOO_LONG,
+    );
     await controller.chooseModel("small");
     assert.equal(await controller.send("hi", []), "refused");
-    assert.equal(controller.state.getState().error, CONTEXT_TOO_SMALL);
+    assert.equal(controller.state.getState().error?.message, CONTEXT_TOO_SMALL);
     assert.deepEqual(await savedChats(store), []);
     assert.equal(
       sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n,
@@ -324,7 +328,7 @@ test("large photos start a compaction by their bytes, and the summariser is give
   const send = async (text) => {
     const draft = controller.state.getState().draft;
     await draft.addPhotos([photo]);
-    return controller.send(text, await draft.readPhotos());
+    return controller.send(text, await draftPhotos(draft));
   };
   try {
     assert.equal(await send("one"), "saved");

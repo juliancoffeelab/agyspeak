@@ -1,21 +1,43 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import X from "lucide-react-native/icons/x";
 
+import { Failure } from "./Failure";
+import type { Failed } from "./formatError";
 import { useColors } from "./theme";
 
 // A notice that floats over the top of the region it is rendered in, instead
-// of taking space from it and moving what is below.
+// of taking space from it and moving what is below. One with an error behind
+// it is shown as a failure, whose details open the error in full.
 export function Toast({
-  message,
+  failed,
   onDismiss,
 }: {
-  message: string;
+  failed: Failed;
   onDismiss: () => void;
 }) {
   const colors = useColors();
+  if (failed.cause !== null)
+    return (
+      <View
+        style={[
+          styles.floating,
+          styles.failure,
+          { backgroundColor: colors.surface },
+        ]}
+      >
+        <Failure
+          message={failed.message}
+          hint={null}
+          error={failed.cause}
+          onRetry={null}
+          onDismiss={onDismiss}
+        />
+      </View>
+    );
   return (
     <View
       style={[
+        styles.floating,
         styles.toast,
         { borderColor: colors.line, backgroundColor: colors.surface },
       ]}
@@ -24,7 +46,7 @@ export function Toast({
         accessibilityRole="alert"
         style={[styles.text, { color: colors.text }]}
       >
-        {message}
+        {failed.message}
       </Text>
       <Pressable
         accessibilityRole="button"
@@ -39,13 +61,17 @@ export function Toast({
 }
 
 const styles = StyleSheet.create({
-  toast: {
+  floating: {
     position: "absolute",
     top: 8,
     left: 12,
     right: 12,
     zIndex: 1,
     elevation: 3,
+  },
+  // The failure's card draws its own border; this carries the shadow.
+  failure: { borderRadius: 14 },
+  toast: {
     flexDirection: "row",
     alignItems: "center",
     borderWidth: StyleSheet.hairlineWidth,

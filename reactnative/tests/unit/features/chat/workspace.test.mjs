@@ -10,6 +10,7 @@ import {
   tick,
   workspace as startWorkspace,
   sendAudio,
+  draftPhotos,
 } from "../../../helpers/sqlite.mjs";
 import { NOT_CONNECTED } from "../../../../src/features/chat/runtime/chatRuntime.ts";
 import {
@@ -156,7 +157,7 @@ test("without a key nothing is saved or sent; a failed save sends nothing until 
   });
   try {
     assert.equal(await workspace.send("Hello", []), "refused");
-    assert.equal(workspace.state.getState().error, NOT_CONNECTED);
+    assert.equal(workspace.state.getState().error?.message, NOT_CONNECTED);
     assert.equal((await readLatest(store)).chats.length, 0);
     key = "test-key";
     sqlite.exec(`CREATE TRIGGER fail_write BEFORE INSERT ON entries
@@ -197,7 +198,7 @@ test("a reply whose save fails is kept and closes only its chat; saving it again
     assert.equal(chat.log.at(-1).text, "Kept reply");
     assert.equal(workspace.state.getState().error, null);
     assert.equal(await workspace.send("Blocked?", []), "refused");
-    assert.equal(workspace.state.getState().error, UNSAVED);
+    assert.equal(workspace.state.getState().error?.message, UNSAVED);
     // Another chat goes on meanwhile.
     assert.equal(await workspace.select(null), true);
     assert.equal(await workspace.send("Elsewhere", []), "saved");
@@ -227,7 +228,7 @@ test("two sends at once take one; a reply in another chat is saved while this on
       workspace.send("Second", []),
     ]);
     assert.deepEqual(results, ["saved", "refused"]);
-    assert.equal(workspace.state.getState().error, WRITING);
+    assert.equal(workspace.state.getState().error?.message, WRITING);
     await tick();
     await workspace.select(null);
     const fresh = workspace.state.getState().open.getState().id;
@@ -502,7 +503,7 @@ const draftText = (sqlite) =>
 // submitted.
 async function submit(workspace, allowEmpty) {
   const draft = workspace.state.getState().draft;
-  const photos = await draft.readPhotos();
+  const photos = await draftPhotos(draft);
   return draft.submit(
     (text) => workspace.send(text, photos),
     () => {},
@@ -527,7 +528,7 @@ test("a message whose write fails stays the draft until a write takes it, and wh
     assert.equal(openChat(workspace).phase.kind, "unsaved");
     assert.equal(requests.length, 0);
     draft.edit("Typed after");
-    await draft.flush().catch(() => {});
+    await draft.flush();
     // The database as the app would find it opened again now.
     assert.equal(count(sqlite, "entries"), 0);
     assert.equal(draftText(sqlite), "Keep me");
@@ -566,7 +567,7 @@ test("the write of a message takes it from the draft in the same transaction", a
     draft.edit("Hello");
     await draft.flush();
     assert.equal(
-      await workspace.send("Hello", await draft.readPhotos()),
+      await workspace.send("Hello", await draftPhotos(draft)),
       "saved",
     );
     // The message, and its reply saved as one the app closed on.

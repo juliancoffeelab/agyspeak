@@ -11,6 +11,7 @@ import {
   replies,
   tick,
   workspace,
+  draftPhotos,
 } from "../helpers/sqlite.mjs";
 import {
   chatBudget,
@@ -68,6 +69,14 @@ const LONG_RECORDING = (() => {
   return seconds * 1000;
 })();
 
+// What the person is told for each storage failure the harness injects.
+const DRAFT_UNSAVED =
+  "Couldn’t save the message you were typing. Leaving the app will lose it.";
+const PHOTOS_UNSHOWN =
+  "Couldn’t show the photos given back to the message you were typing. They are still saved with it.";
+const RECORDING_UNSHOWN =
+  "Couldn’t show the recording given back to the message you were typing. It is still saved with it.";
+
 const directory = mkdtempSync(join(tmpdir(), "agyspeak-conservation-"));
 process.on("exit", () => rmSync(directory, { recursive: true, force: true }));
 let databases = 0;
@@ -94,6 +103,7 @@ const REACHED = {
   "draft unsaved after a send": 0,
   "photos unread after a refusal": 0,
   "recording unread after a refusal": 0,
+  "a send refused when its draft can't be saved": 0,
 };
 
 const action = fc.oneof(
@@ -142,6 +152,8 @@ const action = fc.oneof(
       fault: fc.constantFrom("flush", "list", "recording"),
     }),
   },
+  // In a new chat, the draft can't be saved as a message is sent.
+  { weight: 1, arbitrary: fc.constant({ t: "fails-before" }) },
   { weight: 2, arbitrary: fc.constant({ t: "save-again" }) },
   {
     weight: 2,
@@ -230,10 +242,26 @@ class Run {
     this.draftFull = false;
     this.listFails = false;
     this.recordingFails = false;
+    // The last error storage was made to fail with.
+    this.injected = null;
     // The composer's pending sends, by chat: what each message carried.
     this.pending = new Map();
     // The chats whose last message was retried since it was sent.
     this.retried = new Set();
+  }
+
+  // A storage call failed with an error of its own, kept to be found as
+  // the cause of the failure told.
+  inject(message) {
+    this.injected = new Error(message);
+    return Promise.reject(this.injected);
+  }
+
+  // The failure told is `message`, caused by the error injected last.
+  told(message) {
+    const { error } = this.controller.state.getState();
+    assert.equal(error?.message, message);
+    assert.equal(error.cause, this.injected);
   }
 
   async start(openAt) {
@@ -249,20 +277,18 @@ class Run {
     };
     const saveDraft = store.saveDraft.bind(store);
     store.saveDraft = (...args) =>
-      this.draftFull
-        ? Promise.reject(new Error("disk full"))
-        : saveDraft(...args);
+      this.draftFull ? this.inject("disk full") : saveDraft(...args);
     const readPhotoDraft = store.readPhotoDraft.bind(store);
     store.readPhotoDraft = (...args) => {
       if (!this.listFails) return readPhotoDraft(...args);
       this.listFails = false;
-      return Promise.reject(new Error("unreadable"));
+      return this.inject("unreadable");
     };
     const readRecordingDraft = store.readRecordingDraft.bind(store);
     store.readRecordingDraft = (...args) => {
       if (!this.recordingFails) return readRecordingDraft(...args);
       this.recordingFails = false;
-      return Promise.reject(new Error("unreadable"));
+      return this.inject("unreadable");
     };
     const port = replies();
     this.store = store;
@@ -319,8 +345,7 @@ class Run {
 
   // Where every item is now: a list of places by mark.
   async census() {
-    for (const draft of this.held)
-      if (!sendingText(draft)) await draft.flush().catch(() => {});
+    for (const draft of this.held) if (!sendingText(draft)) await draft.flush();
     await settle();
     const places = new Map();
     const at = (mark, place) => {
@@ -480,7 +505,7 @@ class Run {
     const text = typed(draft.value.text);
     this.pending.set(chatId, { text, photos });
     void (async () => {
-      const inputs = photos ? await draft.readPhotos() : [];
+      const inputs = photos ? await draftPhotos(draft) : [];
       await draft.submit(
         (typed) => this.controller.send(typed, inputs),
         () => {},
@@ -702,6 +727,9 @@ class Run {
       case "fails-after":
         await this.failsAfter(next);
         break;
+      case "fails-before":
+        await this.failsBefore();
+        break;
       case "restart":
         REACHED["a restart"]++;
         await this.restart();
@@ -761,7 +789,7 @@ class Run {
     const draft = this.draft;
     const chatId = this.openId;
     const photos = draft.getPhotos().length > 0;
-    const inputs = photos ? await draft.readPhotos() : [];
+    const inputs = photos ? await draftPhotos(draft) : [];
     this.pending.set(chatId, { text: true, photos });
     this.retried.delete(chatId);
     const result = await draft.submit(
@@ -777,10 +805,7 @@ class Run {
     );
     this.pending.delete(chatId);
     assert.equal(result, fault === "flush" ? "saved" : "refused");
-    assert.match(
-      this.controller.state.getState().error ?? "",
-      /^Couldn’t save the message you were typing\./,
-    );
+    this.told(fault === "flush" ? DRAFT_UNSAVED : PHOTOS_UNSHOWN);
     assert.equal(this.listFails, false);
     REACHED[
       fault === "flush"
@@ -821,12 +846,43 @@ class Run {
     assert.equal(result, "refused");
     assert.equal(this.recordingFails, false);
     assert.equal(draft.getRecording(), recording);
-    assert.match(
-      this.controller.state.getState().error ?? "",
-      /^Couldn’t save the message you were typing\./,
-    );
+    this.told(RECORDING_UNSHOWN);
     REACHED["recording unread after a refusal"]++;
     await this.check("a recording unread after a refusal, then read");
+  }
+
+  // Typed in a new chat, the draft can't be saved as its message is sent:
+  // nothing is sent, the text stays, and the failure is told.
+  async failsBefore() {
+    await this.fresh();
+    assert.ok(!this.draft.sending);
+    await this.step({ t: "clear" });
+    for (let left = this.draft.getPhotos().length; left > 0; left--)
+      await this.step({ t: "detach", pick: 0 });
+    const draft = this.draft;
+    // Typed without the check, whose census saves the draft.
+    await this.act({ t: "type" });
+    assert.ok(draft.unsaved);
+    const text = draft.value.text;
+    const requests = this.requests.length;
+    this.draftFull = true;
+    let saved = false;
+    const result = await draft.submit(
+      async () => {
+        saved = true;
+        return "saved";
+      },
+      () => {},
+      false,
+    );
+    assert.equal(result, "refused");
+    assert.equal(saved, false, "nothing is sent");
+    assert.equal(this.requests.length, requests);
+    assert.equal(draft.value.text, text);
+    this.told(DRAFT_UNSAVED);
+    REACHED["a send refused when its draft can't be saved"]++;
+    this.draftFull = false;
+    await this.check("a send refused unsaved, then saved");
   }
 
   chats() {

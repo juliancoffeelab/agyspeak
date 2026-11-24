@@ -1,3 +1,8 @@
+// What the person is told went wrong, and the error behind it, which they
+// can open in full; null when nothing was thrown, as when a command is
+// refused for a reason the message says.
+export type Failed = { message: string; cause: Error | null };
+
 // The full failure for a bug report: every error in the cause chain with its
 // stack. Messages are the errors' own; callers keep credentials out of them.
 export function formatError(error: unknown): string {
