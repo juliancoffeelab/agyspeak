@@ -48,6 +48,7 @@ const {
   MODEL_IN_USE,
   NOT_COMPACTED,
   NOTHING_RUNNING,
+  NOTHING_TO_RETRY,
   ONLY_FAILED,
   WRITING,
 } = machineTests;
@@ -594,6 +595,15 @@ export class World {
         assert.ok(!PHASE_REASONS.has(refused), refused);
       if (!COMMANDS[before.phase.kind].includes(event.kind))
         assert.notEqual(reason, null);
+    }
+    // A ready chat retries its last reply, and has none to retry once that
+    // reply is discarded.
+    if (chat.phase.kind === "ready") {
+      const last = chat.log.at(-1);
+      if (last?.kind === "user")
+        assert.equal(refusal(chat, "retry"), NOTHING_TO_RETRY);
+      if (last?.kind === "reply" && last.status === "complete")
+        assert.equal(refusal(chat, "retry"), null);
     }
     // A message is refused for the room only when compacting can't make it.
     if (refused === NO_ROOM && event.kind.startsWith("send"))
