@@ -244,10 +244,12 @@ export class ProviderError extends Error {
   }
 }
 
-const fields = (value: unknown): Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+// A reported object's fields, or none when it isn't an object.
+const reportedObject = z.record(z.string(), z.unknown());
+function fields(value: unknown): Record<string, unknown> {
+  const parsed = reportedObject.safeParse(value);
+  return parsed.success ? parsed.data : {};
+}
 
 // `usage` after a stream event reports `raw`: the latest report of each
 // field counts, one it leaves out keeps its value, and one that isn't a
@@ -258,8 +260,8 @@ function reportUsage(usage: Usage, raw: unknown): Usage {
   const count = (previous: number | null, value: unknown) =>
     value === undefined
       ? previous
-      : Number.isSafeInteger(value) && (value as number) >= 0
-        ? (value as number)
+      : typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+        ? value
         : null;
   const cost = reported.cost;
   return {

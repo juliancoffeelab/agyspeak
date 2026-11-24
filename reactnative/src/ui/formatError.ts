@@ -11,7 +11,7 @@ export function formatError(error: unknown): string {
       parts.push(prefix + String(current));
       break;
     }
-    const { code } = current as { code?: unknown };
+    const code = "code" in current ? current.code : undefined;
     const tag =
       typeof code === "string" || typeof code === "number" ? ` [${code}]` : "";
     const heading = `${current.name}${tag}: ${current.message}`;
