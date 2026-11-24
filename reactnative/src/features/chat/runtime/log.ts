@@ -258,7 +258,8 @@ export function logIssue(log: Log): string | null {
     }
   }
   // A log may end with a message or a continuation's compaction that has no
-  // reply yet: one is being written, or the app closed while it was.
+  // reply yet: one is being written, a message's was discarded, or the app
+  // closed while one was written, saved so before version 17.
   return null;
 }
 

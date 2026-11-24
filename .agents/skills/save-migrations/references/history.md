@@ -112,5 +112,36 @@ A chat that had been compacted comes back uncompacted with its continued
 replies as single messages, which at a small limit can be larger than a
 compaction request, leaving that chat unable to compact.
 
-`tests/unit/migrations/migrations.test.mjs` runs it on the upgraded baseline and on a log
-the app wrote, so it stays current with the pending step.
+Version 17 deleted it; `git show 9589ac5:reactnative/src/migrations/history/v16.down.sql`
+holds it.
+
+## Version 17: a reply being written saved as failed
+
+`reactnative/src/migrations/history/v17.ts` changes no table or entry shape;
+`rows` and `entry` are version 16's.
+
+From this version the app saves, with a message it sends, a `failed` reply
+with empty text, ending `closed` and every other field null, and replaces it
+when the reply finishes, fails or is stopped. It saves the same after a cut
+reply while the continuation is being written. A chat opened after the app
+closed mid-reply therefore ends on that failed reply. A chat ending on a
+message is one whose reply was discarded, and opens ready: discarding a
+reply keeps its message.
+
+Version 16 read a chat ending on a message as failed, its reply never
+arrived. The step appends that failed reply to every chat whose last entry
+is a user entry, at the next position, so it opens failed as before, with
+Retry and Discard. Other chats are unchanged; the baseline fixture has none
+ending on a message.
+
+Undo: `reactnative/src/migrations/history/v17.down.sql` takes a version-17
+database back to version 16, for development only, while the version is
+pending. It drops a chat's last entry when it is such a failed reply
+directly after a user entry. It is lossy: version 16 reads a chat whose
+reply was discarded as failed, and the step gives it the failed reply back.
+A failed reply version 16's step made, empty and ending `closed` after a
+message, is dropped too; version 16 reads its chat the same way.
+
+`tests/unit/migrations/migrations.test.mjs` runs the step on version 16's
+baseline with logs of each shape, and the undo on them and on logs the app
+wrote, so it stays current with the pending step.

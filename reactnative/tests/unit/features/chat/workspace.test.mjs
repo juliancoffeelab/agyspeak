@@ -48,7 +48,12 @@ test("a message is saved before its request; a failed reply is last, and a retry
     assert.equal(requests.length, 0, "the request waits for the write");
     assert.equal(await sending, "saved");
     await tick();
-    assert.deepEqual(shape(await saved(store)), [["user", "Hello"]]);
+    // While its reply is written, it is saved as one the app closed on.
+    assert.deepEqual(shape(await saved(store)), [
+      ["user", "Hello"],
+      ["reply", "failed", ""],
+    ]);
+    assert.equal((await saved(store))[1].ending, "closed");
     assert.equal(requests.length, 1);
     requests[0].onText("Hal");
     requests[0].fail(new Error("Offline"));
@@ -66,7 +71,10 @@ test("a message is saved before its request; a failed reply is last, and a retry
     assert.equal(requests.length, 1, "there is no automatic retry");
     assert.equal(workspace.command({ kind: "retry" }), null);
     await tick();
-    assert.deepEqual(shape(await saved(store)), [["user", "Hello"]]);
+    assert.deepEqual(shape(await saved(store)), [
+      ["user", "Hello"],
+      ["reply", "failed", ""],
+    ]);
     requests[1].answer("Hi!", "actual/model");
     await tick();
     const log = await saved(store);
@@ -162,7 +170,10 @@ test("without a key nothing is saved or sent; a failed save sends nothing until 
     assert.equal(workspace.command({ kind: "save-again" }), null);
     assert.equal(await sending, "saved");
     await tick();
-    assert.deepEqual(shape(await saved(store)), [["user", "Hello"]]);
+    assert.deepEqual(shape(await saved(store)), [
+      ["user", "Hello"],
+      ["reply", "failed", ""],
+    ]);
     assert.equal(requests.length, 1);
   } finally {
     await workspace.dispose();
@@ -176,7 +187,7 @@ test("a reply whose save fails is kept and closes only its chat; saving it again
     await workspace.send("Hello", []);
     await tick();
     sqlite.exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON entries
-      WHEN json_extract(NEW.body, '$.kind') = 'reply'
+      WHEN json_extract(NEW.body, '$.status') = 'complete'
       BEGIN SELECT RAISE(ABORT, 'disk'); END;`);
     requests[0].answer("Kept reply");
     await tick();
@@ -236,7 +247,7 @@ test("two sends at once take one; a reply in another chat is saved while this on
   }
 });
 
-test("disposing while the message is written sends no request; it opens ready to retry after", async () => {
+test("disposing while the message is written sends no request; it opens failed, to retry or discard", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   const write = store.writeLog.bind(store);
   let release;
@@ -262,8 +273,9 @@ test("disposing while the message is written sends no request; it opens ready to
       openAt: "chat",
       reply: replies().reply,
     });
-    assert.equal(openChat(again).phase.kind, "ready");
+    assert.equal(openChat(again).phase.kind, "failed");
     assert.equal(again.refusal("retry"), null);
+    assert.equal(again.refusal("discard"), null);
     await again.dispose();
   } finally {
     sqlite.close();
@@ -323,7 +335,10 @@ test("a chunk changes only the reply's streamed text: the chat's snapshot and st
     const after = view.getState();
     assert.equal(after, before);
     assert.equal(after.stream.latest, "First second");
-    assert.deepEqual(shape(await saved(store)), [["user", "Stream"]]);
+    assert.deepEqual(shape(await saved(store)), [
+      ["user", "Stream"],
+      ["reply", "failed", ""],
+    ]);
     workspace.command({ kind: "stop" });
     await tick();
     assert.deepEqual(shape(await saved(store)).at(-1), [
@@ -587,7 +602,8 @@ test("the write of a message takes it from the draft in the same transaction", a
       await workspace.send("Hello", await draft.readPhotos()),
       "saved",
     );
-    assert.deepEqual(after[0], { entries: 1, text: "", photos: 0 });
+    // The message, and its reply saved as one the app closed on.
+    assert.deepEqual(after[0], { entries: 2, text: "", photos: 0 });
   } finally {
     await workspace.dispose();
     sqlite.close();
@@ -685,7 +701,10 @@ test("an entry the app couldn't read back is never written: its write fails and 
     const { phase } = openChat(workspace);
     assert.equal(phase.kind, "unsaved");
     assert.ok(phase.cause instanceof Error, "why is kept");
-    assert.deepEqual(shape(await saved(store)), [["user", "Hello"]]);
+    assert.deepEqual(shape(await saved(store)), [
+      ["user", "Hello"],
+      ["reply", "failed", ""],
+    ]);
   } finally {
     await workspace.dispose();
     sqlite.close();
