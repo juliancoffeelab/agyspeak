@@ -18,6 +18,7 @@ import { ConfirmDialog } from "../../ui/ConfirmDialog";
 import Trash from "lucide-react-native/icons/trash";
 import { Failure } from "../../ui/Failure";
 import ImageIcon from "lucide-react-native/icons/image";
+import Mic from "lucide-react-native/icons/mic";
 import PencilLine from "lucide-react-native/icons/pencil-line";
 import {
   useChatScope,
@@ -203,7 +204,7 @@ function ChatRow({
     draft &&
       `unsent draft${draftText && `: ${draftText}`}${
         draft.photos > 0 ? `, ${photoCount(draft.photos)}` : ""
-      }`,
+      }${draft.recording ? ", a recording" : ""}`,
   ]
     .filter(Boolean)
     .join(", ");
@@ -263,6 +264,7 @@ function ChatRow({
                 )}
               </View>
             )}
+            {draft.recording && <Mic size={16} color={colors.muted} />}
           </View>
         ) : (
           chat?.preview && (

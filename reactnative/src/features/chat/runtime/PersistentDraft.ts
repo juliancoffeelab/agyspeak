@@ -1,4 +1,9 @@
-import type { PhotoAttachment, PhotoInput } from "../storage/contracts";
+import {
+  summarizeDraft,
+  type DraftSummary,
+  type PhotoAttachment,
+  type PhotoInput,
+} from "../storage/contracts.ts";
 import type { AudioRef } from "./log.ts";
 
 import {
@@ -43,6 +48,7 @@ export class PersistentDraft {
   // What shows the draft's text, told when a message is given back to it.
   private readonly restoredListeners = new Set<(text: string) => void>();
   private photoSnapshot: PhotoAttachment[];
+  private summarized: DraftSummary = null;
   private readonly photoStorage: PhotoStorage;
   private recordingSnapshot: AudioRef | null;
   private readonly recordingStorage: RecordingStorage;
@@ -85,6 +91,26 @@ export class PersistentDraft {
     return () => {
       this.restoredListeners.delete(listener);
     };
+  }
+
+  // What the draft holds as shown, but for a message being sent from it:
+  // the same object until that changes.
+  get summary(): DraftSummary {
+    const next = summarizeDraft({
+      text: this.value.text,
+      photos: this.photoSnapshot.length,
+      recording: this.recordingSnapshot !== null && !this.submittingRecording,
+    });
+    const last = this.summarized;
+    if (
+      next === null ||
+      last === null ||
+      next.text !== last.text ||
+      next.photos !== last.photos ||
+      next.recording !== last.recording
+    )
+      this.summarized = next;
+    return this.summarized;
   }
 
   getPhotos = () => this.photoSnapshot;

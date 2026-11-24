@@ -369,6 +369,19 @@ class Run {
     return places;
   }
 
+  // History lists the open draft as it holds it, once nothing of it is
+  // being sent. Listing the chats is slow, so this is asked only where a
+  // run ends.
+  async checkListed(when) {
+    if (this.draft.sending) return;
+    const { chats } = await this.store.readChats();
+    assert.deepEqual(
+      this.draft.summary,
+      chats.find((chat) => chat.id === this.draft.chatId).draft,
+      `${when}: History lists the draft as it holds it`,
+    );
+  }
+
   async check(when) {
     const places = await this.census();
     // The open draft shows the photos it has saved.
@@ -898,8 +911,10 @@ test("nothing the person enters is lost or doubled, whatever happens", async () 
           await run.act(next);
           await run.check(`after ${index}: ${next.t}`);
         }
+        await run.checkListed("at the end");
         await run.restart();
         await run.check("after a restart at the end");
+        await run.checkListed("after a restart at the end");
       } finally {
         await run.end();
       }
