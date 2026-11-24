@@ -274,6 +274,21 @@ function sent(items, messages) {
   });
   return request;
 }
+// A summary request of `request`, the messages it summarises, and its
+// instruction: joined onto the last after a blank line when that is a user
+// message, else a message of its own.
+function asked(request, instruction) {
+  const last = request.at(-1);
+  return last?.role === "user"
+    ? [
+        ...request.slice(0, -1),
+        {
+          ...last,
+          text: [last.text, instruction].filter(Boolean).join("\n\n"),
+        },
+      ]
+    : [...request, { role: "user", text: instruction, media: [] }];
+}
 // An item's tokens to `answering`: a summary's as its model reported, a
 // reply's own by what it wrote when written by it after the same
 // compaction, else as estimated; never above the estimate.
@@ -531,6 +546,8 @@ export let reached = {
   "closed on a first reply": 0,
   "closed on a retried reply": 0,
   "closed on a continuation": 0,
+  // A summary request whose instruction is joined onto a user message.
+  "summary request ending on a user message": 0,
 };
 
 // Runs effects and answers them, checking the machine after every step.
@@ -777,8 +794,8 @@ export class World {
     messages.forEach((message, index) => {
       assert.ok(message.role !== "system" || index === 0);
       assert.ok(message.text || message.media.length);
-      if (index > 0 && message.role === "assistant")
-        assert.notEqual(messages[index - 1].role, "assistant");
+      // No two messages in a row share a role.
+      if (index > 0) assert.notEqual(messages[index - 1].role, message.role);
     });
     assert.equal(messages.at(-1).role, "user");
     const tokens = requestTokens(messages, this.scale);
@@ -786,12 +803,6 @@ export class World {
     let covered = null;
     if (effect.purpose === "reply") {
       assert.deepEqual(messages, expanded.request);
-      // Messages in a row are sent as one, and an instruction to continue
-      // follows the assistant's text.
-      messages.forEach((message, index) => {
-        if (index > 0 && message.role === "user")
-          assert.notEqual(messages[index - 1].role, "user");
-      });
       if (expanded.request.length < expanded.messages.length)
         reached["messages in a row"]++;
       if (messages.some((message) => message.text.includes(PHOTO_LEFT_OUT)))
@@ -804,19 +815,27 @@ export class World {
       assert.ok(budget.cut - tokens >= budget.room, "no room left");
       assert.ok(tokens + maxTokens <= budget.cut);
     } else {
-      // The items it summarises, sent as the reply's request would be.
+      // The items it summarises, sent as the reply's request would be,
+      // and the instruction last.
+      const instruction = compactionInstruction(
+        maxTokens,
+        expanded.at !== null,
+      );
       covered = [...Array(expanded.items.length + 1).keys()].find((count) =>
         isDeepStrictEqual(
-          sent(expanded.items, expanded.messages.slice(0, count)),
-          messages.slice(0, -1),
+          asked(
+            sent(expanded.items, expanded.messages.slice(0, count)),
+            instruction,
+          ),
+          messages,
         ),
       );
       assert.notEqual(covered, undefined, "a summary request isn't the log's");
-      assert.deepEqual(messages.at(-1), {
-        role: "user",
-        text: compactionInstruction(maxTokens, expanded.at !== null),
-        media: [],
-      });
+      const last = messages.at(-1);
+      assert.equal(last.role, "user");
+      assert.ok(last.text.endsWith(instruction));
+      if (last.text !== instruction)
+        reached["summary request ending on a user message"]++;
       assert.ok(tokens + maxTokens <= budget.limit, "summary doesn't fit");
     }
     this.pending.set(effect.id, {

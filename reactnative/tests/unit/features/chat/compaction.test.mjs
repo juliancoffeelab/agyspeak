@@ -33,7 +33,7 @@ const { MEDIA_BUDGET_BYTES } = logTests;
 const BUDGET = chatBudget(CONTEXT_FLOOR);
 const SUMMARY_ASKED = "Stop here and don’t reply";
 const isSummary = (request) =>
-  request.messages.at(-1).text.startsWith(SUMMARY_ASKED);
+  request.messages.at(-1).text.includes(SUMMARY_ASKED);
 
 // The words of a message the estimate takes as `tokens`.
 function words(tokens) {

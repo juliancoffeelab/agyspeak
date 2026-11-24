@@ -388,9 +388,10 @@ function withinMediaBudget(messages: ItemMessage[]): ItemMessage[] {
 // budget. A message from the person right after another, with nothing from
 // the assistant between them, is sent as one message with it: their texts,
 // placeholders included, joined by a blank line (an empty text adds
-// nothing), then their recordings and photos in order. The app's own
-// instructions (continuing a reply, asking for a summary) are user messages
-// too but stay apart, so a request always ends on its instruction as sent.
+// nothing), then their recordings and photos in order. The app's
+// instruction to continue a reply is a user message too but stays apart, so
+// a reply request ends on it as sent; one to summarise follows as
+// `withInstruction` puts it.
 // The log isn't changed: sizes, kept ranges and refusals stay by item.
 function requestOf(items: Item[], carried: ItemMessage[]): RequestMessage[] {
   const request: RequestMessage[] = [];
@@ -770,14 +771,10 @@ export function compactionPlan(
     budget.summaryOutput,
     budget.limit - requestTokens,
   );
-  const request: RequestMessage[] = [
-    ...requestOf(items, messages.slice(0, start + count)),
-    {
-      role: "user",
-      text: compactionInstruction(maxTokens, earlier),
-      media: [],
-    },
-  ];
+  const request = withInstruction(
+    requestOf(items, messages.slice(0, start + count)),
+    compactionInstruction(maxTokens, earlier),
+  );
   let kept: Range[][] = [];
   let instruction: string | null = null;
   if (!final) {
@@ -841,6 +838,27 @@ export function compactionPlan(
             facts,
           )),
   };
+}
+
+// The summarised messages, then the instruction to summarise them: joined
+// onto the last after a blank line when that is the person's (or the app's
+// instruction to continue), so no two messages in a row share a role; its
+// media stays as it was. Its own message is counted for it either way, at
+// least what joining it adds.
+function withInstruction(
+  messages: RequestMessage[],
+  instruction: string,
+): RequestMessage[] {
+  const last = messages.at(-1);
+  if (last?.role !== "user")
+    return [...messages, { role: "user", text: instruction, media: [] }];
+  return [
+    ...messages.slice(0, -1),
+    {
+      ...last,
+      text: [last.text, instruction].filter(Boolean).join("\n\n"),
+    },
+  ];
 }
 
 // Why a compaction request of `requestTokens` through the first `count`
