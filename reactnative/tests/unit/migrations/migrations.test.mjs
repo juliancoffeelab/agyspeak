@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { logIssue } from "../../../src/features/chat/runtime/log.ts";
-import * as v15 from "../../../src/migrations/history/v15.ts";
+import * as v16 from "../../../src/migrations/history/v16.ts";
 import { testExports as migrationTests } from "../../../src/migrations/index.ts";
 import { backups, connect, readHistory } from "../../helpers/sqlite.mjs";
 
@@ -61,10 +60,11 @@ function assertRowTypes(sqlite) {
       assert.deepEqual(historyRows[table].strict().parse(row), row, table);
 }
 
-// The baseline's tables after version 16's declared change: the messages
-// and photos tables become a log of entries and the media they name. A
-// failed reply with a message after it is dropped; the reply the app closed
-// before finishing ends its chat, and is kept as failed.
+// The baseline's tables after version 16's declared change, and version
+// 17's, which changes none of its chats: the messages and photos tables
+// become a log of entries and the media they name. A failed reply with a
+// message after it is dropped; the reply the app closed before finishing
+// ends its chat, and is kept as failed.
 function upgradedCells(before) {
   const kept = { ...before };
   delete kept.messages;
@@ -159,7 +159,7 @@ function upgradedCells(before) {
 test("an empty database is created at the current version, with the upgraded baseline's schema", async () => {
   const { store, sqlite } = connect();
   await store.initialize({ systemLanguage: "uk" });
-  assert.equal(version(sqlite), 16);
+  assert.equal(version(sqlite), 17);
   // No chat is made until one is opened.
   assert.deepEqual(cells(sqlite).chats, []);
   const upgraded = seeded(baseline);
@@ -178,7 +178,7 @@ test("the baseline database upgrades with only the declared change, after a copy
   const before = cells(sqlite);
   const copies = readdirSync(backups);
   await store.initialize();
-  assert.equal(version(sqlite), 16);
+  assert.equal(version(sqlite), 17);
   const after = cells(sqlite);
   after.entries = after.entries.map((row) => ({
     ...row,
@@ -208,7 +208,7 @@ test("the current version opens unchanged, without a copy", async () => {
   const before = cells(sqlite);
   const copies = readdirSync(backups);
   await store.initialize();
-  assert.equal(version(sqlite), 16);
+  assert.equal(version(sqlite), 17);
   assert.deepEqual(cells(sqlite), before);
   assert.deepEqual(readdirSync(backups), copies);
 });
@@ -216,7 +216,7 @@ test("the current version opens unchanged, without a copy", async () => {
 test("other versions, unversioned tables and failed upgrades are rejected unchanged", async () => {
   for (const [setup, error] of [
     [baseline.replace(/user_version = 15/, "user_version = 14"), /version 14/],
-    [baseline.replace(/user_version = 15/, "user_version = 17"), /version 17/],
+    [baseline.replace(/user_version = 15/, "user_version = 18"), /version 18/],
     [baseline.replace(/PRAGMA user_version = 15;/, ""), /no version/],
     // A failing statement rolls back the statements before it.
     [`${baseline}\nCREATE TABLE media (id INTEGER);`, /already exists/],
@@ -240,201 +240,193 @@ test("other versions, unversioned tables and failed upgrades are rejected unchan
   }
 });
 
-// The pending version's undo, for development: it takes a version-16
-// database back to version 15, with the losses it declares.
-const undo = readFileSync(
-  new URL("../../../src/migrations/history/v16.down.sql", import.meta.url),
-  "utf8",
-);
-// Every schema object's statement, as SQLite keeps it.
-const statements = (sqlite) =>
+// The baseline at version 16, as its step left it.
+const atVersion16 = () => {
+  const connection = seeded(baseline);
+  for (const { sql, params } of v16.upgrade)
+    connection.sqlite.prepare(sql).run(...params);
+  connection.sqlite.exec("PRAGMA user_version = 16");
+  return connection;
+};
+const insertRow = (sqlite, sql, ...values) =>
+  sqlite.prepare(sql).run(...values);
+// Chats with the logs given, by id, written as rows of `entries`.
+const writeLogs = (sqlite, logs) => {
+  for (const [chat, log] of Object.entries(logs)) {
+    insertRow(
+      sqlite,
+      "INSERT INTO chats (id, title, updated_at) VALUES (?, 't', 0)",
+      chat,
+    );
+    log.forEach((entry, position) =>
+      insertRow(
+        sqlite,
+        "INSERT INTO entries (chat_id, position, body) VALUES (?, ?, ?)",
+        chat,
+        position,
+        JSON.stringify(entry),
+      ),
+    );
+  }
+};
+const logOf = (sqlite, chat) =>
   sqlite
-    .prepare(
-      "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name",
-    )
-    .all()
-    .map((row) => ({ ...row }));
+    .prepare("SELECT body FROM entries WHERE chat_id = ? ORDER BY position")
+    .all(chat)
+    .map(({ body }) => JSON.parse(body));
 
-test("the undo takes the upgraded baseline back to it, but for the failed reply the upgrade dropped", async () => {
-  const fixture = seeded(baseline).sqlite;
-  const { store, sqlite } = seeded(baseline);
-  await store.initialize();
-  sqlite.exec(undo);
-  assert.equal(version(sqlite), 15);
-  assert.equal(schema(sqlite), schema(fixture));
-  // The tables it makes again are, statement for statement, as version 15
-  // creates them; the others keep theirs.
-  const created = new DatabaseSync(":memory:");
-  for (const { sql, params } of v15.create({ systemLanguage: null }))
-    created.prepare(sql).run(...params);
-  const remade = (sqlite) =>
-    statements(sqlite).filter(({ tbl_name }) =>
-      ["messages", "photos"].includes(tbl_name),
-    );
-  assert.deepEqual(remade(sqlite), remade(created));
-  assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
-  // The declared losses: chat-b's failed reply 4 stays dropped, and the
-  // messages after it are renumbered, the reply to 5 with them.
-  const expected = cells(fixture);
-  expected.messages = expected.messages
-    .filter((message) => message.id !== 4)
-    .map((message) =>
-      message.id < 4
-        ? message
-        : {
-            ...message,
-            id: message.id - 1,
-            reply_to: message.reply_to === null ? null : message.reply_to - 1,
-          },
-    );
-  assert.deepEqual(cells(sqlite), expected);
+const user = (text) => ({
+  kind: "user",
+  text,
+  audio: null,
+  photos: [],
+  postedAt: 1,
+});
+const reply = (status, text, ending) => ({
+  kind: "reply",
+  status,
+  text,
+  ending,
+  providerMessage: null,
+  model: "vendor/model-a",
+  usage: null,
+  maxTokens: 100,
+  compaction: null,
+  postedAt: 2,
+  elapsedMillis: 1000,
+});
+// The reply the app saves while one is written, and version 17 gives a
+// chat ending on a message.
+const INTERRUPTED = {
+  kind: "reply",
+  status: "failed",
+  text: "",
+  ending: "closed",
+  providerMessage: null,
+  model: null,
+  usage: null,
+  maxTokens: null,
+  compaction: null,
+  postedAt: null,
+  elapsedMillis: null,
+};
+const compaction = (instruction) => ({
+  kind: "compaction",
+  summary: { text: "Summary", tokens: 3, model: "vendor/model-a" },
+  kept: [[{ entry: 0, from: 0, to: 1 }]],
+  pass: "final",
+  instruction,
 });
 
-test("a log the app wrote with a cut reply and a compaction goes back to version 15 and upgrades again", async () => {
-  const { store, sqlite } = connect();
+// Version 16's logs, each of a shape its app wrote or its step made.
+const V16_LOGS = {
+  asked: [user("Q")],
+  "asked twice": [user("Q"), user("Again")],
+  answered: [user("Q"), reply("complete", "A", null)],
+  "answered, then asked": [user("Q"), reply("complete", "A", null), user("Q")],
+  closed: [user("Q"), reply("failed", "partial", "closed")],
+  continuing: [user("Q"), reply("cut", "First, ", null), compaction("Go on.")],
+  compacted: [user("Q"), reply("complete", "A", null), compaction(null)],
+  empty: [],
+};
+
+test("version 16's chats ending on a message upgrade with their reply failed as the app closed on it", async () => {
+  const { store, sqlite } = atVersion16();
+  writeLogs(sqlite, V16_LOGS);
+  const before = cells(sqlite);
   await store.initialize();
-  await store.seedChat("cut");
-  const recording = await store.addRecording("cut", "UklGRg==");
-  await store.addPhotoDraft("cut", [
-    { data: "/9j/photo", thumbnail: "/9j/thumb", width: 3, height: 4 },
-  ]);
-  const { photos } = await store.stagePhotoDraft("cut");
-  const reply = {
-    kind: "reply",
-    ending: null,
-    providerMessage: null,
-    model: "vendor/model-a",
-    usage: null,
-    maxTokens: 100,
-    compaction: null,
-    postedAt: 2,
-    elapsedMillis: 1000,
-  };
-  const user = (text) => ({
-    kind: "user",
-    text,
-    audio: null,
-    photos: [],
-    postedAt: 1,
-  });
-  const log = [
-    {
-      ...user("Long one"),
-      audio: {
-        key: recording,
-        format: "wav",
-        encodedLength: 8,
-        durationMillis: 900,
-        levels: [0.25, 0.5],
-      },
-      photos,
-    },
-    { ...reply, status: "cut", text: "First half, " },
-    {
-      kind: "compaction",
-      summary: { text: "Summary", tokens: 3, model: "vendor/model-a" },
-      kept: [[{ entry: 0, from: 0, to: 8 }]],
-      pass: "final",
-      instruction: "Continue.",
-    },
-    {
-      ...reply,
-      status: "complete",
-      text: "second half.",
-      model: "vendor/model-b",
-      compaction: 2,
-      elapsedMillis: 500,
-    },
-    user("Next"),
-    { ...reply, status: "stopped", text: "partial", ending: "stopped" },
-    user("Last"),
-    {
-      ...reply,
-      status: "failed",
-      text: "",
-      ending: "closed",
-      elapsedMillis: null,
-    },
-  ];
-  assert.equal(logIssue(log), null);
-  await store.writeLog("cut", 0, log, null, "vendor/model-a", 1);
-  sqlite.exec(undo);
-  assert.equal(version(sqlite), 15);
-  assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
-  const none = {
-    reply_to: null,
-    error: null,
-    model: null,
-    audio_data: null,
-    audio_format: null,
-    audio_metadata: null,
-    audio_length: null,
-    elapsed_millis: null,
-  };
-  const message = (id, role, text, status, fields) => ({
-    id,
-    chat_id: "cut",
-    role,
-    text,
-    status,
-    ...none,
-    ...fields,
-  });
-  // The compaction is gone, and the cut reply's parts are one message.
-  assert.deepEqual(cells(sqlite).messages, [
-    message(1, "user", "Long one", "complete", {
-      audio_data: "UklGRg==",
-      audio_format: "wav",
-      audio_metadata: '{"durationMillis":900,"levels":[0.25,0.5]}',
-      audio_length: 8,
-    }),
-    message(2, "assistant", "First half, second half.", "complete", {
-      reply_to: 1,
-      model: "vendor/model-b",
-      elapsed_millis: 1500,
-    }),
-    message(3, "user", "Next", "complete", {}),
-    message(4, "assistant", "partial", "cancelled", {
-      reply_to: 3,
-      error: "Stopped.",
-      model: "vendor/model-a",
-      elapsed_millis: 1000,
-    }),
-    message(5, "user", "Last", "complete", {}),
-    message(6, "assistant", "", "pending", {
-      reply_to: 5,
-      model: "vendor/model-a",
-    }),
-  ]);
-  assert.deepEqual(cells(sqlite).photos, [
-    {
-      id: 1,
-      message_id: 1,
-      data: "/9j/photo",
-      thumbnail: "/9j/thumb",
-      width: 3,
-      height: 4,
-      encoded_length: 9,
-    },
-  ]);
-  await store.initialize();
-  assert.equal(version(sqlite), 16);
-  const again = sqlite
-    .prepare("SELECT body FROM entries WHERE chat_id = 'cut' ORDER BY position")
-    .all()
-    .map(({ body }) => JSON.parse(body));
-  assert.equal(logIssue(again), null);
+  assert.equal(version(sqlite), 17);
+  const expected = Object.fromEntries(
+    Object.entries(V16_LOGS).map(([chat, log]) => [
+      chat,
+      log.at(-1)?.kind === "user" ? [...log, INTERRUPTED] : log,
+    ]),
+  );
+  for (const [chat, log] of Object.entries(expected)) {
+    assert.deepEqual(logOf(sqlite, chat), log, chat);
+    assert.equal(logIssue(log), null, chat);
+  }
+  // Nothing else changes: the baseline's chats, and every other table.
+  const after = cells(sqlite);
+  const added = after.entries.filter(
+    (row) =>
+      !before.entries.some(
+        (old) => old.chat_id === row.chat_id && old.position === row.position,
+      ),
+  );
   assert.deepEqual(
-    again.map((entry) => [entry.kind, entry.status ?? null, entry.text]),
+    added.map(({ chat_id, position }) => [chat_id, position]),
     [
-      ["user", null, "Long one"],
-      ["reply", "complete", "First half, second half."],
-      ["user", null, "Next"],
-      ["reply", "stopped", "partial"],
-      ["user", null, "Last"],
-      ["reply", "failed", ""],
+      ["asked", 1],
+      ["asked twice", 2],
+      ["answered, then asked", 3],
     ],
   );
+  assert.deepEqual(
+    { ...after, entries: after.entries.filter((row) => !added.includes(row)) },
+    before,
+  );
+  assertRowTypes(sqlite);
+});
+
+// The pending version's undo, for development: it takes a version-17
+// database back to version 16, with the losses it declares.
+const undo = readFileSync(
+  new URL("../../../src/migrations/history/v17.down.sql", import.meta.url),
+  "utf8",
+);
+
+test("the undo takes the upgraded baseline and version 16's logs back to version 16", async () => {
+  const fixture = atVersion16();
+  writeLogs(fixture.sqlite, V16_LOGS);
+  const { store, sqlite } = atVersion16();
+  writeLogs(sqlite, V16_LOGS);
+  await store.initialize();
+  sqlite.exec(undo);
+  assert.equal(version(sqlite), 16);
+  assert.equal(schema(sqlite), schema(fixture.sqlite));
+  assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
+  assert.deepEqual(cells(sqlite), cells(fixture.sqlite));
+});
+
+test("a log the app wrote goes back to version 16 and upgrades again, its discarded reply failed as the app closed on it", async () => {
+  const { store, sqlite } = connect();
+  await store.initialize();
+  const logs = {
+    // The app closed while a reply, a retry or a continuation was written.
+    writing: [user("Q"), INTERRUPTED],
+    retrying: [user("Q"), reply("complete", "A", null), user("Q"), INTERRUPTED],
+    continuing: [
+      user("Q"),
+      reply("cut", "First, ", null),
+      compaction("Go on."),
+      INTERRUPTED,
+    ],
+    // A reply discarded, its message kept.
+    discarded: [user("Q"), reply("complete", "A", null), user("Q")],
+    stopped: [user("Q"), reply("stopped", "Part", "stopped")],
+  };
+  for (const [chat, log] of Object.entries(logs)) {
+    assert.equal(logIssue(log), null, chat);
+    await store.seedChat(chat);
+    await store.writeLog(chat, 0, log, null, "vendor/model-a", 1);
+  }
+  sqlite.exec(undo);
+  assert.equal(version(sqlite), 16);
+  const undone = {
+    ...logs,
+    writing: logs.writing.slice(0, -1),
+    retrying: logs.retrying.slice(0, -1),
+  };
+  for (const [chat, log] of Object.entries(undone))
+    assert.deepEqual(logOf(sqlite, chat), log, chat);
+  await store.initialize();
+  assert.equal(version(sqlite), 17);
+  // The declared loss: a discarded reply comes back as one the app closed
+  // on, to be discarded again.
+  const again = { ...logs, discarded: [...logs.discarded, INTERRUPTED] };
+  for (const [chat, log] of Object.entries(again))
+    assert.deepEqual(logOf(sqlite, chat), log, chat);
   assertRowTypes(sqlite);
 });
 
@@ -521,88 +513,61 @@ const APP_SENTENCES = [
 ];
 
 // Each way version 15 saved how a reply ended: its status, text and error;
-// the part the upgrade makes of it, as its status, ending and provider
-// message; what the undo gives back, as its status and error; and the
-// ending and provider message upgrading that again gives. The last rows
-// are a real phone's.
+// and the part the upgrade makes of it, as its status, ending and provider
+// message. The last rows are a real phone's.
 const HTTP_400 = "OpenRouter request failed (HTTP 400).";
 const DESERIALIZE =
   "Provider returned error Failed to deserialize the JSON body into the target type";
 const REASONING =
   "Reasoning is mandatory for this endpoint and cannot be disabled.";
-const PROVIDER = "OpenRouter answered with an error.";
 const ENDED = [
   [
     ["cancelled", "part", "Stopped."],
     ["stopped", "stopped", null],
-    ["cancelled", "Stopped."],
-    ["stopped", null],
   ],
   [
     ["cancelled", "part", null],
     ["stopped", "stopped", null],
-    ["cancelled", "Stopped."],
-    ["stopped", null],
   ],
   [
     ["cancelled", "part", "Reached the length limit."],
     ["stopped", "length", null],
-    ["cancelled", "Reached the length limit."],
-    ["length", null],
   ],
   [
     ["cancelled", "part", "Cut off at this conversation’s length limit."],
     ["stopped", "cut-off", null],
-    ["cancelled", "Cut off at this conversation’s length limit."],
-    ["cut-off", null],
   ],
   [
     ["cancelled", "part", "Timed out."],
     ["stopped", "timeout", null],
-    ["cancelled", "Timed out."],
-    ["timeout", null],
   ],
   [
     ["cancelled", "", "Timed out."],
     ["failed", "timeout", null],
-    ["cancelled", "Timed out."],
-    ["timeout", null],
   ],
   [
     ["cancelled", "part", "Cut off: the conversation couldn’t be compacted."],
     ["stopped", "no-compaction", null],
-    ["cancelled", "Cut off: the conversation couldn’t be compacted."],
-    ["no-compaction", null],
   ],
   [
     ["cancelled", "part", "Something an older version said."],
     ["stopped", "stopped", null],
-    ["cancelled", "Stopped."],
-    ["stopped", null],
   ],
   [
     ["cancelled", "part", "OpenRouter rejected the key. Check it in Settings."],
     ["stopped", "stopped", null],
-    ["cancelled", "Stopped."],
-    ["stopped", null],
   ],
   [
     ["complete", "", null],
     ["failed", "empty", null],
-    ["complete", null],
-    ["empty", null],
   ],
   [
     ["failed", "", "The model returned no text."],
     ["failed", "empty", null],
-    ["complete", null],
-    ["empty", null],
   ],
   [
     ["pending", "partial", null],
     ["failed", "closed", null],
-    ["pending", null],
-    ["closed", null],
   ],
   [
     [
@@ -611,14 +576,10 @@ const ENDED = [
       "The app closed before this reply finished. You can retry it.",
     ],
     ["failed", "closed", null],
-    ["pending", null],
-    ["closed", null],
   ],
   [
     ["failed", "", null],
     ["failed", "request-failed", null],
-    ["failed", "The request failed."],
-    ["request-failed", null],
   ],
   [
     [
@@ -627,20 +588,14 @@ const ENDED = [
       "Couldn’t reach OpenRouter. Check your connection and retry.",
     ],
     ["failed", "request-failed", null],
-    ["failed", "The request failed."],
-    ["request-failed", null],
   ],
   [
     ["failed", "", "Choose between 1 and 5 photos."],
     ["failed", "request-failed", null],
-    ["failed", "The request failed."],
-    ["request-failed", null],
   ],
   [
     ["failed", "some", "Rate limited"],
     ["failed", "request-failed", null],
-    ["failed", "The request failed."],
-    ["request-failed", null],
   ],
   [
     [
@@ -649,8 +604,6 @@ const ENDED = [
       "Model A doesn’t support audio input. Choose an audio-capable model in Settings.",
     ],
     ["failed", "unsupported-input", null],
-    ["failed", "The request failed."],
-    ["request-failed", null],
   ],
   [
     [
@@ -659,8 +612,6 @@ const ENDED = [
       "That message doesn’t fit in what’s left of this conversation.",
     ],
     ["failed", "no-room", null],
-    ["failed", "That message doesn’t fit in what’s left of this conversation."],
-    ["no-room", null],
   ],
   [
     [
@@ -669,20 +620,14 @@ const ENDED = [
       "This model’s context window is too small for a conversation.",
     ],
     ["failed", "too-small", null],
-    ["failed", "This model’s context window is too small for a conversation."],
-    ["too-small", null],
   ],
   [
     ["failed", "", "Couldn’t make room for that message."],
     ["failed", "not-compacted", null],
-    ["failed", "Couldn’t make room for that message."],
-    ["not-compacted", null],
   ],
   [
     ["failed", "", "The request was rate limited. Try again later. Slow down"],
     ["failed", "provider-error", "Slow down"],
-    ["failed", `${PROVIDER} Slow down`],
-    ["provider-error", "Slow down"],
   ],
   [
     [
@@ -691,20 +636,14 @@ const ENDED = [
       "The model provider is rate limited. Try again later. Upstream busy",
     ],
     ["failed", "provider-error", "Upstream busy"],
-    ["failed", `${PROVIDER} Upstream busy`],
-    ["provider-error", "Upstream busy"],
   ],
   [
     ["failed", "", "OpenRouter request failed (HTTP 500)."],
     ["failed", "provider-error", null],
-    ["failed", PROVIDER],
-    ["provider-error", null],
   ],
   [
     ["cancelled", "", "Stopped. You can retry this reply."],
     ["failed", "stopped", null],
-    ["cancelled", "Stopped."],
-    ["stopped", null],
   ],
   [
     [
@@ -713,24 +652,18 @@ const ENDED = [
       "Couldn’t compact this conversation. Retry the compaction to continue.",
     ],
     ["failed", "no-compaction", null],
-    ["cancelled", "Cut off: the conversation couldn’t be compacted."],
-    ["no-compaction", null],
   ],
   [
     ["failed", "", `${HTTP_400} ${DESERIALIZE}`],
     ["failed", "provider-error", DESERIALIZE],
-    ["failed", `${PROVIDER} ${DESERIALIZE}`],
-    ["provider-error", DESERIALIZE],
   ],
   [
     ["failed", "", `${HTTP_400} ${REASONING}`],
     ["failed", "provider-error", REASONING],
-    ["failed", `${PROVIDER} ${REASONING}`],
-    ["provider-error", REASONING],
   ],
 ];
 
-test("the app's old sentences become endings, and the undo gives them back", async () => {
+test("the app's old sentences become endings", async () => {
   const { store, sqlite } = seeded(baseline);
   const insert = (sql, ...values) => sqlite.prepare(sql).run(...values);
   ENDED.forEach(([[status, text, error]], index) => {
@@ -791,22 +724,4 @@ test("the app's old sentences become endings, and the undo gives them back", asy
   );
   assertSaved();
   assertRowTypes(sqlite);
-  sqlite.exec(undo);
-  assert.deepEqual(
-    ENDED.map((_, index) => {
-      const { status, error } = sqlite
-        .prepare(
-          "SELECT status, error FROM messages WHERE chat_id = ? AND role = 'assistant'",
-        )
-        .get(`ended-${index}`);
-      return [status, error];
-    }),
-    ENDED.map(([, , undone]) => undone),
-  );
-  await store.initialize();
-  assert.deepEqual(
-    replies().map((entry) => [entry.ending, entry.providerMessage]),
-    ENDED.map(([, , , again]) => again),
-  );
-  assertSaved();
 });

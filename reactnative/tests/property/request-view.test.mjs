@@ -191,7 +191,7 @@ async function harness(store, summary) {
     openAt: null,
     reply: async (messages, request, signal, onText) => {
       const last = messages.at(-1);
-      if (last.role === "user" && last.text.startsWith(SUMMARY_ASKED))
+      if (last.role === "user" && last.text.includes(SUMMARY_ASKED))
         return {
           text: summary,
           model: request.model,

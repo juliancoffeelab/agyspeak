@@ -134,6 +134,22 @@ const action = fc.oneof(
     }),
   },
   { weight: 1, arbitrary: fc.record({ t: fc.constant("stop") }) },
+  // The app closes, a write in flight saved or not, and opens the chat.
+  {
+    weight: 2,
+    arbitrary: fc.record({ t: fc.constant("close"), landed: fc.boolean() }),
+  },
+  // A reply cut at the cut line, and the app closed while it goes on.
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      t: fc.constant("cut-close"),
+      tokens: fc.integer({ min: 5, max: 1_000 }),
+      summaries: fc.integer({ min: 0, max: 2 }),
+      landed: fc.boolean(),
+      seed: fc.nat(),
+    }),
+  },
   {
     weight: 2,
     arbitrary: fc.record({

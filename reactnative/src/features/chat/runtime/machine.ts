@@ -57,8 +57,8 @@ export type Writing = {
 export type Compacting = { request: number; plan: Plan; at: number };
 // A reply to continue once it is compacted: its part cut at the cut line,
 // or null when its last part is in the log (continued by hand), and the
-// passes made for it so far. They are written together once the final
-// pass arrives, or with the part ended where it was cut when none does.
+// passes made for it so far. Until the final pass arrives they are saved
+// as a reply cut off and not continued (see `saved`).
 export type Cut = {
   part: ReplyEntry | null;
   passes: CompactionEntry[];
@@ -336,9 +336,11 @@ export function openChat(log: Log, model: ModelFacts, now: number): Chat {
 }
 
 // The phase a log is in when nothing runs: failed when its last reply
-// failed or its continuation never arrived (the app closed while it was
-// written). A log ending on a message is ready: the message waits for a
-// retry, or for the next one, which is sent with it (see `replyRequest`).
+// failed, as one the app closed on while it was written did (see
+// `INTERRUPTED`), or its continuation never arrived (saved so before
+// version 17). A log ending on a message is ready: its reply was discarded,
+// and the message waits for a retry, or for the next one, which is sent
+// with it (see `replyRequest`).
 function settledPhase(log: Log): Phase {
   const last = log.at(-1);
   return (last?.kind === "reply" && last.status === "failed") ||
@@ -397,13 +399,41 @@ function writeOf(from: Log, to: Log, keep: number): WriteEffect {
   return { kind: "write", keep, entries, sent: sent ?? null };
 }
 
+// What a reply being written leaves saved until it ends: a part that failed
+// because the app closed before it finished. A chat the app closes on then
+// opens with that reply failed; the part that ends the reply replaces it.
+// It is saved only, never in the log the chat works on.
+const INTERRUPTED: ReplyEntry = {
+  kind: "reply",
+  status: "failed",
+  text: "",
+  ending: "closed",
+  providerMessage: null,
+  model: null,
+  usage: null,
+  maxTokens: null,
+  compaction: null,
+  postedAt: null,
+  elapsedMillis: null,
+};
+// The log as it is saved in `phase`: while a reply is written, with the
+// part saying it was interrupted; while one is compacted to go on, as a
+// reply cut off that wasn't continued, which a chat the app closes on opens
+// with, to continue by hand.
+function saved(log: Log, phase: Phase): Log {
+  if (phase.kind === "writing") return [...log, INTERRUPTED];
+  if (phase.kind === "continuing")
+    return uncontinued(log, phase.cut, "cut-off");
+  return log;
+}
+
 // Moves the chat to `log` and `phase`, writing what changed first.
 function go(chat: Chat, log: Log, phase: Phase, effects: Effect[]): Outcome {
-  const keep = shared(chat.log, log);
+  const from = saved(chat.log, chat.phase);
+  const to = saved(log, phase);
+  const keep = shared(from, to);
   const write: Effect[] =
-    keep === chat.log.length && keep === log.length
-      ? []
-      : [writeOf(chat.log, log, keep)];
+    keep === from.length && keep === to.length ? [] : [writeOf(from, to, keep)];
   return release({ ...chat, log, phase }, [...write, ...effects]);
 }
 
@@ -1079,7 +1109,8 @@ function command(chat: Chat, event: Command): Outcome {
     }
     case "save-again": {
       const phase = chat.phase as Extract<Phase, { kind: "unsaved" }>;
-      const write = writeOf(chat.store, chat.log, shared(chat.store, chat.log));
+      const log = saved(chat.log, phase.resume);
+      const write = writeOf(chat.store, log, shared(chat.store, log));
       return {
         chat: {
           ...chat,
