@@ -259,10 +259,6 @@ function DraftComposer({
         () => {
           inputRef.current?.clear();
         },
-        (text) => {
-          if (!aliveRef.current) return;
-          inputRef.current?.setNativeProps({ text });
-        },
         images.photos.length > 0,
       );
     }

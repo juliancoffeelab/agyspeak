@@ -6,7 +6,6 @@ import {
   type Draft,
   type TurnResult,
 } from "./draft.ts";
-import type { PhotoRef } from "./log.ts";
 
 // One composer session owns its native-input value and debounce timer. Writes
 // are supplied by the controller's SQLite queue, for the chat this draft
@@ -16,8 +15,8 @@ type PhotoStorage = {
   read: () => Promise<PhotoInput[]>;
   add: (photos: PhotoInput[]) => Promise<PhotoAttachment[]>;
   remove: (id: number) => Promise<PhotoAttachment[]>;
-  // Copies a message's photos in when the draft has none; its photos.
-  restore: (photos: readonly PhotoRef[]) => Promise<PhotoAttachment[]>;
+  // The draft's photos as saved.
+  list: () => Promise<PhotoAttachment[]>;
 };
 export class PersistentDraft {
   readonly key: number;
@@ -29,8 +28,9 @@ export class PersistentDraft {
   private closed = false;
   private submitting = false;
   private pending: Promise<void> = Promise.resolve();
+  private submission: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<() => void>();
-  // What shows the draft's text, told when the draft is given text.
+  // What shows the draft's text, told when a message is given back to it.
   private readonly restoredListeners = new Set<(text: string) => void>();
   private photoSnapshot: PhotoAttachment[];
   private readonly photoStorage: PhotoStorage;
@@ -97,26 +97,6 @@ export class PersistentDraft {
     this.notify();
   }
 
-  // A message given back (see `ChatWorkspace`): its text and photos become
-  // the draft's when nothing is typed or attached in it. What is there is
-  // kept, and the message dropped, otherwise: the two aren't merged.
-  async restore(text: string, photos: readonly PhotoRef[]) {
-    if (
-      this.closed ||
-      this.value.text.trim() !== "" ||
-      this.photoSnapshot.length > 0
-    )
-      return;
-    if (text) {
-      editDraft(this.value, text);
-      this.notify();
-      this.restoredListeners.forEach((listener) => listener(text));
-      this.dirty = true;
-      void this.flush().catch(this.onError);
-    }
-    if (photos.length) this.showPhotos(await this.photoStorage.restore(photos));
-  }
-
   edit(text: string) {
     if (this.closed || this.suspended || this.value.text === text) return;
     editDraft(this.value, text);
@@ -160,18 +140,37 @@ export class PersistentDraft {
     });
     return this.pending;
   }
-  async submit(
+  // Sends the draft as a message with `save`. A message refused, or given
+  // back unsent, is the draft's again (see `submitDraft`); its photos never
+  // left the saved draft, which shows them again.
+  submit(
     save: (text: string) => Promise<TurnResult>,
     clear: () => void,
-    restore: (text: string) => void,
+    allowEmpty: boolean,
+  ): Promise<TurnResult> {
+    if (this.submitting) return Promise.resolve("refused");
+    this.submitting = true;
+    const submission = this.send(save, clear, allowEmpty);
+    this.submission = submission.then(
+      () => {},
+      () => {},
+    );
+    return submission;
+  }
+  // Resolves once a message being sent from the draft is answered and what
+  // the draft holds after it is saved or failed to.
+  settled() {
+    return this.submission;
+  }
+  private async send(
+    save: (text: string) => Promise<TurnResult>,
+    clear: () => void,
     allowEmpty: boolean,
   ) {
-    if (this.submitting) return "refused";
-    this.submitting = true;
     try {
       // The saved draft holds exactly the message sent.
       await this.save().catch(this.onError);
-      return await submitDraft(
+      const result = await submitDraft(
         this.value,
         save,
         () => {
@@ -180,10 +179,13 @@ export class PersistentDraft {
         },
         (text) => {
           this.notify();
-          restore(text);
+          this.restoredListeners.forEach((listener) => listener(text));
         },
         allowEmpty,
       );
+      if (result === "refused" && !this.closed)
+        this.showPhotos(await this.photoStorage.list());
+      return result;
     } finally {
       this.submitting = false;
       // The message's write took the saved draft, or it was given back:

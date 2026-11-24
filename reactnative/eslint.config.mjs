@@ -126,6 +126,13 @@ export default defineConfig([
           message:
             "`defaultValue` is passed to the native field on every render, not once, so it must not change with what is typed. Capture the starting text once.",
         },
+        // A module's `testExports` is for tests only.
+        {
+          selector:
+            "ImportSpecifier[imported.name='testExports'], ExportSpecifier[local.name='testExports'], MemberExpression[property.name='testExports']",
+          message:
+            "`testExports` is what a module exports for its tests only: export what the app needs on its own.",
+        },
       ],
       // A layer's edges have one owner, and everything shown over the routes
       // stays in the app's window. See src/ui/Screen.tsx and
@@ -195,7 +202,12 @@ export default defineConfig([
       },
     },
     rules: {
-      "local/constant-case": ["error", { allowExports: [], note: "" }],
+      // A module's `testExports` holds what only tests use (see the
+      // restriction on importing it above).
+      "local/constant-case": [
+        "error",
+        { allowExports: ["testExports"], note: "" },
+      ],
     },
   },
   {
