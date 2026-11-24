@@ -208,19 +208,23 @@ export class PersistentDraft {
         result = await save(recording);
         return result;
       } finally {
-        // Unread, the recording shown stays, and the failure is told.
-        const read =
-          result === "saved"
-            ? ok(null)
-            : this.told(
-                await this.stored("read-recording", () =>
-                  this.recordingStorage.read(),
-                ),
-              );
-        const shown = read.ok ? read.value : recording;
-        this.submittingRecording = false;
-        if (!this.closed) this.recordingSnapshot = shown;
-        this.notify();
+        let shown: AudioRef | null = recording;
+        try {
+          // Unread, the recording shown stays, and the failure is told.
+          const read =
+            result === "saved"
+              ? ok(null)
+              : this.told(
+                  await this.stored("read-recording", () =>
+                    this.recordingStorage.read(),
+                  ),
+                );
+          if (read.ok) shown = read.value;
+        } finally {
+          this.submittingRecording = false;
+          if (!this.closed) this.recordingSnapshot = shown;
+          this.notify();
+        }
       }
     })();
     this.submission = Promise.all([
@@ -268,14 +272,19 @@ export class PersistentDraft {
     this.cancelTimer();
     if (this.closed || !this.dirty) return this.pending;
     this.dirty = false;
-    const text = this.value.text;
-    this.pending = this.stored("save", () => this.persist(text)).then(
-      (saved) => {
-        if (!saved.ok) this.dirty = true;
-        return saved;
-      },
-    );
+    this.pending = this.write(this.value.text);
     return this.pending;
+  }
+  private async write(text: string): Promise<Stored<void>> {
+    // Unsaved however it fails, a throw that isn't an Error included.
+    let saved = false;
+    try {
+      const result = await this.stored("save", () => this.persist(text));
+      saved = result.ok;
+      return result;
+    } finally {
+      if (!saved) this.dirty = true;
+    }
   }
   // Sends the draft as a message with `save`. A message refused, or given
   // back unsent, is the draft's again (see `submitDraft`); its photos never
@@ -308,13 +317,12 @@ export class PersistentDraft {
     clear: () => void,
     allowEmpty: boolean,
   ): Promise<TurnResult> {
-    // The saved draft holds exactly the message sent.
-    const saved = this.told(await this.save());
-    if (!saved.ok) {
-      this.submitting = false;
-      return "refused";
-    }
+    let sent = false;
     try {
+      // The saved draft holds exactly the message sent.
+      const saved = this.told(await this.save());
+      if (!saved.ok) return "refused";
+      sent = true;
       const result = await submitDraft(
         this.value,
         save,
@@ -340,8 +348,10 @@ export class PersistentDraft {
       this.submitting = false;
       // The message's write took the saved draft, or it was given back:
       // save what the draft holds now, typed meanwhile or given back.
-      this.dirty = true;
-      if (!this.closed) this.told(await this.flush());
+      if (sent) {
+        this.dirty = true;
+        if (!this.closed) this.told(await this.flush());
+      }
     }
   }
   close() {
