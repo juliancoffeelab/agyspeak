@@ -259,11 +259,6 @@ export class ChatWorkspace {
     );
   }
 
-  // Why the open chat takes no command of `kind` now, or null.
-  refusal(kind: Command["kind"]): string | null {
-    return refusal(this.openRuntime.chat, kind);
-  }
-
   // Why `chat` wouldn't take a message of `text` and `photos`, or a
   // recording of `encodedLength` and `durationMillis`, null when unknown,
   // now: the send stepped and set aside. The chat is the caller's, so a
