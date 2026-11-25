@@ -19,6 +19,7 @@ import {
   type ProviderMessage,
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
+import { InvariantError, ONLY_ERRORS } from "../../../utils/invariant.ts";
 
 // Carries out one chat's effects and steps its machine with what they
 // return. It holds no rules of its own: whether something may happen, and
@@ -239,19 +240,24 @@ export class ChatRuntime {
       // A stopped request was settled by the machine when it was stopped.
       if (abort.signal.aborted || this.disposed) return;
       console.error(`OpenRouter ${effect.purpose} failed.`, cause);
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
+      // Anything else thrown is a bug, and escapes, but fails the request
+      // first, so the chat leaves its request phase.
+      const error =
+        cause instanceof Error
+          ? cause
+          : new InvariantError(ONLY_ERRORS, { cause });
       this.dispatch({
         kind: "request-failed",
         request: effect.id,
-        error: cause.message,
+        error: error.message,
         providerError:
-          cause instanceof ProviderError
-            ? { message: cause.providerMessage }
+          error instanceof ProviderError
+            ? { message: error.providerMessage }
             : null,
-        cause,
+        cause: error,
         elapsedMillis: since(sent),
       });
+      if (error !== cause) throw cause;
     } finally {
       this.aborts.delete(effect.id);
       this.replies.delete(effect.id);

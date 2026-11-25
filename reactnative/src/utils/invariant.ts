@@ -25,6 +25,16 @@ export class InvariantError extends Error {
 }
 
 /**
+ * Why what was thrown is an `Error`. Where a failure must be shown, a thrown
+ * non-Error is shown as `new InvariantError(ONLY_ERRORS, { cause })`, and
+ * then rethrown untouched.
+ *
+ * @example
+ * new InvariantError(ONLY_ERRORS, { cause: "no" }).message // => "Only an Error is thrown."
+ */
+export const ONLY_ERRORS = "Only an Error is thrown.";
+
+/**
  * Narrows by `condition`, or throws `InvariantError(why)` when it is false.
  *
  * `why` is a sentence saying why the condition holds there, as a reader of

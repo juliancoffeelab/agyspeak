@@ -70,6 +70,25 @@ for (const stage of ["permission", "prepare"]) {
   });
 }
 
+test("a start that throws something that isn't an Error is told, leaves the recorder idle, and escapes", async () => {
+  const told = [];
+  const { native, session } = setup({
+    prepare: async () => {
+      throw "not an error";
+    },
+    failed: (message, cause) => told.push([message, cause]),
+  });
+  await assert.rejects(
+    session.start(60),
+    (thrown) => thrown === "not an error",
+  );
+  assert.equal(session.getSnapshot().phase, "idle");
+  assert.equal(told.length, 1);
+  assert.equal(told[0][0], "Couldn’t start recording.");
+  assert.equal(told[0][1].cause, "not an error");
+  assert.equal(native.starts, 0);
+});
+
 test("backgrounding stops capture and preserves duration, levels, and a ready clip", async () => {
   const { native, session } = setup();
   await session.start(60);
