@@ -12,6 +12,10 @@ import globals from "globals";
 import tseslint from "typescript-eslint";
 import { constantCaseRule } from "./eslint-rules/constant-case.mjs";
 import { migrationBoundaryRule } from "./eslint-rules/migration-boundary.mjs";
+import {
+  resultDiscardRule,
+  unusedResultRule,
+} from "./eslint-rules/unused-result.mjs";
 
 const rootDir = dirname(fileURLToPath(import.meta.url));
 
@@ -206,6 +210,8 @@ export default defineConfig([
         rules: {
           "constant-case": constantCaseRule,
           "migration-boundary": migrationBoundaryRule,
+          "unused-result": unusedResultRule,
+          "result-discard": resultDiscardRule,
         },
       },
     },
@@ -216,6 +222,15 @@ export default defineConfig([
         "error",
         { allowExports: ["testExports"], note: "" },
       ],
+    },
+  },
+  {
+    // A dropped Result is a failure nobody sees. The app's code only: the
+    // type tests call what they check without handling it.
+    files: ["src/**/*.{ts,tsx}"],
+    rules: {
+      "local/unused-result": "error",
+      "local/result-discard": "error",
     },
   },
   {
