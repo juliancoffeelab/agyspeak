@@ -1,4 +1,5 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
+import { asError } from "../../utils/invariant.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -74,8 +75,8 @@ export class RecordingSession {
     this.state = { ...this.state, ...update };
     const capturing =
       this.state.phase === "preparing" || this.state.phase === "recording";
-    if (capturing && !this.claim) this.claim = this.port.audio.claim();
-    else if (!capturing && this.claim) {
+    if (capturing && this.claim === null) this.claim = this.port.audio.claim();
+    else if (!capturing && this.claim !== null) {
       this.port.audio.release(this.claim);
       this.claim = null;
     }
@@ -85,10 +86,8 @@ export class RecordingSession {
   // `failure`.
   private queue(failure: string, action: () => Promise<boolean>) {
     const task = this.work.then(action).catch((cause: unknown) => {
-      this.publish({ phase: this.state.clip ? "ready" : "idle" });
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
-      this.port.failed(failure, cause);
+      this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
+      this.port.failed(failure, asError(cause));
       return false;
     });
     // The next work runs whatever this one threw.
@@ -150,7 +149,7 @@ export class RecordingSession {
             /* Native lifetime may already have ended. */
           }
           const uri = this.port.uri();
-          if (uri) this.port.remove(uri);
+          if (uri !== null && uri !== "") this.port.remove(uri);
           this.publish(empty());
         }
       }
@@ -181,10 +180,8 @@ export class RecordingSession {
         });
       }
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
       this.setActive(false);
-      this.port.failed("Recording was interrupted.", cause);
+      this.port.failed("Recording was interrupted.", asError(cause));
     }
   }
 
@@ -198,7 +195,8 @@ export class RecordingSession {
     );
     if (status.isRecording) await this.port.stop();
     const uri = this.port.uri();
-    if (!uri) throw new Error("No recording was saved. Please try again.");
+    if (uri === null || uri === "")
+      throw new Error("No recording was saved. Please try again.");
     this.publish({
       phase: "ready",
       durationMillis,
@@ -212,7 +210,7 @@ export class RecordingSession {
       if (!this.current(ticket) || this.state.phase !== "idle") return false;
       this.publish({ phase: "preparing" });
       const clip = await select();
-      if (!clip) {
+      if (clip === null) {
         this.publish(empty());
         return false;
       }
@@ -237,7 +235,7 @@ export class RecordingSession {
       if (!this.current(ticket)) return false;
       await this.finishCapture();
       const clip = this.state.clip;
-      if (!clip || !this.current(ticket)) return false;
+      if (clip === null || !this.current(ticket)) return false;
       const abort = new AbortController();
       this.sending = abort;
       this.publish({ phase: "sending" });
@@ -264,7 +262,7 @@ export class RecordingSession {
     return this.queue(STOP_FAILED, async () => {
       await this.finishCapture();
       const uri = this.state.clip?.uri;
-      if (uri) this.port.remove(uri);
+      if (uri !== undefined) this.port.remove(uri);
       this.publish(empty());
       return true;
     });

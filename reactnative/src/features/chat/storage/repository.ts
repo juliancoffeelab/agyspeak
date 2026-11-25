@@ -112,7 +112,7 @@ export class ChatRepository {
         WHERE NOT EXISTS (SELECT 1 FROM entries WHERE chat_id = c.id)
         ORDER BY rowid DESC LIMIT 1`,
     );
-    if (existing) return existing.id;
+    if (existing !== null) return existing.id;
     const id = this.createId();
     await tx.runAsync(
       "INSERT INTO chats (id, title, updated_at, selected_model) VALUES (?, '', 0, NULL)",
@@ -211,7 +211,7 @@ export class ChatRepository {
       "SELECT selected_model FROM chats WHERE id = ?",
       id,
     );
-    if (!chat) throw new MissingChatError();
+    if (chat === null) throw new MissingChatError();
     const rows = await db.getAllAsync<Row<"entries", "position" | "body">>(
       "SELECT position, body FROM entries WHERE chat_id = ? ORDER BY position",
       id,
@@ -245,7 +245,8 @@ export class ChatRepository {
       await db.withExclusiveTransactionAsync(async (tx) => {
         result = { value: await action(tx) };
       });
-      if (!result) throw new Error("Transaction produced no result");
+      if (result === undefined)
+        throw new Error("Transaction produced no result");
       return result.value;
     });
   }
@@ -274,7 +275,7 @@ export class ChatRepository {
         "SELECT (SELECT COUNT(*) FROM entries WHERE chat_id = c.id) AS count FROM chats c WHERE c.id = ?",
         chatId,
       );
-      if (!chat) throw new MissingChatError();
+      if (chat === null) throw new MissingChatError();
       if (chat.count < keep)
         throw new Error("The saved chat is shorter than what it keeps.");
       await tx.runAsync(
@@ -299,7 +300,7 @@ export class ChatRepository {
           chatId,
           Number(photo.key),
         );
-      if (sent?.audio)
+      if (sent !== null && sent.audio !== null)
         await tx.runAsync(
           "DELETE FROM draft_recordings WHERE chat_key = ? AND media_id = ?",
           chatId,
@@ -310,7 +311,10 @@ export class ChatRepository {
         await tx.runAsync(
           "UPDATE chats SET updated_at = ?, title = ?, selected_model = ? WHERE id = ?",
           now,
-          (first.text || (first.audio ? "Voice message" : "Photo message"))
+          (
+            first.text ||
+            (first.audio !== null ? "Voice message" : "Photo message")
+          )
             .replace(/\s+/g, " ")
             .trim()
             .slice(0, 70),
@@ -359,7 +363,7 @@ export class ChatRepository {
         audio.levels === null ? null : JSON.stringify(audio.levels),
       );
       const recording = await this.readRecordingDraftFrom(tx, chatId);
-      if (!recording) throw new Error("The recording wasn’t saved.");
+      if (recording === null) throw new Error("The recording wasn’t saved.");
       return recording;
     });
   }
@@ -388,7 +392,8 @@ export class ChatRepository {
           "SELECT data FROM media WHERE id = ?",
           Number(key),
         );
-        if (!row) throw new Error("A photo or recording is no longer saved.");
+        if (row === null)
+          throw new Error("A photo or recording is no longer saved.");
         found.set(key, row.data);
       }
       return found;
@@ -402,7 +407,7 @@ export class ChatRepository {
         "SELECT data, thumbnail FROM media WHERE id = ?",
         Number(reference.key),
       );
-      if (!photo?.thumbnail)
+      if (photo === null || photo.thumbnail === null || photo.thumbnail === "")
         throw new Error("This photo is no longer available.");
       return {
         data: photo.data,
@@ -428,7 +433,7 @@ export class ChatRepository {
       "SELECT media_id, format, encoded_length, duration_millis, levels FROM draft_recordings WHERE chat_key = ?",
       chatId,
     );
-    return row ? toRecording(row) : null;
+    return row === null ? null : toRecording(row);
   }
   private async readDraftFrom(db: Reader, chatId: string) {
     const row = await db.getFirstAsync<Row<"drafts", "text">>(
@@ -444,7 +449,10 @@ export class ChatRepository {
   addPhotoDraft(chatId: string, photos: PhotoInput[]) {
     return this.transaction(async (tx) => {
       if (
-        !(await tx.getFirstAsync("SELECT id FROM chats WHERE id = ?", chatId))
+        (await tx.getFirstAsync<Row<"chats", "id">>(
+          "SELECT id FROM chats WHERE id = ?",
+          chatId,
+        )) === null
       )
         throw new MissingChatError();
       const existing = await tx.getFirstAsync<{ count: number; size: number }>(

@@ -106,7 +106,7 @@ export async function openResources(
       .catch(() => undefined);
     void connection.read().then(() => {
       const credential = connection.capture();
-      if (credential)
+      if (credential !== null)
         queryClient
           .query(routerUsageQuery(credential, fetch))
           .catch(() => undefined);

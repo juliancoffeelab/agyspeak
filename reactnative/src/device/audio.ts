@@ -25,7 +25,7 @@ export function createAudioArbiter() {
     },
     release(claim: AudioClaim) {
       const release = held.get(claim);
-      if (!release) return;
+      if (release === undefined) return;
       held.delete(claim);
       release();
       notify();

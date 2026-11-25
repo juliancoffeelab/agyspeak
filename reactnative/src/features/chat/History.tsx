@@ -89,7 +89,7 @@ function OpenHistory({ onOpenChat }: { onOpenChat: (id: string) => void }) {
 
   return (
     <View style={styles.screen}>
-      {deleting && (
+      {deleting !== null && (
         <ConfirmDialog
           title="Delete chat?"
           message={`“${deleting.title}” will be permanently deleted from this phone.`}
@@ -193,9 +193,9 @@ function ChatRow({
   const title = chat?.title ?? "New chat";
   const draftText = draft?.text.trim().replace(/\s+/g, " ") ?? "";
   const label = [
-    chat ? `Open chat: ${title}` : "Open new chat",
+    chat !== null ? `Open chat: ${title}` : "Open new chat",
     replying && "replying",
-    draft &&
+    draft !== null &&
       `unsent draft${draftText && `: ${draftText}`}${
         draft.photos > 0 ? `, ${photoCount(draft.photos)}` : ""
       }${draft.recording ? ", a recording" : ""}`,
@@ -233,7 +233,7 @@ function ChatRow({
           </Text>
           {replying && <ActivityIndicator size="small" color={colors.muted} />}
         </View>
-        {draft ? (
+        {draft !== null ? (
           <View style={styles.draftLine}>
             <PencilLine size={16} color={colors.text} />
             {draftText !== "" && (
@@ -261,7 +261,8 @@ function ChatRow({
             {draft.recording && <Mic size={16} color={colors.muted} />}
           </View>
         ) : (
-          chat?.preview && (
+          chat !== null &&
+          chat.preview !== "" && (
             <Text
               numberOfLines={1}
               style={[styles.historyPreview, { color: colors.muted }]}
@@ -270,7 +271,7 @@ function ChatRow({
             </Text>
           )
         )}
-        {chat && (
+        {chat !== null && (
           <Text style={[styles.historyDate, { color: colors.muted }]}>
             {new Date(chat.updatedAt).toLocaleString(undefined, {
               month: "short",
@@ -281,7 +282,7 @@ function ChatRow({
           </Text>
         )}
       </Pressable>
-      {chat && (
+      {chat !== null && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Delete chat: ${title}`}

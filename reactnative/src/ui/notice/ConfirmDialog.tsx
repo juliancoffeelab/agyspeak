@@ -113,7 +113,7 @@ export function ConfirmDialog({
 export function NoticeDialog() {
   const colors = useColors();
   const notice = useStore(notices, (waiting) => waiting.at(0));
-  if (!notice) return null;
+  if (notice === undefined) return null;
   return (
     <Dialog
       title={notice.title}

@@ -59,13 +59,13 @@ export function useOpenChatState<T>(
 ): T {
   const store = use(ChatScopeContext)?.chat.state;
   return useSyncExternalStore(store?.subscribe ?? closedSubscribe, () =>
-    store ? selector(store.getState()) : closed,
+    store !== undefined ? selector(store.getState()) : closed,
   );
 }
 
 export function useChatScope() {
   const scope = use(ChatScopeContext);
-  if (!scope) throw new Error("Chat feature used outside its scope.");
+  if (scope === null) throw new Error("Chat feature used outside its scope.");
   return scope;
 }
 
@@ -109,7 +109,7 @@ export function useOpenChatView<T>(
 ): T {
   const open = useOpenChatState((state) => state.open, null);
   return useSyncExternalStore(open?.subscribe ?? closedSubscribe, () =>
-    open ? selector(open.getState()) : closed,
+    open !== null ? selector(open.getState()) : closed,
   );
 }
 

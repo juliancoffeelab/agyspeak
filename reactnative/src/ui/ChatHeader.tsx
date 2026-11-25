@@ -40,7 +40,7 @@ export function ChatHeader(props: ChatHeaderProps) {
   const { mode } = props;
   return (
     <View style={[styles.header, { borderBottomColor: colors.line }]}>
-      {props.mode === "chat" && props.modelSelector ? (
+      {props.mode === "chat" && props.modelSelector !== null ? (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Change model, currently ${props.modelSelector.label}`}

@@ -103,6 +103,28 @@ test("a message is saved before its request; a failed reply is last, and a retry
   }
 });
 
+test("a reply that throws something that isn't an Error fails as a bug, to retry or discard", async () => {
+  const { sqlite, requests, workspace } = await setup();
+  try {
+    assert.equal(await say(workspace, "Hello"), "saved");
+    await tick();
+    requests[0].fail("not an error");
+    await tick();
+    const { phase } = openChat(workspace);
+    assert.equal(phase.kind, "failed");
+    assert.equal(phase.fault.cause.message, "Only an Error is thrown.");
+    assert.equal(phase.fault.cause.cause, "not an error");
+    assert.equal(workspace.command({ kind: "retry" }), null);
+    await tick();
+    requests[1].answer("Hi!");
+    await tick();
+    assert.equal(openChat(workspace).log.at(-1).text, "Hi!");
+  } finally {
+    await workspace.dispose();
+    sqlite.close();
+  }
+});
+
 test("Stop reaches only the open chat; a stopped reply keeps what it wrote and late results are ignored", async () => {
   const { store, sqlite, requests, workspace } = await setup();
   try {
@@ -132,17 +154,17 @@ test("Stop reaches only the open chat; a stopped reply keeps what it wrote and l
   }
 });
 
-test("a delete whose store throws something that isn't an Error still leaves the workspace free and the draft editable", async () => {
-  const { store, sqlite, workspace } = await setup();
+test("a delete whose store throws something that isn't an Error fails as a bug, and leaves the workspace free and the draft editable", async () => {
+  const { store, sqlite, told, workspace } = await setup();
   try {
     const draft = workspace.state.getState().draft;
     store.remove = async () => {
       throw "not an error";
     };
-    await assert.rejects(workspace.remove(draft.chatId), (thrown) => {
-      assert.equal(thrown, "not an error");
-      return true;
-    });
+    assert.equal(await workspace.remove(draft.chatId), false);
+    const { cause } = told.at(-1);
+    assert.equal(cause.message, "Only an Error is thrown.");
+    assert.equal(cause.cause, "not an error");
     assert.equal(workspace.state.getState().busy, false);
     assert.equal(draft.suspended, false);
   } finally {

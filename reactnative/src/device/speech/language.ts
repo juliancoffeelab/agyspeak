@@ -39,11 +39,14 @@ function languageTag(value: string): string | undefined {
 function displayName(code: string, locale?: string): string | undefined {
   try {
     if (typeof Intl.DisplayNames === "function") {
-      const name = new Intl.DisplayNames(locale ? [locale] : undefined, {
-        type: "language",
-        fallback: "none",
-      }).of(code);
-      if (name) return name;
+      const name = new Intl.DisplayNames(
+        locale !== undefined ? [locale] : undefined,
+        {
+          type: "language",
+          fallback: "none",
+        },
+      ).of(code);
+      if (name !== undefined) return name;
     }
   } catch {
     /* Some native runtimes cannot provide display names. */
@@ -93,11 +96,11 @@ export function voiceForLanguage<
   T extends { language: string; identifier: string },
 >(language: SpeechLanguage, voices: T[]): T | undefined {
   const requested = languageTag(language)?.toLowerCase();
-  if (!requested) return;
+  if (requested === undefined) return;
   const exact = voices.find(
     (voice) => languageTag(voice.language)?.toLowerCase() === requested,
   );
-  if (exact || requested.includes("-")) return exact;
+  if (exact !== undefined || requested.includes("-")) return exact;
   return voices.find(
     (voice) => languageTag(voice.language)?.split("-")[0] === requested,
   );

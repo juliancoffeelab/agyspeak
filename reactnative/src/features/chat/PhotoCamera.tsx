@@ -17,9 +17,10 @@ import SwitchCamera from "lucide-react-native/icons/switch-camera";
 import { cameraPictureSize } from "./photoInteraction";
 import { removeFile } from "../../device/files";
 import { showToast } from "../../ui/notice/Toast";
+import { asError } from "../../utils/invariant";
 
 function remove(uri: string | null) {
-  if (uri) removeFile(uri);
+  if (uri !== null) removeFile(uri);
 }
 
 export function PhotoCamera({
@@ -57,7 +58,7 @@ export function PhotoCamera({
   }, []);
   async function readyCamera() {
     const camera = cameraRef.current;
-    if (!camera) return;
+    if (camera === null) return;
     try {
       const sizes = await camera.getAvailablePictureSizesAsync();
       if (aliveRef.current && cameraRef.current === camera)
@@ -68,7 +69,7 @@ export function PhotoCamera({
     if (aliveRef.current && cameraRef.current === camera) setReady(true);
   }
   async function shoot() {
-    if (lockedRef.current || !ready || !cameraRef.current) return;
+    if (lockedRef.current || !ready || cameraRef.current === null) return;
     lockedRef.current = true;
     setWorking(true);
     setError(null);
@@ -91,19 +92,17 @@ export function PhotoCamera({
     }
   }
   async function attach() {
-    if (!photo || lockedRef.current) return;
+    if (photo === null || lockedRef.current) return;
     lockedRef.current = true;
     setWorking(true);
     setError(null);
     try {
       if ((await onAttach(photo)) && aliveRef.current) onClose();
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
       showToast({
         kind: "failure",
         message: "Couldn’t attach the photo.",
-        cause,
+        cause: asError(cause),
       });
     } finally {
       lockedRef.current = false;
@@ -132,7 +131,7 @@ export function PhotoCamera({
           </Pressable>
         </View>
         <View style={styles.preview}>
-          {photo ? (
+          {photo !== null ? (
             <Image
               source={{ uri: photo.uri }}
               style={StyleSheet.absoluteFill}
@@ -157,13 +156,13 @@ export function PhotoCamera({
             )
           )}
         </View>
-        {error && (
+        {error !== null && (
           <Text accessibilityRole="alert" style={styles.error}>
             {error}
           </Text>
         )}
         <View style={styles.actions}>
-          {photo ? (
+          {photo !== null ? (
             <>
               <Pressable
                 accessibilityRole="button"

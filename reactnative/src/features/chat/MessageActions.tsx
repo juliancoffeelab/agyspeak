@@ -43,6 +43,7 @@ import { useChatScope } from "./chatContext";
 import type { Usage } from "../../providers/openrouter/transport";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
+import { asError } from "../../utils/invariant";
 
 // The row under a message: reading it aloud and in which language, copying
 // it, and a menu of what is known about it and what can be done with it.
@@ -117,9 +118,8 @@ export const MessageActions = memo(function MessageActions({
   // The saved read-aloud default; null means the device's default voice.
   const fallback = useStore(preferences, (state) => state.speechLanguage);
   const language = override ?? fallback;
-  const selectedLabel = language
-    ? speechLanguageLabel(language)
-    : "Device default";
+  const selectedLabel =
+    language !== null ? speechLanguageLabel(language) : "Device default";
   // Recycled rows show another message: what is open belongs to one id.
   const [pickerId, setPickerId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -132,7 +132,7 @@ export const MessageActions = memo(function MessageActions({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
-      if (timerRef.current) clearTimeout(timerRef.current);
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
     };
   }, []);
   async function copy(copiedText: string) {
@@ -140,17 +140,15 @@ export const MessageActions = memo(function MessageActions({
       await Clipboard.setStringAsync(copiedText);
       if (!aliveRef.current) return;
       setCopiedId(id);
-      if (timerRef.current) clearTimeout(timerRef.current);
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopiedId(null), 1800);
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
       showToast({
         kind: "failure",
         message: reply
           ? "Couldn’t copy the response."
           : "Couldn’t copy the message.",
-        cause,
+        cause: asError(cause),
       });
     }
   }
@@ -168,7 +166,7 @@ export const MessageActions = memo(function MessageActions({
         <SpeechLanguagePicker
           selected={override}
           unsetLabel={
-            fallback
+            fallback !== null
               ? `Default (${speechLanguageLabel(fallback)})`
               : "Device default"
           }
@@ -239,7 +237,7 @@ export const MessageActions = memo(function MessageActions({
             onPress={() => setPickerId(id)}
             style={styles.button}
           >
-            {language ? (
+            {language !== null ? (
               <Text style={[styles.language, { color: colors.muted }]}>
                 {language.split("-")[0].toUpperCase()}
               </Text>
@@ -341,7 +339,7 @@ function menuInfo(
       label: `${count(promptTokens)} tokens in, ${count(completionTokens)} out`,
       text: `${count(promptTokens)} in · ${count(completionTokens)} out`,
     });
-  if (cachedTokens)
+  if (cachedTokens !== null && cachedTokens > 0)
     lines.push({
       key: "cached",
       icon: <Database size={16} color={color} />,

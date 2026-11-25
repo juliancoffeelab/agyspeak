@@ -1,4 +1,4 @@
-import { InvariantError } from "./invariant.ts";
+import { asError, InvariantError } from "./invariant.ts";
 
 /**
  * Successful and failed values, as a plain union.
@@ -14,7 +14,9 @@ import { InvariantError } from "./invariant.ts";
  * Build the variants with `ok` and `err`, or, at a boundary that throws,
  * turn the errors of listed classes into failures: `catching` and
  * `catchingAsync` wrap a function, `capture` and `captureAsync` run one on
- * the spot. Anything else thrown is rethrown untouched.
+ * the spot. Anything thrown that isn't an `Error` is a bug, and is first
+ * made one (`asError` in `invariant.ts`); then an error of no listed class
+ * is rethrown.
  *
  * ## Narrowing
  * `if (!result.ok)` narrows to the failure; after an early return, the
@@ -25,11 +27,11 @@ import { InvariantError } from "./invariant.ts";
  * `mapErr` changes the error, as when a boundary says which operation
  * failed. `orThrow` gives the value or throws an error that is an `Error`;
  * `orPanic` gives the value or throws `InvariantError`, for a failure that
- * would be a bug.
+ * would be a bug. `discard` drops one on purpose, saying why.
  *
  * # Implementation details
  * Payloads are kept by reference, without copying or freezing. A caught
- * error is the object that was thrown, with its stack and cause. Nothing
+ * `Error` is the object that was thrown, with its stack and cause. Nothing
  * here does I/O or gives errors a meaning; only the catching functions turn
  * a throw into a failure, and only for the classes they are given.
  */
@@ -93,18 +95,21 @@ function isCaught<C extends ErrorClasses>(
  * Wraps the synchronous `fn` so that an error of one of `classes`, or of
  * their subclasses, is returned as a failure, not thrown.
  *
- * Anything else thrown is rethrown as it is, including a thrown value that
- * is not an object, since it is an instance of no class. `classes` is never
- * empty: "any error" is written `[Error]` where it is meant. A function
- * that returns a promise is refused by the type; use `catchingAsync`.
+ * A thrown value that isn't an `Error` is first made
+ * `InvariantError(ONLY_ERRORS, { cause })`, and is then caught or rethrown
+ * as that, so nothing but an `Error` leaves. Any other error is rethrown as
+ * it is. `classes` is never empty: "any error" is written `[Error]` where it
+ * is meant. A function that returns a promise is refused by the type; use
+ * `catchingAsync`.
  *
  * @example
  * const parse = catching([SyntaxError], (text: string): unknown => JSON.parse(text));
  * parse("[1]") // => { ok: true, value: [1] }
  * parse("nope").ok // => false
  * catching([RangeError], () => { throw new TypeError("other"); })() // throws TypeError
- * let thrown: unknown; try { catching([Error], () => { throw "text"; })(); } catch (value) { thrown = value; }
- * thrown // => "text"
+ * const text = catching([Error], () => { throw "text"; })();
+ * !text.ok && text.error instanceof InvariantError && text.error.cause // => "text"
+ * catching([RangeError], () => { throw "text"; })() // throws InvariantError
  */
 export function catching<C extends ErrorClasses, A extends unknown[], T>(
   classes: C,
@@ -114,8 +119,9 @@ export function catching<C extends ErrorClasses, A extends unknown[], T>(
     try {
       return ok(fn(...args));
     } catch (thrown) {
-      if (isCaught(thrown, classes)) return err(thrown);
-      throw thrown;
+      const error = asError(thrown);
+      if (isCaught(error, classes)) return err(error);
+      throw error;
     }
   };
 }
@@ -124,13 +130,17 @@ export function catching<C extends ErrorClasses, A extends unknown[], T>(
  * Wraps the asynchronous `fn` so that an error of one of `classes`, thrown
  * while it starts or rejected later, is resolved as a failure.
  *
- * Anything else is rejected as it is.
+ * A rejection that isn't an `Error` is first made one, as in `catching`;
+ * any other error is rejected as it is.
  *
  * @example
  * const read = catchingAsync([RangeError], async (n: number) => { if (n < 0) throw new RangeError("negative"); return n; });
  * await read(1) // => { ok: true, value: 1 }
  * (await read(-1)).ok // => false
  * await catchingAsync([RangeError], async () => { throw new TypeError("other"); })() // throws TypeError
+ * const text = await catchingAsync([Error], () => Promise.reject("text"))();
+ * !text.ok && text.error instanceof InvariantError && text.error.cause // => "text"
+ * await catchingAsync([RangeError], async () => { throw "text"; })() // throws InvariantError
  */
 export function catchingAsync<C extends ErrorClasses, A extends unknown[], T>(
   classes: C,
@@ -140,8 +150,9 @@ export function catchingAsync<C extends ErrorClasses, A extends unknown[], T>(
     try {
       return ok(await fn(...args));
     } catch (thrown) {
-      if (isCaught(thrown, classes)) return err(thrown);
-      throw thrown;
+      const error = asError(thrown);
+      if (isCaught(error, classes)) return err(error);
+      throw error;
     }
   };
 }
@@ -154,6 +165,7 @@ export function catchingAsync<C extends ErrorClasses, A extends unknown[], T>(
  * capture([SyntaxError], (): unknown => JSON.parse("{}")) // => { ok: true, value: {} }
  * const broken = capture([SyntaxError], (): unknown => JSON.parse("{"));
  * !broken.ok && broken.error instanceof SyntaxError // => true
+ * capture([SyntaxError], () => { throw "text"; }) // throws InvariantError
  */
 export function capture<C extends ErrorClasses, T>(
   classes: C,
@@ -170,6 +182,8 @@ export function capture<C extends ErrorClasses, T>(
  * @example
  * await captureAsync([Error], async () => 2) // => { ok: true, value: 2 }
  * (await captureAsync([Error], () => { throw new Error("at once"); })).ok // => false
+ * const text = await captureAsync([Error], () => { throw "text"; });
+ * !text.ok && text.error.message // => "Only an Error is thrown."
  */
 export function captureAsync<C extends ErrorClasses, T>(
   classes: C,
@@ -220,4 +234,30 @@ export function orThrow<T, E extends Error>(result: Result<T, E>): T {
 export function orPanic<T, E>(result: Result<T, E>, why: string): T {
   if (!result.ok) throw new InvariantError(why, { cause: result.error });
   return result.value;
+}
+
+// A reason written at the site: a string literal, and not "".
+type Why<W extends string> = string extends W
+  ? never
+  : W extends ""
+    ? never
+    : W;
+
+/**
+ * Drops `result` on purpose, failure included: for one nobody can act on.
+ * `why` says why, for the reader; the type takes only a literal, and not an
+ * empty one. A promise isn't taken: await it first, or drop it in its
+ * handler, `void promise.then((result) => discard(result, "…"))`, so a
+ * rejection isn't dropped with it.
+ *
+ * @example
+ * discard(ok(1), "Nothing is left to show it to.") // => undefined
+ * discard(err("unreadable"), "The app is closing.") // => undefined
+ */
+export function discard<T, E, W extends string>(
+  result: Result<T, E>,
+  why: W & Why<W>,
+): void {
+  void result;
+  void why;
 }
