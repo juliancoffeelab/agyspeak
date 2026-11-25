@@ -210,13 +210,17 @@ function providerError(status: number, body: unknown, apiKey: string) {
   const details: string[] = [];
   const parsed = providerErrorBody.safeParse(body);
   const error = parsed.success ? parsed.data.error : undefined;
-  if (error?.message) details.push(error.message);
-  if (error?.metadata?.raw) {
+  const message = error?.message ?? "";
+  if (message !== "") details.push(message);
+  const raw = error?.metadata?.raw;
+  if (raw !== undefined) {
     try {
-      const raw = nestedError.safeParse(JSON.parse(error.metadata.raw));
-      if (raw.success)
+      const nested = nestedError.safeParse(JSON.parse(raw));
+      if (nested.success)
         details.push(
-          "error" in raw.data ? raw.data.error.message : raw.data.message,
+          "error" in nested.data
+            ? nested.data.error.message
+            : nested.data.message,
         );
     } catch {
       /* Keep the public message; never display an arbitrary raw body. */
@@ -346,7 +350,7 @@ export async function completeReply(
       const body: unknown = await response.json().catch(() => null);
       throw providerError(response.status, body, settings.apiKey);
     }
-    if (!response.body)
+    if (response.body === null)
       throw new Error("OpenRouter returned no response stream.");
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -375,15 +379,16 @@ export async function completeReply(
         clearTimeout(silence);
         silence = setTimeout(expire, SILENCE_LIMIT_MILLIS);
         const data = parsed.data;
-        if (data.error)
+        if (data.error !== undefined)
           throw providerError(data.error.code ?? 502, json, settings.apiKey);
         if (data.model !== undefined) model = data.model;
         if (data.usage !== undefined) {
           usage = reportUsage(usage, data.usage);
         }
         if (data.choices?.finish === "length") truncated = true;
-        if (data.choices?.content) {
-          text += data.choices.content;
+        const content = data.choices?.content ?? "";
+        if (content !== "") {
+          text += content;
           onText(text);
         }
       },

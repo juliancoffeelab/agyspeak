@@ -179,7 +179,7 @@ export class ChatRuntime {
               this.ports.onList(list);
               this.dispatch({ kind: "saved" });
             }
-            if (effect.sent) this.ports.onSaved(effect.sent, draft);
+            if (effect.sent !== null) this.ports.onSaved(effect.sent, draft);
           },
           (cause: unknown) => {
             if (this.disposed) return;
@@ -196,7 +196,7 @@ export class ChatRuntime {
     const sent = performance.now();
     if (effect.purpose === "reply") this.replies.set(effect.id, sent);
     const stream = effect.purpose === "reply" ? new StreamingText() : null;
-    if (stream) {
+    if (stream !== null) {
       this.closeStream();
       this.view.setState({ stream });
     }

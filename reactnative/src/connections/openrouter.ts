@@ -11,7 +11,7 @@ async function readSavedKey(secure: {
   get: (key: string) => Promise<string | null>;
 }): Promise<string> {
   const value = await secure.get(API_KEY_STORAGE_KEY);
-  if (!value) return "";
+  if (value === null || value === "") return "";
   if (parseKeyInput(value) !== value)
     throw new Error("The saved OpenRouter key is invalid.");
   return value;

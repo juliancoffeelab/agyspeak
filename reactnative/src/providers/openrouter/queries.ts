@@ -23,7 +23,7 @@ export function modelCatalogQuery(
     gcTime: Infinity,
     retry: false,
     queryFn: async ({ signal, client }) => {
-      if (!client.getQueryData(MODEL_CATALOG_KEY)) {
+      if (client.getQueryData<RouterModel[]>(MODEL_CATALOG_KEY) === undefined) {
         try {
           return await storage.read();
         } catch {
@@ -67,15 +67,16 @@ export function routerUsageQuery(
   fetcher: typeof fetch,
 ) {
   return queryOptions({
-    queryKey: credential
-      ? [...usageKey(credential.lifetime), credential.revision]
-      : [...USAGE_KEY, null],
+    queryKey:
+      credential !== null
+        ? [...usageKey(credential.lifetime), credential.revision]
+        : [...USAGE_KEY, null],
     enabled: credential !== null,
     staleTime: 30_000,
     gcTime: 5 * 60_000,
     retry: false,
     queryFn: async ({ signal }) => {
-      if (!credential) throw new Error("OpenRouter is not connected.");
+      if (credential === null) throw new Error("OpenRouter is not connected.");
       const [key, credits] = await Promise.all([
         routerGet("key", signal, credential.apiKey, fetcher),
         routerGet("credits", signal, credential.apiKey, fetcher).catch(
@@ -97,9 +98,9 @@ export function usagePresentation(
     ? "empty"
     : rejected
       ? "invalid"
-      : data
+      : data !== undefined
         ? "ready"
-        : error
+        : error !== null
           ? "error"
           : "loading";
   return {
@@ -107,7 +108,7 @@ export function usagePresentation(
     usage: state === "invalid" || state === "empty" ? null : (data ?? null),
     error: rejected
       ? "OpenRouter rejected this key."
-      : error
+      : error !== null
         ? "Couldn’t refresh spending. Check your key or retry."
         : null,
   };

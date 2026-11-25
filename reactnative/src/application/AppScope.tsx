@@ -25,23 +25,28 @@ export function AppScope({
   const core = startup.status === "failed" ? null : startup.core;
   const chat = useMemo(
     () =>
-      resources && {
-        chat: resources.chat,
-        connection: {
-          state: resources.connection.state,
-          reload: () => resources.connection.reload(),
-        },
-        preferences: resources.preferences.state,
-        audio: resources.audio,
-        speech: resources.speech,
-        responseSpeech: resources.responseSpeech,
-      },
+      resources === null
+        ? null
+        : {
+            chat: resources.chat,
+            connection: {
+              state: resources.connection.state,
+              reload: () => resources.connection.reload(),
+            },
+            preferences: resources.preferences.state,
+            audio: resources.audio,
+            speech: resources.speech,
+            responseSpeech: resources.responseSpeech,
+          },
     [resources],
   );
   const connection = core?.connection;
   const preferences = core?.preferences;
   const settings = useMemo(
-    () => connection && preferences && { connection, preferences },
+    () =>
+      connection === undefined || preferences === undefined
+        ? undefined
+        : { connection, preferences },
     [connection, preferences],
   );
   const status = useMemo(() => ({ startup, retry }), [startup, retry]);
@@ -60,7 +65,8 @@ export function AppScope({
 // while opening, or the failure with its details and a clean retry.
 export function StartupStatus() {
   const scope = use(StartupContext);
-  if (!scope) throw new Error("Destination rendered outside the app scope.");
+  if (scope === null)
+    throw new Error("Destination rendered outside the app scope.");
   const { startup, retry } = scope;
   if (startup.status !== "failed") return null;
   return <StartupFailure error={startup.error} onRetry={retry} />;

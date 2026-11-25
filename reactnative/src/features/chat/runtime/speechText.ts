@@ -11,7 +11,7 @@ function words(tokens: Token[]): string {
         token.type === "html_inline"
       )
         return "";
-      if (token.children) return words(token.children);
+      if (token.children !== null) return words(token.children);
       if (token.type === "text" || token.type === "code_inline")
         return token.content;
       if (token.type === "softbreak" || token.type === "hardbreak") return " ";

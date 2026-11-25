@@ -30,7 +30,7 @@ export function createDeviceSpeech(ports: DeviceSpeechPorts) {
     const voices = await ports.voices();
     if (language === null) return null;
     const voice = voiceForLanguage(language, voices);
-    if (!voice) {
+    if (voice === undefined) {
       ports.forgetVoices();
       throw new SpeechUnavailableError(
         `No ${speechLanguageLabel(language)} voice is available in the selected TTS engine. Add that language in the phone’s text-to-speech settings.`,
@@ -46,7 +46,7 @@ export function createDeviceSpeech(ports: DeviceSpeechPorts) {
         ...callbacks,
         // Expo Android passes language to Locale.Builder.setLanguage(), which
         // needs a base code; the explicit voice identifier keeps the region.
-        ...(selection && {
+        ...(selection !== null && {
           voice: selection.voice,
           language: selection.language.split("-")[0],
         }),

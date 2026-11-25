@@ -176,7 +176,7 @@ export function messageEstimate(message: Sized): number {
       FRAMING_TOKENS +
       Math.ceil((photo.width * photo.height) / PHOTO_PIXELS_PER_TOKEN);
   const audio = message.audio;
-  if (audio) {
+  if (audio !== undefined) {
     const seconds =
       audio.durationMillis !== undefined
         ? audio.durationMillis / 1000

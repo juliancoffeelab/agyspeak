@@ -8,7 +8,7 @@ function supportIssue(
   input: "audio" | "image",
 ): string | null {
   const model = models?.find((item) => item.id === modelId);
-  if (!model)
+  if (model === undefined)
     return `Couldn’t verify ${input === "audio" ? "audio" : "photo"} support for ${modelId}. Refresh the model list from the model picker.`;
   return model[input]
     ? null

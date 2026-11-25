@@ -108,7 +108,7 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
           base64: true,
         });
         removeFile(thumbnail.uri);
-        if (!thumbnail.base64)
+        if (thumbnail.base64 === undefined || thumbnail.base64 === "")
           throw new Error("Couldn’t create a photo preview.");
         return ok({
           data: await new File(uri).base64(),
@@ -121,7 +121,7 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
         thumbContext.release();
       }
     } finally {
-      if (uri) release(uri);
+      if (uri !== undefined) release(uri);
       image.release();
       context.release();
     }
