@@ -1,5 +1,5 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
-import { asError } from "../../utils/invariant.ts";
+import { asError, present } from "../../utils/invariant.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -10,7 +10,8 @@ export type RecordingClip = {
 export type RecordingState = {
   phase: "idle" | "preparing" | "recording" | "ready" | "sending";
   clip: RecordingClip | null;
-  durationMillis: number;
+  // Null when unknown, as a picked file's is.
+  durationMillis: number | null;
   levels: number[];
 };
 export type RecordingPort = {
@@ -41,6 +42,10 @@ const empty = (): RecordingState => ({
   durationMillis: 0,
   levels: [],
 });
+
+// How long the recording being made is so far.
+const recorded = (state: RecordingState) =>
+  present(state.durationMillis, "A recording starts from empty, at 0.");
 
 const STOP_FAILED = "Couldn’t stop recording.";
 
@@ -161,10 +166,7 @@ export class RecordingSession {
     try {
       const status = this.port.status();
       this.publish({
-        durationMillis: Math.max(
-          this.state.durationMillis,
-          status.durationMillis,
-        ),
+        durationMillis: Math.max(recorded(this.state), status.durationMillis),
         levels:
           status.metering === undefined
             ? this.state.levels
@@ -190,7 +192,7 @@ export class RecordingSession {
     this.ending = true;
     const status = this.port.status();
     const durationMillis = Math.max(
-      this.state.durationMillis,
+      recorded(this.state),
       status.durationMillis,
     );
     if (status.isRecording) await this.port.stop();
@@ -222,7 +224,7 @@ export class RecordingSession {
       this.publish({
         phase: "ready",
         clip,
-        durationMillis: clip.durationMillis ?? 0,
+        durationMillis: clip.durationMillis ?? null,
         levels: clip.levels ?? [],
       });
       return true;

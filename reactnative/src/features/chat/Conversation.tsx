@@ -84,10 +84,16 @@ const WRITING_PART: ReplyEntry = {
   elapsedMillis: null,
 };
 
-const sum = (values: (number | null)[]) =>
-  values.some((value) => value !== null)
-    ? values.reduce<number>((all, value) => all + (value ?? 0), 0)
-    : null;
+// A reply's total over its parts: unknown when any part's is, or there are
+// none.
+const sum = (values: (number | null)[]) => {
+  let total = 0;
+  for (const value of values) {
+    if (value === null) return null;
+    total += value;
+  }
+  return values.length > 0 ? total : null;
+};
 
 // The rows of `chat`: its log, then what its phase adds.
 function conversationRows(

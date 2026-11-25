@@ -40,7 +40,7 @@ import {
 import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
-import { LiveAudioWaveform, audioTime } from "./AudioWaveform";
+import { LiveAudioWaveform, audioLength } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
 // fresh composer session.
@@ -61,9 +61,8 @@ function Composer({
   // What runs in the chat is stopped from here, a message waiting for room
   // as a reply is.
   const pending = useOpenChat((view) => refusal(view.chat, "stop") === null);
-  // The chat as the send is checked against; checks are read again when it
-  // changes.
-  useOpenChat((view) => view.chat);
+  // The chat a send is checked against, so checks follow it.
+  const chat = useOpenChat((view) => view.chat);
   const connected = useStore(
     connection.state,
     (state) => state.status === "ready" && state.connected,
@@ -77,7 +76,7 @@ function Composer({
     <DraftComposer
       key={draft.key}
       draft={draft}
-      sendIssue={(message) => commands.sendIssue(message)}
+      sendIssue={(message) => commands.sendIssue(chat, message)}
       onOpenPhoto={onOpenPhoto}
       audioIssue={audioIssue}
       imageIssue={imageIssue}
@@ -160,7 +159,12 @@ type Props = {
   sendIssue: (
     message:
       | { kind: "text"; text: string; photos: readonly PhotoAttachment[] }
-      | { kind: "recording"; durationMillis: number; format: string },
+      | {
+          kind: "recording";
+          format: string;
+          encodedLength: number;
+          durationMillis: number | null;
+        },
   ) => string | null;
   audioIssue: string | null;
   imageIssue: string | null;
@@ -293,15 +297,24 @@ function DraftComposer({
   const primaryIssue = pending
     ? null
     : !canSend || hasAudio
-      ? sendIssue({
-          kind: "recording",
-          // A recording's size is exact once its length is known.
-          durationMillis:
-            saved?.durationMillis ??
-            capture.clip?.durationMillis ??
-            capture.durationMillis,
-          format: saved?.format ?? capture.clip?.format ?? "m4a",
-        })
+      ? sendIssue(
+          saved !== null
+            ? {
+                kind: "recording",
+                format: saved.format,
+                encodedLength: saved.encodedLength,
+                durationMillis: saved.durationMillis,
+              }
+            : {
+                kind: "recording",
+                format: capture.clip?.format ?? "m4a",
+                // Not saved yet, its size is unknown: a recording's length
+                // is its duration, and a picked file's is checked as it is
+                // saved.
+                encodedLength: 0,
+                durationMillis: capture.durationMillis,
+              },
+        )
       : textIssue;
   async function chooseAttachment(source: "camera" | "photos" | "audio") {
     setMenuOpen(false);
@@ -435,11 +448,12 @@ function DraftComposer({
               />
             </View>
             <Text style={[styles.timer, { color: colors.muted }]}>
-              {audioTime(
-                saved !== null
-                  ? (saved.durationMillis ?? 0)
-                  : capture.durationMillis,
-              )}
+              {saved !== null
+                ? audioLength(saved.durationMillis, saved.format)
+                : audioLength(
+                    capture.durationMillis,
+                    capture.clip?.format ?? "m4a",
+                  )}
             </Text>
           </View>
         )}
