@@ -179,7 +179,7 @@ export function logIssue(log: Log): string | null {
     const entry = log[index];
     const next = log[index + 1];
     if (entry.kind === "user") {
-      if (!entry.text && !entry.audio && entry.photos.length === 0)
+      if (!entry.text && entry.audio === null && entry.photos.length === 0)
         return `Entry ${index} says nothing.`;
       // A message may go unanswered: its failed reply discarded, or dropped
       // before this format (see the v16 migration).
@@ -291,7 +291,7 @@ function userMessage(entry: UserEntry): ItemMessage {
   return {
     role: "user",
     text: entry.text,
-    ...(entry.audio ? { audio: entry.audio } : {}),
+    ...(entry.audio !== null ? { audio: entry.audio } : {}),
     ...(entry.photos.length ? { photos: entry.photos } : {}),
   };
 }
@@ -378,7 +378,7 @@ function withinMediaBudget(messages: ItemMessage[]): ItemMessage[] {
   for (const message of [...messages].reverse()) {
     const left: string[] = [];
     const audio = message.audio !== undefined && fits(message.audio);
-    if (message.audio && !audio) left.push(RECORDING_LEFT_OUT);
+    if (message.audio !== undefined && !audio) left.push(RECORDING_LEFT_OUT);
     const photos: PhotoRef[] = [];
     for (const photo of [...(message.photos ?? [])].reverse())
       if (fits(photo)) photos.unshift(photo);
@@ -415,7 +415,7 @@ function requestOf(items: Item[], carried: ItemMessage[]): RequestMessage[] {
     const said =
       message.role === "user" && items[index].source.kind !== "instruction";
     const last = request.at(-1);
-    if (said && open && last) {
+    if (said && open && last !== undefined) {
       last.text = [last.text, sent.text].filter(Boolean).join("\n\n");
       last.media.push(...sent.media);
     } else request.push(sent);
@@ -430,7 +430,7 @@ function itemRequest(message: ItemMessage): RequestMessage {
     role: message.role,
     text: message.text,
     media: [
-      ...(message.audio
+      ...(message.audio !== undefined
         ? [{ kind: "audio" as const, audio: message.audio }]
         : []),
       ...(message.photos ?? []).map((photo) => ({
@@ -457,7 +457,7 @@ const sum = (values: number[]) => values.reduce((all, value) => all + value, 0);
 function estimate(message: ItemMessage): number {
   return messageEstimate({
     text: message.text,
-    ...(message.audio
+    ...(message.audio !== undefined
       ? {
           audio: {
             encodedLength: message.audio.encodedLength,
@@ -467,7 +467,7 @@ function estimate(message: ItemMessage): number {
           },
         }
       : {}),
-    ...(message.photos ? { photos: message.photos } : {}),
+    ...(message.photos !== undefined ? { photos: message.photos } : {}),
   });
 }
 
@@ -664,7 +664,7 @@ function unsummarisedMedia(log: Log, items: Item[]): number {
 function entryMedia(entry: Entry): number {
   if (entry.kind !== "user") return 0;
   return (
-    (entry.audio ? mediaBytes(entry.audio) : 0) +
+    (entry.audio !== null ? mediaBytes(entry.audio) : 0) +
     sum(entry.photos.map((photo) => mediaBytes(photo)))
   );
 }
@@ -927,9 +927,9 @@ export function prepareReply(
 ): Prepared | { issue: Refusal; ending: Ending } {
   const budget = budgetOf(facts);
   const small = contextRefusal(facts);
-  if (small) return { issue: small, ending: "too-small" };
+  if (small !== null) return { issue: small, ending: "too-small" };
   const media = replyMediaRefusal(log, facts);
-  if (media) return { issue: media, ending: "unsupported-input" };
+  if (media !== null) return { issue: media, ending: "unsupported-input" };
   const messages = replyRequest(log);
   const room = budget.cut - requestSize(log, facts);
   if (room < budget.room)
