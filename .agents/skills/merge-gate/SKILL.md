@@ -48,7 +48,9 @@ later changes invalidate its coverage. Check these six conditions:
 - **Validation:** required checks passed for the current source. Cite commands,
   results and tested revision, distinguishing reused evidence from fresh checks.
   Reliable local results count without CI. Documentation-only changes need
-  relevant checks.
+  relevant checks. For the React Native app the required check is `pnpm check`
+  in `reactnative/`, which includes lint with zero warnings. A new lint disable
+  directive is a review finding.
 - **Migrations:** a change under `reactnative/src/migrations/history` passes
   the merge check of `save-migrations` (one added version module at most,
   frozen steps' effect unchanged, their fixture tests passing unedited); cite
