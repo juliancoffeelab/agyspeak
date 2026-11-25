@@ -1,5 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import { parseKeyInput } from "../providers/openrouter/key.ts";
+import { asError } from "../utils/invariant.ts";
 
 const API_KEY_STORAGE_KEY = "agyspeak.openrouter.api-key.v1";
 
@@ -61,9 +62,7 @@ export function createOpenRouterConnection(secure: SecretStore) {
       },
       (failure: unknown) => {
         if (retired) return;
-        // Anything else thrown is a bug, and escapes.
-        if (!(failure instanceof Error)) throw failure;
-        publish({ status: "failed", failure }, revision());
+        publish({ status: "failed", failure: asError(failure) }, revision());
       },
     );
   let reading = read();

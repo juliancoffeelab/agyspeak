@@ -5,7 +5,7 @@ import {
   type AppResources,
   type CoreResources,
 } from "./resources";
-import { InvariantError, ONLY_ERRORS } from "../utils/invariant";
+import { asError } from "../utils/invariant";
 
 // Settings opens with `core`; the chat needs every resource. A failure keeps
 // the original error, with its stack and causes, for display.
@@ -46,17 +46,7 @@ export function useResources(queryClient: QueryClient) {
       },
       (error: unknown) => {
         console.error("Could not open app data", error);
-        // Anything else thrown is a bug, and escapes, but fails startup
-        // first, so it can be retried.
-        if (mounted)
-          setStartup({
-            status: "failed",
-            error:
-              error instanceof Error
-                ? error
-                : new InvariantError(ONLY_ERRORS, { cause: error }),
-          });
-        if (!(error instanceof Error)) throw error;
+        if (mounted) setStartup({ status: "failed", error: asError(error) });
       },
     );
     return () => {

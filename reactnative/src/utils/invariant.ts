@@ -25,14 +25,31 @@ export class InvariantError extends Error {
 }
 
 /**
- * Why what was thrown is an `Error`. Where a failure must be shown, a thrown
- * non-Error is shown as `new InvariantError(ONLY_ERRORS, { cause })`, and
- * then rethrown untouched.
+ * Why what was thrown is an `Error`: the message of the `InvariantError` that
+ * `asError` makes of anything else.
  *
  * @example
- * new InvariantError(ONLY_ERRORS, { cause: "no" }).message // => "Only an Error is thrown."
+ * asError("no").message // => "Only an Error is thrown."
  */
 export const ONLY_ERRORS = "Only an Error is thrown.";
+
+/**
+ * What was thrown, as an `Error`: an `Error` as it is, anything else as
+ * `InvariantError(ONLY_ERRORS, { cause })`, since only an `Error` is ever
+ * thrown, and anything else is a bug. For a catch-all that shows what it
+ * caught; `capture` and its kin in `result.ts` do this themselves.
+ *
+ * @example
+ * const error = new RangeError("far");
+ * asError(error) === error // => true
+ * asError("text") instanceof InvariantError // => true
+ * asError("text").cause // => "text"
+ */
+export function asError(cause: unknown): Error {
+  return cause instanceof Error
+    ? cause
+    : new InvariantError(ONLY_ERRORS, { cause });
+}
 
 /**
  * Narrows by `condition`, or throws `InvariantError(why)` when it is false.

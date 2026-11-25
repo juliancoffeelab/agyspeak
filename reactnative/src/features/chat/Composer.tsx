@@ -29,6 +29,7 @@ import type {
 import { notify } from "../../ui/notice/ConfirmDialog";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
+import { asError } from "../../utils/invariant";
 import { useStore } from "zustand";
 import {
   useChatScope,
@@ -249,9 +250,7 @@ function DraftComposer({
     try {
       await action();
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
-      showToast({ kind: "failure", message: failure, cause });
+      showToast({ kind: "failure", message: failure, cause: asError(cause) });
     } finally {
       lockRef.current = false;
       if (aliveRef.current) setWorking(false);

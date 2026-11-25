@@ -17,6 +17,7 @@ import { useColors } from "./theme";
 import { Failure } from "./notice/Failure";
 import { Overlay } from "./Overlay";
 import { Screen } from "./Screen";
+import { asError } from "../utils/invariant";
 
 // Search, suggestions and selection of an OpenRouter model. The caller owns
 // what the choice means and how it is saved; `onSelect` resolves true once
@@ -51,9 +52,7 @@ export function ModelPicker({
     try {
       if (await onSelect(id)) onClose();
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
-      setUnsaved({ cause });
+      setUnsaved({ cause: asError(cause) });
     } finally {
       setSaving(false);
     }

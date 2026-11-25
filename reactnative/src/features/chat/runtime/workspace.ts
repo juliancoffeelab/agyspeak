@@ -37,7 +37,8 @@ import {
   validateAudioPayload,
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
-import { captureAsync } from "../../../utils/result.ts";
+import { capture, captureAsync } from "../../../utils/result.ts";
+import { asError } from "../../../utils/invariant.ts";
 
 // The chats this session works with: the list, the open chat and its draft,
 // and one runtime for each chat opened, which goes on while another is
@@ -107,8 +108,6 @@ const messagePhoto = (photo: PhotoAttachment): PhotoRef => ({
 });
 
 const RUNNING = ["making-room", "writing", "compacting", "continuing"];
-const errorText = (cause: unknown) =>
-  cause instanceof Error ? cause.message : String(cause);
 
 export class ChatWorkspace {
   readonly state: StoreApi<WorkspaceState>;
@@ -358,10 +357,9 @@ export class ChatWorkspace {
       this.reject(NOT_CONNECTED);
       return false;
     }
-    try {
-      validateAudioPayload(audio);
-    } catch (cause) {
-      this.reject(errorText(cause));
+    const valid = capture([Error], () => validateAudioPayload(audio));
+    if (!valid.ok) {
+      this.reject(valid.error.message);
       return false;
     }
     const issue = this.sendIssue({
@@ -517,8 +515,7 @@ export class ChatWorkspace {
     } catch (error) {
       console.error("Couldn’t open the chat.", error);
       previous.suspended = false;
-      if (!(error instanceof Error)) throw error;
-      this.publish({ openFailure: { id, error } });
+      this.publish({ openFailure: { id, error: asError(error) } });
       return false;
     } finally {
       this.publish({ busy: false });
@@ -533,8 +530,7 @@ export class ChatWorkspace {
       const list = await this.options.store.readChats();
       if (!this.disposed) this.applyList(list);
     } catch (cause) {
-      if (!(cause instanceof Error)) throw cause;
-      if (!this.disposed) this.publish({ chatsFailure: cause });
+      if (!this.disposed) this.publish({ chatsFailure: asError(cause) });
     }
   }
 
@@ -551,7 +547,7 @@ export class ChatWorkspace {
     const previous = this.current.draft;
     const deletingCurrent = previous.chatId === id;
     if (deletingCurrent) previous.suspended = true;
-    // Cleared however it ends, a throw that isn't an Error included.
+    // Cleared however it ends, a throw that escapes the capture included.
     let deleted = false;
     try {
       const removed = await captureAsync([Error], async () => {

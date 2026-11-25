@@ -263,7 +263,7 @@ export class PersistentDraft {
     return this.pending;
   }
   private async write(text: string): Promise<Stored<void>> {
-    // Unsaved however it fails, a throw that isn't an Error included.
+    // Unsaved however it ends, a throw that escapes the capture included.
     let saved = false;
     try {
       const result = await this.stored("save", () => this.persist(text));

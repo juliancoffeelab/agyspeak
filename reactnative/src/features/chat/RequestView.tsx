@@ -28,6 +28,7 @@ import { showToast } from "../../ui/notice/Toast";
 import { Overlay } from "../../ui/Overlay";
 import { Screen } from "../../ui/Screen";
 import { useColors } from "../../ui/theme";
+import { asError } from "../../utils/invariant";
 
 // Messages exactly as a request sends them (see `shownRequest`), message by
 // message with its role, its text verbatim and its media by size. They are
@@ -73,12 +74,10 @@ export function RequestView({
               void Clipboard.setStringAsync(requestTranscript(messages)).then(
                 () => setCopied(true),
                 (cause: unknown) => {
-                  // Anything else thrown is a bug, and escapes.
-                  if (!(cause instanceof Error)) throw cause;
                   showToast({
                     kind: "failure",
                     message: "Couldn’t copy the messages.",
-                    cause,
+                    cause: asError(cause),
                   });
                 },
               );

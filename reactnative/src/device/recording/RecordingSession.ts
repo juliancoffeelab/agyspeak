@@ -1,5 +1,5 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
-import { InvariantError, ONLY_ERRORS } from "../../utils/invariant.ts";
+import { asError } from "../../utils/invariant.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -87,12 +87,7 @@ export class RecordingSession {
   private queue(failure: string, action: () => Promise<boolean>) {
     const task = this.work.then(action).catch((cause: unknown) => {
       this.publish({ phase: this.state.clip ? "ready" : "idle" });
-      // Anything else thrown is a bug, and escapes, but is told first.
-      if (!(cause instanceof Error)) {
-        this.port.failed(failure, new InvariantError(ONLY_ERRORS, { cause }));
-        throw cause;
-      }
-      this.port.failed(failure, cause);
+      this.port.failed(failure, asError(cause));
       return false;
     });
     // The next work runs whatever this one threw.
@@ -185,10 +180,8 @@ export class RecordingSession {
         });
       }
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
       this.setActive(false);
-      this.port.failed("Recording was interrupted.", cause);
+      this.port.failed("Recording was interrupted.", asError(cause));
     }
   }
 

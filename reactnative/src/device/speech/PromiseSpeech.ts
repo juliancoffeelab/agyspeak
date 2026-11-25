@@ -1,4 +1,5 @@
 import { speechChunks } from "./text.ts";
+import { asError } from "../../utils/invariant.ts";
 import type { SpeechOutcome } from "./SpeechSession";
 import type { SpeechSelection } from "./language";
 
@@ -59,7 +60,7 @@ export class PromiseSpeech {
               onError: () => settle(new Error("Speech failed")),
             });
           } catch (cause) {
-            settle(cause instanceof Error ? cause : new Error("Speech failed"));
+            settle(asError(cause));
           }
         });
         if (stopped || outcome === "stopped") return "stopped";

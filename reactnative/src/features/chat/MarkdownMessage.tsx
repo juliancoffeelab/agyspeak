@@ -6,14 +6,17 @@ import {
 } from "react-native-enriched-markdown";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
+import { asError } from "../../utils/invariant";
 
 function openLink({ url }: { url: string }) {
   // Markdown links navigate only on an explicit tap, through the platform browser.
   if (!/^https?:\/\//i.test(url)) return;
   void Linking.openURL(url).catch((cause: unknown) => {
-    // Anything else thrown is a bug, and escapes.
-    if (!(cause instanceof Error)) throw cause;
-    showToast({ kind: "failure", message: "Couldn’t open this link.", cause });
+    showToast({
+      kind: "failure",
+      message: "Couldn’t open this link.",
+      cause: asError(cause),
+    });
   });
 }
 const MARKDOWN_PARSER_FLAGS = { latexMath: false };

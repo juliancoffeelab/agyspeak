@@ -70,7 +70,7 @@ for (const stage of ["permission", "prepare"]) {
   });
 }
 
-test("a start that throws something that isn't an Error is told, leaves the recorder idle, and escapes", async () => {
+test("a start that throws something that isn't an Error is told as a bug and leaves the recorder idle", async () => {
   const told = [];
   const { native, session } = setup({
     prepare: async () => {
@@ -78,13 +78,11 @@ test("a start that throws something that isn't an Error is told, leaves the reco
     },
     failed: (message, cause) => told.push([message, cause]),
   });
-  await assert.rejects(
-    session.start(60),
-    (thrown) => thrown === "not an error",
-  );
+  assert.equal(await session.start(60), false);
   assert.equal(session.getSnapshot().phase, "idle");
   assert.equal(told.length, 1);
   assert.equal(told[0][0], "Couldn’t start recording.");
+  assert.equal(told[0][1].message, "Only an Error is thrown.");
   assert.equal(told[0][1].cause, "not an error");
   assert.equal(native.starts, 0);
 });
