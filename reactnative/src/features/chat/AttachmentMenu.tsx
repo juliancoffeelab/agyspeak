@@ -41,9 +41,10 @@ export function AttachmentMenu({
           style={[
             styles.action,
             {
-              opacity: (source === "audio" ? audioIssue : imageIssue)
-                ? 0.35
-                : 1,
+              opacity:
+                (source === "audio" ? audioIssue : imageIssue) !== null
+                  ? 0.35
+                  : 1,
             },
           ]}
           onPress={() => onChoose(source)}

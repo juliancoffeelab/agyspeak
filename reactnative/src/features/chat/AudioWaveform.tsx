@@ -94,21 +94,24 @@ export function audioTime(milliseconds: number) {
 
 export function AudioMessage({ audio }: { audio: AudioMetadata }) {
   const colors = useColors();
+  // A length of 0 is shown as none, the format in its place.
+  const duration =
+    audio.durationMillis === undefined || audio.durationMillis === 0
+      ? null
+      : audio.durationMillis;
   return (
     <View
       style={styles.message}
       accessible
-      accessibilityLabel={`Voice message${audio.durationMillis ? `, ${audioTime(audio.durationMillis)}` : ""}`}
+      accessibilityLabel={`Voice message${duration !== null ? `, ${audioTime(duration)}` : ""}`}
     >
       <View style={styles.caption}>
         <Text style={{ color: colors.text, fontSize: 16 }}>Voice message</Text>
         <Text style={{ color: colors.muted }}>
-          {audio.durationMillis
-            ? audioTime(audio.durationMillis)
-            : audio.format.toUpperCase()}
+          {duration !== null ? audioTime(duration) : audio.format.toUpperCase()}
         </Text>
       </View>
-      {audio.levels?.length ? (
+      {audio.levels !== undefined && audio.levels.length > 0 ? (
         <AudioWaveform levels={audio.levels} color={colors.text} />
       ) : (
         <View style={[styles.track, { backgroundColor: colors.muted }]} />

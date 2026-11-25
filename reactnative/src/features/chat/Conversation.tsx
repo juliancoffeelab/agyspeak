@@ -108,7 +108,7 @@ function conversationRows(
   let group: Extract<Row, { kind: "reply" }>[] = [];
   const close = (latest: boolean) => {
     const last = group.at(-1);
-    if (last && !last.writing) {
+    if (last !== undefined && !last.writing) {
       const text = parts.map((part) => part.text).join("");
       last.whole = {
         entry: {
@@ -184,7 +184,7 @@ function conversationRows(
     } else rows.push(running);
   } else if (phase.kind === "writing") reply(log.length, WRITING_PART, true);
   else if (phase.kind === "continuing") {
-    if (phase.cut.part) reply(log.length, phase.cut.part, false);
+    if (phase.cut.part !== null) reply(log.length, phase.cut.part, false);
     rows.push(running);
   } else if (phase.kind === "compacting") rows.push(running);
   else if (phase.kind === "compaction-failed")
@@ -194,9 +194,10 @@ function conversationRows(
       mark: {
         status: "failed",
         message: phase.blocked?.reason ?? COMPACTION_FAILED,
-        behind: phase.blocked
-          ? refusedBehind(phase.blocked)
-          : faultBehind(phase.fault),
+        behind:
+          phase.blocked !== null
+            ? refusedBehind(phase.blocked)
+            : faultBehind(phase.fault),
         // The same request would fail the same way.
         onCompact: phase.blocked === null ? compact : null,
       },
@@ -272,7 +273,7 @@ export function Conversation({
   // now: told when it is pressed.
   function run(kind: keyof typeof TITLES) {
     const refused = commands.command({ kind });
-    if (refused) notify({ title: TITLES[kind], reason: refused });
+    if (refused !== null) notify({ title: TITLES[kind], reason: refused });
   }
   function action(
     kind: "retry" | "continue" | "discard",
@@ -284,7 +285,9 @@ export function Conversation({
       issue,
       disabled: busy || recording,
       onPress: () =>
-        issue ? notify({ title: TITLES[kind], reason: issue }) : onPress(),
+        issue !== null
+          ? notify({ title: TITLES[kind], reason: issue })
+          : onPress(),
     };
   }
   // The finished reply awaiting confirmation that a new one may replace it.
@@ -405,7 +408,7 @@ export function Conversation({
                       onPress={shown.onPress}
                       style={[
                         styles.retryReply,
-                        { opacity: shown.issue ? 0.35 : 1 },
+                        { opacity: shown.issue !== null ? 0.35 : 1 },
                       ]}
                     >
                       <Text style={[styles.actionText, { color: colors.text }]}>
@@ -452,7 +455,7 @@ export function Conversation({
                       />
                     </Pressable>
                   ))}
-                  {entry.audio ? (
+                  {entry.audio !== null ? (
                     <AudioMessage
                       audio={{
                         format: entry.audio.format,
@@ -477,7 +480,10 @@ export function Conversation({
                   message={{
                     key: `${chatId}:${item.key}`,
                     role: "user",
-                    text: entry.audio || !entry.text.trim() ? null : entry.text,
+                    text:
+                      entry.audio !== null || !entry.text.trim()
+                        ? null
+                        : entry.text,
                     postedAt: entry.postedAt,
                     elapsedMillis: null,
                     usage: null,
@@ -507,7 +513,7 @@ export function Conversation({
                     {note}
                   </Text>
                 )}
-                {(whole || item.writing) && (
+                {(whole !== null || item.writing) && (
                   <MessageActions
                     message={
                       whole?.entry ?? {
@@ -519,9 +525,11 @@ export function Conversation({
                         usage: null,
                       }
                     }
-                    gauge={whole?.latest ? gauge : null}
+                    gauge={whole?.latest === true ? gauge : null}
                     writing={item.writing}
-                    actions={whole?.latest ? latestActions(entry) : NO_ACTIONS}
+                    actions={
+                      whole?.latest === true ? latestActions(entry) : NO_ACTIONS
+                    }
                   />
                 )}
               </View>
@@ -557,8 +565,8 @@ function ReplyText({
 }) {
   const colors = useColors();
   const streamed = useSyncExternalStore(
-    stream ? stream.subscribe : noStream,
-    () => (stream ? stream.getSnapshot() : null),
+    stream !== null ? stream.subscribe : noStream,
+    () => (stream !== null ? stream.getSnapshot() : null),
   );
   const shown = streamed ?? text;
   if (!shown && stream !== null)

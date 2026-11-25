@@ -20,7 +20,7 @@ import { showToast } from "../../ui/notice/Toast";
 import { asError } from "../../utils/invariant";
 
 function remove(uri: string | null) {
-  if (uri) removeFile(uri);
+  if (uri !== null) removeFile(uri);
 }
 
 export function PhotoCamera({
@@ -58,7 +58,7 @@ export function PhotoCamera({
   }, []);
   async function readyCamera() {
     const camera = cameraRef.current;
-    if (!camera) return;
+    if (camera === null) return;
     try {
       const sizes = await camera.getAvailablePictureSizesAsync();
       if (aliveRef.current && cameraRef.current === camera)
@@ -69,7 +69,7 @@ export function PhotoCamera({
     if (aliveRef.current && cameraRef.current === camera) setReady(true);
   }
   async function shoot() {
-    if (lockedRef.current || !ready || !cameraRef.current) return;
+    if (lockedRef.current || !ready || cameraRef.current === null) return;
     lockedRef.current = true;
     setWorking(true);
     setError(null);
@@ -92,7 +92,7 @@ export function PhotoCamera({
     }
   }
   async function attach() {
-    if (!photo || lockedRef.current) return;
+    if (photo === null || lockedRef.current) return;
     lockedRef.current = true;
     setWorking(true);
     setError(null);
@@ -131,7 +131,7 @@ export function PhotoCamera({
           </Pressable>
         </View>
         <View style={styles.preview}>
-          {photo ? (
+          {photo !== null ? (
             <Image
               source={{ uri: photo.uri }}
               style={StyleSheet.absoluteFill}
@@ -156,13 +156,13 @@ export function PhotoCamera({
             )
           )}
         </View>
-        {error && (
+        {error !== null && (
           <Text accessibilityRole="alert" style={styles.error}>
             {error}
           </Text>
         )}
         <View style={styles.actions}>
-          {photo ? (
+          {photo !== null ? (
             <>
               <Pressable
                 accessibilityRole="button"

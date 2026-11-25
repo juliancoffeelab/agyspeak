@@ -48,7 +48,7 @@ export function PhotoViewer({
             <X size={24} color="white" />
           </Pressable>
         </View>
-        {photo.data ? (
+        {photo.data !== undefined ? (
           <ZoomablePhoto photo={photo.data} onClose={onClose} />
         ) : (
           <View style={styles.center}>
@@ -154,8 +154,8 @@ class PhotoGestures {
       this.pan.setValue({ x: next.x, y: next.y });
     };
     const begin = (event: GestureResponderEvent) => {
-      const touch = event.nativeEvent.touches[0];
-      if (touch)
+      const touch = event.nativeEvent.touches.at(0);
+      if (touch !== undefined)
         this.origin = {
           x: touch.pageX - touch.locationX,
           y: touch.pageY - touch.locationY,

@@ -136,7 +136,7 @@ export function ChatEntry({ status }: { status: ReactNode }) {
           <AboveDock>
             <View style={styles.status}>{status}</View>
           </AboveDock>
-        ) : failure ? (
+        ) : failure !== null ? (
           <AboveDock>
             <OpenFailure
               error={failure.error}

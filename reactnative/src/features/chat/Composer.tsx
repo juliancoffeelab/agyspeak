@@ -63,7 +63,7 @@ function Composer({
   const pending = useOpenChat((view) => refusal(view.chat, "stop") === null);
   // The chat as the send is checked against; checks are read again when it
   // changes.
-  const chat = useOpenChat((view) => view.chat);
+  useOpenChat((view) => view.chat);
   const connected = useStore(
     connection.state,
     (state) => state.status === "ready" && state.connected,
@@ -77,7 +77,7 @@ function Composer({
     <DraftComposer
       key={draft.key}
       draft={draft}
-      sendIssue={(message) => (chat ? commands.sendIssue(message) : null)}
+      sendIssue={(message) => commands.sendIssue(message)}
       onOpenPhoto={onOpenPhoto}
       audioIssue={audioIssue}
       imageIssue={imageIssue}
@@ -88,7 +88,7 @@ function Composer({
       onSendText={() => commands.send().then(sent)}
       onStopReply={() => {
         const refused = commands.command({ kind: "stop" });
-        if (refused) showToast({ kind: "note", text: refused });
+        if (refused !== null) showToast({ kind: "note", text: refused });
       }}
       onStageRecording={(audio) => commands.stageRecording(audio)}
       onSendRecording={() => commands.sendRecording().then(sent)}
@@ -261,7 +261,7 @@ function DraftComposer({
     if (aliveRef.current && !draft.suspended) await onSendRecording();
   }
   async function send() {
-    if (saved) await sendRecording();
+    if (saved !== null) await sendRecording();
     else if (hasAudio) {
       if (await recording.send()) await sendRecording();
     } else {
@@ -306,7 +306,7 @@ function DraftComposer({
   async function chooseAttachment(source: "camera" | "photos" | "audio") {
     setMenuOpen(false);
     const issue = source === "audio" ? audioIssue : imageIssue;
-    if (issue) {
+    if (issue !== null) {
       explain(issue);
       return;
     }
@@ -405,7 +405,7 @@ function DraftComposer({
           }
           disabled={blocked || pending}
           onPress={() => {
-            if (saved)
+            if (saved !== null)
               void run(async () => {
                 edited(
                   await draft.removeRecording(),
@@ -430,13 +430,15 @@ function DraftComposer({
           <View style={styles.recording}>
             <View style={styles.wave}>
               <LiveAudioWaveform
-                levels={saved ? (saved.levels ?? []) : capture.levels}
+                levels={saved !== null ? (saved.levels ?? []) : capture.levels}
                 color={colors.text}
               />
             </View>
             <Text style={[styles.timer, { color: colors.muted }]}>
               {audioTime(
-                saved ? (saved.durationMillis ?? 0) : capture.durationMillis,
+                saved !== null
+                  ? (saved.durationMillis ?? 0)
+                  : capture.durationMillis,
               )}
             </Text>
           </View>
@@ -481,7 +483,7 @@ function DraftComposer({
           accessibilityHint={primaryIssue ?? undefined}
           onPress={() => {
             if (pending) onStopReply();
-            else if (primaryIssue) explain(primaryIssue);
+            else if (primaryIssue !== null) explain(primaryIssue);
             else if (canSend) void run(send, "Couldn’t send the message.");
             else {
               Keyboard.dismiss();
@@ -492,7 +494,11 @@ function DraftComposer({
             styles.primary,
             {
               opacity:
-                primaryBlocked || primaryIssue ? 0.35 : pressed ? 0.6 : 1,
+                primaryBlocked || primaryIssue !== null
+                  ? 0.35
+                  : pressed
+                    ? 0.6
+                    : 1,
             },
           ]}
         >
