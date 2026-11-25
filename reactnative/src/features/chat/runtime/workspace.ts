@@ -265,11 +265,17 @@ export class ChatWorkspace {
   }
 
   // Why the open chat wouldn't take a message of `text` and `photos`, or a
-  // recording of `durationMillis`, now: the send stepped and set aside.
+  // recording of `encodedLength` and `durationMillis`, null when unknown,
+  // now: the send stepped and set aside.
   sendIssue(
     message:
       | { kind: "text"; text: string; photos: readonly PhotoAttachment[] }
-      | { kind: "recording"; durationMillis: number; format: string },
+      | {
+          kind: "recording";
+          format: string;
+          encodedLength: number;
+          durationMillis: number | null;
+        },
   ): string | null {
     const { chat } = this.openRuntime;
     const command: Command =
@@ -284,7 +290,7 @@ export class ChatWorkspace {
             audio: {
               key: "",
               format: message.format,
-              encodedLength: 0,
+              encodedLength: message.encodedLength,
               durationMillis: message.durationMillis,
               levels: null,
             },
@@ -362,10 +368,12 @@ export class ChatWorkspace {
       this.reject(valid.error.message);
       return false;
     }
+    const durationMillis = audio.durationMillis ?? null;
     const issue = this.sendIssue({
       kind: "recording",
-      durationMillis: audio.durationMillis ?? 0,
       format: audio.format,
+      encodedLength: 0,
+      durationMillis,
     });
     if (issue !== null) {
       this.reject(issue);
@@ -375,7 +383,7 @@ export class ChatWorkspace {
     const staged = await captureAsync([Error], () =>
       this.options.store.stageRecording(draft.chatId, audio.data, {
         format: audio.format,
-        durationMillis: audio.durationMillis ?? null,
+        durationMillis,
         levels:
           audio.levels !== undefined ? summarizeLevels(audio.levels) : null,
       }),
@@ -398,12 +406,6 @@ export class ChatWorkspace {
     if (this.disposed) return REFUSED;
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
     const runtime = this.openRuntime;
-    const issue = this.sendIssue({
-      kind: "recording",
-      durationMillis: audio.durationMillis ?? 0,
-      format: audio.format,
-    });
-    if (issue !== null) return this.reject(issue);
     const refused = runtime.dispatch({ kind: "send-recording", audio });
     return refused !== null
       ? this.reject(refused)
