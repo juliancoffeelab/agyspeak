@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import { RuleTester } from "eslint";
 import tseslint from "typescript-eslint";
 import {
-  resultDiscardRule,
+  resultDisableRule,
   unusedResultRule,
 } from "../../../eslint-rules/unused-result.mjs";
 
@@ -39,14 +39,20 @@ const DECLARED = `
   declare function response(): { ok: boolean; status: number };
   declare function run(fn: () => void): void;
   declare function take(fn: () => Result<number, Error>): void;
+  declare function keep(result: Result<number, Error>): void;
+  declare function keepAny(result: Stored | Result<number, Error> | null): void;
+  declare function discard<T, E, W extends string>(result: Result<T, E>, why: W): void;
+  declare function ignore(value: unknown): void;
+  declare function ignoreAny(value: any): void;
+  declare function ignoreGeneric<T>(value: T): void;
   declare const items: number[];
   declare const object: { save(): Result<number, Error> } | undefined;
 `;
 const valid = (code) => ({ code: DECLARED + code, filename: "file.ts" });
-const invalid = (code, count = 1) => ({
+const invalid = (code, count = 1, messageId = "unused") => ({
   code: DECLARED + code,
   filename: "file.ts",
-  errors: Array.from({ length: count }, () => ({ messageId: "unused" })),
+  errors: Array.from({ length: count }, () => ({ messageId })),
 });
 
 TESTER.run("unused-result", unusedResultRule, {
@@ -54,7 +60,12 @@ TESTER.run("unused-result", unusedResultRule, {
     // Assigned, returned, passed on, awaited into one of those, branched on.
     valid("const saved = save();"),
     valid("function f() { return save(); }"),
-    valid("console.log(save());"),
+    // Passed where a result is taken, or dropped saying why.
+    valid("keep(save()); keepAny(maybe());"),
+    valid('discard(save(), "Nothing waits for it.");'),
+    valid('async function f() { discard(await store(), "Nothing waits."); }'),
+    // A generic parameter takes it as it is: review's to see.
+    valid("ignoreGeneric(save());"),
     valid("async function f() { const saved = await store(); return saved; }"),
     valid("async function f() { return (await store()).ok; }"),
     valid("if (save().ok) plain();"),
@@ -91,6 +102,13 @@ TESTER.run("unused-result", unusedResultRule, {
     invalid("items.forEach(() => save());"),
     invalid("run(function () { return save(); });"),
     invalid("run(async () => { await store(); });"),
+    // Passed where no result is taken.
+    invalid(
+      "console.log(save()); ignore(save()); ignoreAny(save());",
+      3,
+      "passed",
+    ),
+    invalid("async function f() { ignore(await store()); }", 1, "passed"),
   ],
 });
 
@@ -99,34 +117,22 @@ const DIRECTIVES = new RuleTester({
   languageOptions: { parser: tseslint.parser, sourceType: "module" },
   plugins: { local: { rules: { "unused-result": unusedResultRule } } },
 });
-const DISCARD = "declare function save(): void;\n";
-DIRECTIVES.run("result-discard", resultDiscardRule, {
+const SAVE = "declare function save(): void;\n";
+const directive = (comment) => ({
+  code: `${SAVE}${comment}\nsave();`,
+  filename: "file.ts",
+});
+DIRECTIVES.run("unused-result-disable", resultDisableRule, {
   valid: [
-    {
-      code: `${DISCARD}// eslint-disable-next-line local/unused-result -- The app is closing.\nsave();`,
-      filename: "file.ts",
-    },
     // Directives for other rules are another rule's business.
-    {
-      code: `${DISCARD}// eslint-disable-next-line no-console\nsave();`,
-      filename: "file.ts",
-    },
+    directive("// eslint-disable-next-line no-console"),
   ],
   invalid: [
-    {
-      code: `${DISCARD}// eslint-disable-next-line local/unused-result\nsave();`,
-      filename: "file.ts",
-      errors: [{ messageId: "why" }],
-    },
-    {
-      code: `${DISCARD}/* eslint-disable local/unused-result -- All of it. */\nsave();`,
-      filename: "file.ts",
-      errors: [{ messageId: "span" }],
-    },
-    {
-      code: `${DISCARD}save(); // eslint-disable-line no-console, local/unused-result -- Why.`,
-      filename: "file.ts",
-      errors: [{ messageId: "span" }],
-    },
-  ],
+    "// eslint-disable-next-line local/unused-result -- The app is closing.",
+    "/* eslint-disable local/unused-result */",
+    "// eslint-disable-line no-console, local/unused-result -- Why.",
+  ].map((comment) => ({
+    ...directive(comment),
+    errors: [{ messageId: "disabled" }],
+  })),
 });

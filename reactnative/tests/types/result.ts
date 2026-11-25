@@ -7,6 +7,7 @@ import {
   captureAsync,
   catching,
   catchingAsync,
+  discard,
   err,
   ok,
   orPanic,
@@ -94,4 +95,22 @@ export function thrownValues(cause: unknown) {
   });
   same<typeof caught, Result<number, Error>>(true);
   void caught;
+}
+
+export function discarding(
+  result: Result<number, Error>,
+  pending: Promise<Result<number, Error>>,
+  reason: string,
+) {
+  // A result is dropped with a reason written at the site.
+  discard(result, "Nothing is left to show it to.");
+  // @ts-expect-error: the reason is never empty.
+  discard(result, "");
+  // @ts-expect-error: nor a string from elsewhere.
+  discard(result, reason);
+  // @ts-expect-error: nor left out.
+  discard(result);
+  // @ts-expect-error: a promise is awaited first, or dropped in its handler.
+  discard(pending, "Not waited for.");
+  void pending.then((settled) => discard(settled, "Not waited for."));
 }

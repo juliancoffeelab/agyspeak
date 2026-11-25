@@ -13,7 +13,7 @@ import tseslint from "typescript-eslint";
 import { constantCaseRule } from "./eslint-rules/constant-case.mjs";
 import { migrationBoundaryRule } from "./eslint-rules/migration-boundary.mjs";
 import {
-  resultDiscardRule,
+  resultDisableRule,
   unusedResultRule,
 } from "./eslint-rules/unused-result.mjs";
 
@@ -226,7 +226,7 @@ export default defineConfig([
           "constant-case": constantCaseRule,
           "migration-boundary": migrationBoundaryRule,
           "unused-result": unusedResultRule,
-          "result-discard": resultDiscardRule,
+          "unused-result-disable": resultDisableRule,
         },
       },
     },
@@ -245,7 +245,7 @@ export default defineConfig([
     files: ["src/**/*.{ts,tsx}"],
     rules: {
       "local/unused-result": "error",
-      "local/result-discard": "error",
+      "local/unused-result-disable": "error",
     },
   },
   {
