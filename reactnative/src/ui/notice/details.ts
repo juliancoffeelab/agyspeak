@@ -26,11 +26,11 @@ export function failureDetails(behind: Behind): string {
     const tag =
       typeof code === "string" || typeof code === "number" ? ` [${code}]` : "";
     const heading = `${current.name}${tag}: ${current.message}`;
-    const frames = current.stack
-      ?.split("\n")
+    const frames = (current.stack ?? "")
+      .split("\n")
       .filter((line) => /^\s+at\s/.test(line))
       .join("\n");
-    parts.push(prefix + heading + (frames ? `\n${frames}` : ""));
+    parts.push(prefix + heading + (frames !== "" ? `\n${frames}` : ""));
     if (current.cause === undefined) break;
     current = current.cause;
   }

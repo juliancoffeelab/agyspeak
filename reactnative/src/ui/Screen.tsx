@@ -77,7 +77,7 @@ const LayerContext = createContext<Layer | null>(null);
 
 function useLayer() {
   const layer = use(LayerContext);
-  if (!layer) throw new Error("Rendered outside a Screen.");
+  if (layer === null) throw new Error("Rendered outside a Screen.");
   return layer;
 }
 

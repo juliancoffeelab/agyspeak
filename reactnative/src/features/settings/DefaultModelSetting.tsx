@@ -20,9 +20,10 @@ export function DefaultModelSetting({
   const [choosing, setChoosing] = useState(false);
   const selected = catalog.models.find((item) => item.id === model);
   // Empty until the catalogue is read, and for a model it doesn't list.
-  const summary = selected
-    ? `${selected.name}${selected.image ? " · Photos" : ""}${selected.audio ? " · Audio" : ""}`
-    : "";
+  const summary =
+    selected !== undefined
+      ? `${selected.name}${selected.image ? " · Photos" : ""}${selected.audio ? " · Audio" : ""}`
+      : "";
   return (
     <View style={styles.section}>
       <Text style={[styles.label, { color: colors.text }]}>Default model</Text>
@@ -38,7 +39,7 @@ export function DefaultModelSetting({
       <Text numberOfLines={1} style={[styles.hint, { color: colors.muted }]}>
         {summary}
       </Text>
-      {!selected && catalog.failure !== null && (
+      {selected === undefined && catalog.failure !== null && (
         <Failure
           message={catalog.failure.message}
           behind={{ kind: "thrown", cause: catalog.failure.cause }}

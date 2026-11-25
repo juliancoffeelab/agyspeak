@@ -27,7 +27,7 @@ export function KeyScanner({
           closeLabel="Close key scanner"
           onClose={onClose}
         />
-        {permission?.granted ? (
+        {permission?.granted === true ? (
           <CameraView
             style={styles.screen}
             facing="back"
@@ -60,7 +60,7 @@ export function KeyScanner({
           </View>
         )}
         <Text
-          accessibilityRole={error ? "alert" : "text"}
+          accessibilityRole={error !== null ? "alert" : "text"}
           style={[styles.hint, { color: colors.muted }]}
         >
           {error ?? "Point the camera at the key QR. It stays on this device."}

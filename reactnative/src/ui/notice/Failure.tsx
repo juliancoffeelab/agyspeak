@@ -161,7 +161,10 @@ function Button({
       onPress={onPress}
       style={({ pressed }) => [
         styles.action,
-        { backgroundColor: expanded || pressed ? colors.bubble : undefined },
+        {
+          backgroundColor:
+            expanded === true || pressed ? colors.bubble : undefined,
+        },
       ]}
     >
       <Shown size={20} color={colors.text} />

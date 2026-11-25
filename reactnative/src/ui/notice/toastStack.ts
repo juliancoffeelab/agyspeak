@@ -20,7 +20,7 @@ export function raise(
     const same = stack.find(
       (shown) => shown.toast.kind === "note" && shown.toast.text === toast.text,
     );
-    if (same)
+    if (same !== undefined)
       return stack.map((shown) =>
         shown === same ? { ...shown, raised: shown.raised + 1 } : shown,
       );
@@ -28,7 +28,9 @@ export function raise(
   const raised = [{ id, raised: 0, toast }, ...stack];
   if (raised.length <= MAX_SHOWN) return raised;
   const oldestNote = stack.findLast((shown) => shown.toast.kind === "note");
-  return oldestNote ? raised.filter((shown) => shown !== oldestNote) : raised;
+  return oldestNote !== undefined
+    ? raised.filter((shown) => shown !== oldestNote)
+    : raised;
 }
 
 export function close(stack: readonly Shown[], id: number): readonly Shown[] {
