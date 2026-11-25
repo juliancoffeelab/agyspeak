@@ -27,7 +27,7 @@ import { asError, InvariantError } from "./invariant.ts";
  * `mapErr` changes the error, as when a boundary says which operation
  * failed. `orThrow` gives the value or throws an error that is an `Error`;
  * `orPanic` gives the value or throws `InvariantError`, for a failure that
- * would be a bug.
+ * would be a bug. `discard` drops one on purpose, saying why.
  *
  * # Implementation details
  * Payloads are kept by reference, without copying or freezing. A caught
@@ -234,4 +234,30 @@ export function orThrow<T, E extends Error>(result: Result<T, E>): T {
 export function orPanic<T, E>(result: Result<T, E>, why: string): T {
   if (!result.ok) throw new InvariantError(why, { cause: result.error });
   return result.value;
+}
+
+// A reason written at the site: a string literal, and not "".
+type Why<W extends string> = string extends W
+  ? never
+  : W extends ""
+    ? never
+    : W;
+
+/**
+ * Drops `result` on purpose, failure included: for one nobody can act on.
+ * `why` says why, for the reader; the type takes only a literal, and not an
+ * empty one. A promise isn't taken: await it first, or drop it in its
+ * handler, `void promise.then((result) => discard(result, "…"))`, so a
+ * rejection isn't dropped with it.
+ *
+ * @example
+ * discard(ok(1), "Nothing is left to show it to.") // => undefined
+ * discard(err("unreadable"), "The app is closing.") // => undefined
+ */
+export function discard<T, E, W extends string>(
+  result: Result<T, E>,
+  why: W & Why<W>,
+): void {
+  void result;
+  void why;
 }

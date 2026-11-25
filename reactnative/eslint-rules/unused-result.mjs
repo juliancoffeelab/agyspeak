@@ -6,13 +6,19 @@ import ts from "typescript";
 // `Promise.all` gives) must be used: assigned, returned, passed on, awaited
 // into one of those, or branched on.
 //
-// It is reported where its value is dropped:
+// It is reported where its value is dropped, or passed where it isn't
+// taken as one:
 // - as a statement, `await`ed or not, under `void` or not, including in a
 //   branch of `a ? b() : c()` or `a && b()` used as a statement;
 // - as what a function gives back where its caller takes nothing back: the
 //   body of an arrow, or a `return` in a function expression, when the
 //   function has no return type of its own and is passed where a function
-//   returning `void` is expected (an `onPress`, a `forEach`).
+//   returning `void` is expected (an `onPress`, a `forEach`);
+// - as an argument whose parameter takes no result, such as an `unknown`
+//   one: so a home-made `ignore(result)` isn't a way to drop it. One that
+//   takes a result, `orThrow`, `mapErr` or `discard`, which drops it saying
+//   why, uses it. A generic parameter takes what it is given, so an
+//   `ignore<T>(value: T)` isn't caught: review's to see.
 //
 // `.then(handler)` passes the result to the handler, so it counts as used;
 // the promise `.then` gives is then checked as any other value. A result is
@@ -58,6 +64,14 @@ function holdsResults(checker, type) {
   if (checker.isArrayType(awaited))
     return holdsResults(checker, checker.getTypeArguments(awaited)[0]);
   return false;
+}
+
+// Whether a parameter of `type` takes results: any member of it holds them,
+// as in `SetStateAction<Result<…>>`.
+function takesResults(checker, type) {
+  return (type.isUnion() ? type.types : [type]).some((member) =>
+    holdsResults(checker, member),
+  );
 }
 
 // What is dropped when `node` is: the calls whose values are lost with it.
@@ -118,6 +132,8 @@ export const unusedResultRule = {
     messages: {
       unused:
         "This call gives a Result, which is dropped here, and with it any failure. Handle it: branch on `.ok`, return it, or pass it on.",
+      passed:
+        "This Result is passed where no Result is taken, which drops it, and with it any failure. Handle it, or drop it saying why with `discard`.",
     },
   },
   create(context) {
@@ -127,10 +143,7 @@ export const unusedResultRule = {
     const checker = services.program.getTypeChecker();
     const report = (expression) => {
       for (const call of droppedCalls(expression)) {
-        const type = checker.getTypeAtLocation(
-          services.esTreeNodeToTSNodeMap.get(call),
-        );
-        if (holdsResults(checker, type))
+        if (holdsResults(checker, typeOf(call)))
           context.report({ node: call, messageId: "unused" });
       }
     };
@@ -138,7 +151,22 @@ export const unusedResultRule = {
     const functions = [];
     const enter = (fn) => functions.push(fn);
     const leave = () => functions.pop();
+    const typeOf = (node) =>
+      checker.getTypeAtLocation(services.esTreeNodeToTSNodeMap.get(node));
+    const checkArguments = (call) => {
+      for (const argument of call.arguments) {
+        if (argument.type === "SpreadElement") continue;
+        if (!holdsResults(checker, typeOf(argument))) continue;
+        const parameter = checker.getContextualType(
+          services.esTreeNodeToTSNodeMap.get(argument),
+        );
+        if (parameter === undefined || !takesResults(checker, parameter))
+          context.report({ node: argument, messageId: "passed" });
+      }
+    };
     return {
+      CallExpression: checkArguments,
+      NewExpression: checkArguments,
       ExpressionStatement(statement) {
         report(statement.expression);
       },
@@ -166,24 +194,20 @@ export const unusedResultRule = {
   },
 };
 
-// A result may be dropped on purpose only where that is seen and said: a
-// `// eslint-disable-next-line local/unused-result -- why` on the line
-// before. A separate rule, since a rule's own reports are silenced by the
-// directive that disables it; this one reports a directive for
-// `local/unused-result` that spans more than the next line or says no why.
-const DIRECTIVE = /^\s*eslint-disable(-next-line|-line)?\s+([^]*)$/;
+// `local/unused-result` is never disabled: a Result is dropped on purpose
+// with `discard`, which says why. A separate rule, since a rule's own reports
+// are silenced by the directive that disables it. A directive naming no rule
+// silences this one too.
+const DIRECTIVE = /^\s*eslint-disable(?:-next-line|-line)?\s+([^]*)$/;
 
-export const resultDiscardRule = {
+export const resultDisableRule = {
   meta: {
     type: "problem",
-    docs: {
-      description:
-        "Drop a Result on purpose only for one line, saying why at the site.",
-    },
+    docs: { description: "Never disable `local/unused-result`." },
     schema: [],
     messages: {
-      span: "A Result is dropped on purpose one line at a time: use `eslint-disable-next-line local/unused-result -- why`.",
-      why: "Say why this Result may be dropped: `-- why` after the rule name.",
+      disabled:
+        "`local/unused-result` isn't disabled: drop the Result saying why with `discard`.",
     },
   },
   create(context) {
@@ -191,16 +215,14 @@ export const resultDiscardRule = {
       Program() {
         for (const comment of context.sourceCode.getAllComments()) {
           const directive = DIRECTIVE.exec(comment.value);
-          if (!directive) continue;
-          const [rules, ...why] = directive[2].split(/\s--\s/);
-          const named = rules
-            .split(",")
-            .some((rule) => rule.trim() === "local/unused-result");
-          if (!named) continue;
-          if (directive[1] !== "-next-line")
-            context.report({ loc: comment.loc, messageId: "span" });
-          else if (why.join("").trim() === "")
-            context.report({ loc: comment.loc, messageId: "why" });
+          if (directive === null) continue;
+          const [rules] = directive[1].split(/\s--\s/);
+          if (
+            rules
+              .split(",")
+              .some((rule) => rule.trim() === "local/unused-result")
+          )
+            context.report({ loc: comment.loc, messageId: "disabled" });
         }
       },
     };
