@@ -372,7 +372,7 @@ export class ChatWorkspace {
     const issue = this.sendIssue({
       kind: "recording",
       format: audio.format,
-      encodedLength: 0,
+      encodedLength: audio.data.length,
       durationMillis,
     });
     if (issue !== null) {

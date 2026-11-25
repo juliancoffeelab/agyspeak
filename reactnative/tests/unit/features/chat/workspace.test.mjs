@@ -18,6 +18,12 @@ import {
   testExports as machineTests,
 } from "../../../../src/features/chat/runtime/machine.ts";
 import { completeReply } from "../../../../src/providers/openrouter/transport.ts";
+import {
+  CONTEXT_FLOOR,
+  RECORDING_TOO_LONG,
+  chatBudget,
+  messageEstimate,
+} from "../../../../src/features/chat/runtime/compaction.ts";
 
 const { MODEL_IN_USE, NOTHING_RUNNING } = machineTests;
 
@@ -366,6 +372,30 @@ test("a recording and its levels are sent and survive a failure and its retry", 
       },
     );
     assert.deepEqual(shape(log).at(-1), ["reply", "complete", "Hej!"]);
+  } finally {
+    await workspace.dispose();
+    sqlite.close();
+  }
+});
+
+test("a file too long for the model, its length unknown, is refused before it is saved", async () => {
+  // Its size is what its length is taken from: a little over the share.
+  const { message } = chatBudget(CONTEXT_FLOOR);
+  let data = "AAAA";
+  while (messageEstimate({ text: "", audio: { data } }) <= message)
+    data += data;
+  const { sqlite, requests, told, workspace } = await setup();
+  try {
+    assert.equal(
+      await sendAudio(workspace, { data, format: "mp3" }),
+      "refused",
+    );
+    assert.deepEqual(told, [
+      { kind: "notice", title: "Couldn’t send", reason: RECORDING_TOO_LONG },
+    ]);
+    assert.equal(workspace.state.getState().draft.getRecording(), null);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n, 0);
+    assert.equal(requests.length, 0);
   } finally {
     await workspace.dispose();
     sqlite.close();
