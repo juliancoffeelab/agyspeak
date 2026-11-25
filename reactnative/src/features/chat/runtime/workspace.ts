@@ -16,7 +16,7 @@ import {
   type ModelFacts,
   type PhotoRef,
 } from "./log.ts";
-import { openChat, refusal, step, type Command } from "./machine.ts";
+import { openChat, refusal, step, type Chat, type Command } from "./machine.ts";
 import { PersistentDraft, type DraftMessage } from "./PersistentDraft.ts";
 import { REFUSED, type SendOutcome, type TurnResult } from "./draft.ts";
 import type {
@@ -264,10 +264,12 @@ export class ChatWorkspace {
     return refusal(this.openRuntime.chat, kind);
   }
 
-  // Why the open chat wouldn't take a message of `text` and `photos`, or a
+  // Why `chat` wouldn't take a message of `text` and `photos`, or a
   // recording of `encodedLength` and `durationMillis`, null when unknown,
-  // now: the send stepped and set aside.
+  // now: the send stepped and set aside. The chat is the caller's, so a
+  // view checks against the one it shows.
   sendIssue(
+    chat: Chat,
     message:
       | { kind: "text"; text: string; photos: readonly PhotoAttachment[] }
       | {
@@ -277,7 +279,6 @@ export class ChatWorkspace {
           durationMillis: number | null;
         },
   ): string | null {
-    const { chat } = this.openRuntime;
     const command: Command =
       message.kind === "text"
         ? {
@@ -340,7 +341,8 @@ export class ChatWorkspace {
     const runtime = this.openRuntime;
     const { text, photos } = message;
     const issue =
-      photosIssue(photos) ?? this.sendIssue({ kind: "text", text, photos });
+      photosIssue(photos) ??
+      this.sendIssue(runtime.chat, { kind: "text", text, photos });
     if (issue !== null) return this.reject(issue);
     runtime.addThumbnails(
       Object.fromEntries(photos.map((photo) => [photo.key, photo.thumbnail])),
@@ -369,7 +371,7 @@ export class ChatWorkspace {
       return false;
     }
     const durationMillis = audio.durationMillis ?? null;
-    const issue = this.sendIssue({
+    const issue = this.sendIssue(this.openRuntime.chat, {
       kind: "recording",
       format: audio.format,
       encodedLength: audio.data.length,
