@@ -47,7 +47,9 @@ export function CompactionMarker({ mark }: { mark: CompactionMark }) {
     return (
       <View style={styles.failure}>
         <Failure message={mark.message} behind={mark.behind}>
-          {mark.onCompact && <Failure.Retry onPress={mark.onCompact} />}
+          {mark.onCompact !== null && (
+            <Failure.Retry onPress={mark.onCompact} />
+          )}
         </Failure>
       </View>
     );

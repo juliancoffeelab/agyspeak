@@ -101,6 +101,21 @@ export default defineConfig([
         { assertionStyle: "never" },
       ],
       "@typescript-eslint/no-non-null-assertion": "error",
+      // A condition says what it tests: `x !== null`, not that `x` is
+      // truthy. Strings and numbers that can't be missing may still be
+      // tested as they are.
+      "@typescript-eslint/strict-boolean-expressions": [
+        "error",
+        {
+          allowNullableBoolean: false,
+          allowNullableString: false,
+          allowNullableNumber: false,
+          allowNullableObject: false,
+          allowNullableEnum: false,
+          allowAny: false,
+          allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing: false,
+        },
+      ],
       "@eslint-react/no-leaked-conditional-rendering": "error",
       "@react-native/platform-colors": "error",
       "@react-native/no-deep-imports": "error",

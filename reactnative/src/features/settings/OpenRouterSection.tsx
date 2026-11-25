@@ -93,7 +93,7 @@ function KeyEditor({
     keyError ??
     (spending.state === "invalid"
       ? "Invalid saved key"
-      : spending.error
+      : spending.error !== null
         ? "Spending refresh failed"
         : "");
 
@@ -175,10 +175,12 @@ function KeyEditor({
             numberOfLines={1}
             style={[styles.hint, { color: colors.muted }]}
           >
-            {spending.usage?.accountBalance ? "Remaining" : "Key remaining"}
+            {spending.usage?.accountBalance === true
+              ? "Remaining"
+              : "Key remaining"}
           </Text>
           <Text style={[styles.amount, { color: colors.text }]}>
-            {spending.usage
+            {spending.usage !== null
               ? spending.usage.remaining === null
                 ? "No cap"
                 : dollars(spending.usage.remaining)
@@ -188,13 +190,13 @@ function KeyEditor({
         <View style={styles.metric}>
           <Text style={[styles.hint, { color: colors.muted }]}>Today</Text>
           <Text style={[styles.amount, { color: colors.text }]}>
-            {spending.usage ? dollars(spending.usage.daily) : "—"}
+            {spending.usage !== null ? dollars(spending.usage.daily) : "—"}
           </Text>
         </View>
         <View style={styles.metric}>
           <Text style={[styles.hint, { color: colors.muted }]}>This month</Text>
           <Text style={[styles.amount, { color: colors.text }]}>
-            {spending.usage ? dollars(spending.usage.monthly) : "—"}
+            {spending.usage !== null ? dollars(spending.usage.monthly) : "—"}
           </Text>
         </View>
       </View>
@@ -267,7 +269,7 @@ function KeyEditor({
         </Pressable>
       </View>
       {/* Below the field, so that showing it moves nothing being typed in. */}
-      {spending.failure && (
+      {spending.failure !== null && (
         <Failure
           message={spending.error ?? "Couldn’t load spending."}
           behind={{ kind: "thrown", cause: spending.failure }}

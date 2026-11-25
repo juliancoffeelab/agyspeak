@@ -24,7 +24,8 @@ export function orderedDatabase(db: Connection): OrderedDatabase {
   let closing: Promise<void> | null = null;
   return {
     run(operation) {
-      if (closing) return Promise.reject(new Error("Storage is closed."));
+      if (closing !== null)
+        return Promise.reject(new Error("Storage is closed."));
       const result = tail.then(() => operation(db));
       tail = result.catch(() => undefined);
       return result;

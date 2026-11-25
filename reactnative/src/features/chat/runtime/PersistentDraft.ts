@@ -184,7 +184,7 @@ export class PersistentDraft {
   // An edit the draft doesn't take now changes nothing.
   async addPhotos(photos: PhotoInput[]): Promise<Edited> {
     const refused = this.refusal();
-    if (refused) return refused;
+    if (refused !== null) return refused;
     const added = await this.storedEdit("add-photos", () =>
       this.photoStorage.add(photos),
     );
@@ -194,7 +194,7 @@ export class PersistentDraft {
   }
   async removePhoto(key: string): Promise<Edited> {
     const refused = this.refusal();
-    if (refused) return refused;
+    if (refused !== null) return refused;
     const removed = await this.storedEdit("remove-photo", () =>
       this.photoStorage.remove(key),
     );
@@ -217,7 +217,7 @@ export class PersistentDraft {
   }
   async removeRecording(): Promise<Edited> {
     const refused = this.refusal();
-    if (refused) return refused;
+    if (refused !== null) return refused;
     const removed = await this.storedEdit("remove-recording", () =>
       this.recordingStorage.remove(),
     );

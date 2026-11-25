@@ -315,9 +315,13 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
     if (!continuable(log)) return NOT_CUT_OFF;
     const plan = compactionPlan(log, chat.model, { kind: "continue" });
     if (plan === null) return NO_ROOM;
-    if (plan.blocked) return plan.blocked.reason;
+    if (plan.blocked !== null) return plan.blocked.reason;
   }
-  if (kind === "compact" && phase.kind === "compaction-failed" && phase.blocked)
+  if (
+    kind === "compact" &&
+    phase.kind === "compaction-failed" &&
+    phase.blocked !== null
+  )
     return phase.blocked.reason;
   return null;
 }
@@ -325,7 +329,7 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
 // A chat opened from a saved log, which must be one this code works with.
 export function openChat(log: Log, model: ModelFacts, now: number): Chat {
   const issue = logIssue(log);
-  if (issue) throw new Error(`This chat can’t be opened: ${issue}`);
+  if (issue !== null) throw new Error(`This chat can’t be opened: ${issue}`);
   return {
     log,
     store: log,
@@ -533,7 +537,7 @@ function compaction(chat: Chat, plan: Plan, at: number) {
 function afterReply(chat: Chat, log: Log): Outcome {
   const plan = compactionPlan(log, chat.model, { kind: "reply" });
   if (plan === null) return go(chat, log, { kind: "ready" }, []);
-  if (plan.blocked) return go(chat, log, blockedBy(plan.blocked), []);
+  if (plan.blocked !== null) return go(chat, log, blockedBy(plan.blocked), []);
   const made = compaction(chat, plan, log.length);
   return go(
     made.chat,
@@ -586,7 +590,9 @@ function ended(
 function uncontinued(log: Log, cut: Cut, ending: Ending): Log {
   return [
     ...log,
-    ...(cut.part ? [{ ...cut.part, status: "stopped" as const, ending }] : []),
+    ...(cut.part !== null
+      ? [{ ...cut.part, status: "stopped" as const, ending }]
+      : []),
     ...cut.passes,
   ];
 }
@@ -596,15 +602,20 @@ function uncontinued(log: Log, cut: Cut, ending: Ending): Log {
 // which is refused rather than recorded when it can't start.
 function beginContinue(chat: Chat, cut: Cut, command: boolean): Outcome {
   const { log } = chat;
-  const view = [...log, ...(cut.part ? [cut.part] : []), ...cut.passes];
+  const view = [
+    ...log,
+    ...(cut.part !== null ? [cut.part] : []),
+    ...cut.passes,
+  ];
   const plan = compactionPlan(view, chat.model, { kind: "continue" });
   if (command && plan === null) return refuse(chat, NO_ROOM);
-  if (command && plan?.blocked) return refuse(chat, plan.blocked.reason);
+  if (command && plan !== null && plan.blocked !== null)
+    return refuse(chat, plan.blocked.reason);
   if (plan === null) {
     const ended = uncontinued(log, cut, "no-room");
     return go(chat, ended, settledPhase(ended), []);
   }
-  if (plan.blocked)
+  if (plan.blocked !== null)
     return go(
       chat,
       uncontinued(log, cut, "no-compaction"),
@@ -786,7 +797,7 @@ function makeRoom(chat: Chat, phase: MakingRoom, own: boolean): Outcome {
       },
       null,
     );
-  if (plan.blocked)
+  if (plan.blocked !== null)
     return compactionFailed(
       chat,
       phase,
@@ -806,7 +817,7 @@ function summaryCompleted(
 ): Outcome {
   const { plan } = phase.compaction;
   const unusable = summaryRefusal(completion, plan);
-  if (unusable)
+  if (unusable !== null)
     return compactionFailed(
       chat,
       phase,
@@ -837,7 +848,7 @@ function summaryCompleted(
       return beginContinue(chat, { ...cut, passes }, false);
     return startReply(
       chat,
-      [...chat.log, ...(cut.part ? [cut.part] : []), ...passes],
+      [...chat.log, ...(cut.part !== null ? [cut.part] : []), ...passes],
       cut.spent,
       cut.continuations,
     );
@@ -847,7 +858,7 @@ function summaryCompleted(
   if (plan.pass === "final") return go(chat, log, settledPhase(log), []);
   const next = compactionPlan(log, chat.model, { kind: "asked" });
   if (next === null) return go(chat, log, settledPhase(log), []);
-  if (next.blocked) return go(chat, log, blockedBy(next.blocked), []);
+  if (next.blocked !== null) return go(chat, log, blockedBy(next.blocked), []);
   const made = compaction(chat, next, log.length);
   return go(made.chat, log, { ...phase, compaction: made.compacting }, [
     made.effect,
@@ -859,7 +870,7 @@ function cancel(chat: Chat, id: number): { chat: Chat; effects: Effect[] } {
   const waiting = chat.saving?.then.some(
     (effect) => effect.kind === "request" && effect.id === id,
   );
-  if (waiting && chat.saving)
+  if (waiting === true && chat.saving !== null)
     return {
       chat: {
         ...chat,
@@ -936,11 +947,11 @@ function admit(
   const facts = chat.model;
   const budget = budgetOf(facts);
   const small = contextRefusal(facts);
-  if (small) return refuse(chat, small.reason);
+  if (small !== null) return refuse(chat, small.reason);
   const incoming = messageEstimate({
     text: message.text,
     photos: message.photos,
-    ...(message.audio
+    ...(message.audio !== null
       ? {
           audio: {
             encodedLength: message.audio.encodedLength,
@@ -952,10 +963,13 @@ function admit(
       : {}),
   });
   if (incoming > budget.message)
-    return refuse(chat, message.audio ? RECORDING_TOO_LONG : MESSAGE_TOO_LONG);
+    return refuse(
+      chat,
+      message.audio !== null ? RECORDING_TOO_LONG : MESSAGE_TOO_LONG,
+    );
   const log = chat.log.slice(0, base);
   const issue = replyMediaRefusal([...log, message], facts);
-  if (issue) return refuse(chat, issue.reason);
+  if (issue !== null) return refuse(chat, issue.reason);
   if (chat.phase.kind === "compacting")
     return go(
       chat,
@@ -980,7 +994,7 @@ function admit(
   }
   const plan = compactionPlan(log, facts, occasion);
   if (plan === null) return refuse(chat, NO_ROOM);
-  if (plan.blocked) return refuse(chat, plan.blocked.reason);
+  if (plan.blocked !== null) return refuse(chat, plan.blocked.reason);
   const made = compaction(chat, plan, base);
   return go(
     made.chat,
@@ -1015,7 +1029,7 @@ function retry(chat: Chat): Outcome {
           previous.instruction !== null
         ? log.slice(0, -1)
         : null;
-  if (continuation) {
+  if (continuation !== null) {
     const prepared = prepareReply(continuation, chat.model, 0);
     if ("issue" in prepared) return refuse(chat, prepared.issue.reason);
     return startReply(chat, continuation, 0, 0);
@@ -1037,14 +1051,14 @@ function compact(chat: Chat): Outcome {
   const plan = askedPlan(chat.log, chat.model);
   if (chat.phase.kind === "compaction-failed") {
     if (plan === null) return go(chat, chat.log, settledPhase(chat.log), []);
-    if (plan.blocked)
+    if (plan.blocked !== null)
       return unchanged({
         ...chat,
         phase: { ...chat.phase, blocked: plan.blocked },
       });
   } else {
     if (plan === null) return refuse(chat, NOTHING_TO_COMPACT);
-    if (plan.blocked) return refuse(chat, plan.blocked.reason);
+    if (plan.blocked !== null) return refuse(chat, plan.blocked.reason);
   }
   const made = compaction(chat, plan, chat.log.length);
   return go(
@@ -1065,7 +1079,7 @@ function withModel(chat: Chat, model: ModelFacts): Outcome {
 
 function command(chat: Chat, event: Command): Outcome {
   const refused = refusal(chat, event.kind);
-  if (refused) return refuse(chat, refused);
+  if (refused !== null) return refuse(chat, refused);
   switch (event.kind) {
     case "send": {
       const text = event.text.trim();
@@ -1221,7 +1235,9 @@ function stepAt(chat: Chat, event: Event): Outcome {
               chat,
               event.elapsedMillis,
               phase.reply.text,
-              event.providerError ? "provider-error" : "request-failed",
+              event.providerError !== null
+                ? "provider-error"
+                : "request-failed",
               event.providerError?.message ?? null,
             ),
           ],

@@ -153,7 +153,7 @@ export function useRecording(
           multiple: false,
         });
         const asset = result.assets?.[0];
-        if (result.canceled || !asset) return null;
+        if (result.canceled || asset === undefined) return null;
         const format = asset.name.split(".").at(-1)?.toLowerCase() ?? "";
         const file = new File(asset.uri);
         if (

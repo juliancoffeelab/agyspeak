@@ -154,7 +154,7 @@ export class ChatWorkspace {
   }
   private get openRuntime() {
     const runtime = this.runtimes.get(this.current.open.getState().id);
-    if (!runtime) throw new Error("The open chat has no runtime.");
+    if (runtime === undefined) throw new Error("The open chat has no runtime.");
     return runtime;
   }
 
@@ -182,7 +182,7 @@ export class ChatWorkspace {
 
   private runtimeFor(conversation: Conversation): ChatRuntime {
     const existing = this.runtimes.get(conversation.id);
-    if (existing) return existing;
+    if (existing !== undefined) return existing;
     const { id, log, selectedModel } = conversation;
     if (log.length === 0) this.chosen.set(id, selectedModel);
     const chat = openChat(
@@ -335,7 +335,7 @@ export class ChatWorkspace {
     const { text, photos } = message;
     const issue =
       photosIssue(photos) ?? this.sendIssue({ kind: "text", text, photos });
-    if (issue) return this.reject(issue);
+    if (issue !== null) return this.reject(issue);
     runtime.addThumbnails(
       Object.fromEntries(photos.map((photo) => [photo.key, photo.thumbnail])),
     );
@@ -344,7 +344,7 @@ export class ChatWorkspace {
       text: text.trim(),
       photos: photos.map(messagePhoto),
     });
-    return refused
+    return refused !== null
       ? this.reject(refused)
       : this.answered(runtime.view.getState().id);
   }
@@ -367,7 +367,7 @@ export class ChatWorkspace {
       durationMillis: audio.durationMillis ?? 0,
       format: audio.format,
     });
-    if (issue) {
+    if (issue !== null) {
       this.reject(issue);
       return false;
     }
@@ -376,7 +376,8 @@ export class ChatWorkspace {
       this.options.store.stageRecording(draft.chatId, audio.data, {
         format: audio.format,
         durationMillis: audio.durationMillis ?? null,
-        levels: audio.levels ? summarizeLevels(audio.levels) : null,
+        levels:
+          audio.levels !== undefined ? summarizeLevels(audio.levels) : null,
       }),
     );
     if (!staged.ok) {
@@ -402,9 +403,9 @@ export class ChatWorkspace {
       durationMillis: audio.durationMillis ?? 0,
       format: audio.format,
     });
-    if (issue) return this.reject(issue);
+    if (issue !== null) return this.reject(issue);
     const refused = runtime.dispatch({ kind: "send-recording", audio });
-    return refused
+    return refused !== null
       ? this.reject(refused)
       : this.answered(runtime.view.getState().id);
   }
@@ -416,7 +417,7 @@ export class ChatWorkspace {
     if (this.disposed || this.current.busy) return this.refuse(BUSY);
     const runtime = this.openRuntime;
     const reason = refusal(runtime.chat, "change-model");
-    if (reason) return this.refuse(reason);
+    if (reason !== null) return this.refuse(reason);
     const chatId = runtime.view.getState().id;
     this.publish({ busy: true });
     try {
@@ -429,7 +430,7 @@ export class ChatWorkspace {
       kind: "change-model",
       model: this.facts(model),
     });
-    return refused ? this.refuse(refused) : true;
+    return refused !== null ? this.refuse(refused) : true;
   }
   private refuse(text: string) {
     this.options.tell({ kind: "note", text });
@@ -477,7 +478,7 @@ export class ChatWorkspace {
     const runtime = this.runtimeFor(workspace.chat);
     // Returning to a kept draft uses its newest edits, not older storage.
     const kept = this.retained.get(workspace.chat.id);
-    if (kept) {
+    if (kept !== undefined) {
       this.retained.delete(workspace.chat.id);
       kept.suspended = false;
     }
@@ -562,7 +563,7 @@ export class ChatWorkspace {
         await runtime?.dispose();
         this.refreshRunning();
         const kept = this.retained.get(id);
-        if (kept) {
+        if (kept !== undefined) {
           kept.close();
           this.retained.delete(id);
         }

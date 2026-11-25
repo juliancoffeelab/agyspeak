@@ -18,7 +18,8 @@ export function SpeechLanguageSetting({
   const colors = useColors();
   const language = useStore(preferences.state, (state) => state.speechLanguage);
   const [choosing, setChoosing] = useState(false);
-  const label = language ? speechLanguageLabel(language) : "Device default";
+  const label =
+    language !== null ? speechLanguageLabel(language) : "Device default";
   return (
     <View style={styles.section}>
       <Text style={[styles.label, { color: colors.text }]}>

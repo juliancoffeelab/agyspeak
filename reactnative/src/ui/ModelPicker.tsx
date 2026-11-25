@@ -140,7 +140,7 @@ export function ModelPicker({
             ) : undefined
           }
         />
-        {unsaved ? (
+        {unsaved !== null ? (
           <View style={styles.failure}>
             <Failure
               message="Couldn’t save this model."
