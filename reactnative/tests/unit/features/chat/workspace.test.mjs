@@ -15,6 +15,7 @@ import {
 import { NOT_CONNECTED } from "../../../../src/features/chat/runtime/chatRuntime.ts";
 import {
   UNSAVED,
+  refusal,
   testExports as machineTests,
 } from "../../../../src/features/chat/runtime/machine.ts";
 import { completeReply } from "../../../../src/providers/openrouter/transport.ts";
@@ -217,7 +218,7 @@ test("without a key nothing is saved or sent; a failed save sends nothing until 
     const sending = say(workspace, "Hello");
     await tick();
     assert.equal(openChat(workspace).phase.kind, "unsaved");
-    assert.equal(workspace.refusal("send"), UNSAVED);
+    assert.equal(refusal(openChat(workspace), "send"), UNSAVED);
     assert.equal(requests.length, 0);
     assert.equal((await readLatest(store)).chats.length, 0);
     sqlite.exec("DROP TRIGGER fail_write");
@@ -330,8 +331,8 @@ test("disposing while the message is written sends no request; it opens failed, 
       reply: replies().reply,
     });
     assert.equal(openChat(again).phase.kind, "failed");
-    assert.equal(again.refusal("retry"), null);
-    assert.equal(again.refusal("discard"), null);
+    assert.equal(refusal(openChat(again), "retry"), null);
+    assert.equal(refusal(openChat(again), "discard"), null);
     await again.dispose();
   } finally {
     sqlite.close();
