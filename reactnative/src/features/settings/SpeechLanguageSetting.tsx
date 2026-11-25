@@ -7,6 +7,7 @@ import { settingsStyles as styles } from "../../ui/settingsStyles";
 import { SpeechLanguagePicker } from "../../ui/SpeechLanguagePicker";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
+import { asError } from "../../utils/invariant";
 
 // The read-aloud language for responses without their own choice.
 export function SpeechLanguageSetting({
@@ -37,12 +38,10 @@ export function SpeechLanguageSetting({
           unsetLabel="Device default"
           onSelect={(code) => {
             preferences.saveSpeechLanguage(code).catch((cause: unknown) => {
-              // Anything else thrown is a bug, and escapes.
-              if (!(cause instanceof Error)) throw cause;
               showToast({
                 kind: "failure",
                 message: "Couldn’t save the read-aloud language.",
-                cause,
+                cause: asError(cause),
               });
             });
           }}

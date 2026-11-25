@@ -43,6 +43,7 @@ import { useChatScope } from "./chatContext";
 import type { Usage } from "../../providers/openrouter/transport";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
+import { asError } from "../../utils/invariant";
 
 // The row under a message: reading it aloud and in which language, copying
 // it, and a menu of what is known about it and what can be done with it.
@@ -143,14 +144,12 @@ export const MessageActions = memo(function MessageActions({
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopiedId(null), 1800);
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
       showToast({
         kind: "failure",
         message: reply
           ? "Couldn’t copy the response."
           : "Couldn’t copy the message.",
-        cause,
+        cause: asError(cause),
       });
     }
   }

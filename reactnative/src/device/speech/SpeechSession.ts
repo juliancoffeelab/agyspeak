@@ -1,4 +1,5 @@
 import type { AudioArbiter } from "../audio.ts";
+import { asError } from "../../utils/invariant.ts";
 import type { SpeechLanguage, SpeechSelection } from "./language";
 
 export type SpeechOutcome = "finished" | "stopped";
@@ -81,10 +82,8 @@ export class SpeechSession {
       await this.silence();
       return true;
     } catch (cause) {
-      // Anything else thrown is a bug, and escapes.
-      if (!(cause instanceof Error)) throw cause;
       if (generation === this.generation)
-        this.port.failed("Couldn’t stop speech. Try again.", cause);
+        this.port.failed("Couldn’t stop speech. Try again.", asError(cause));
       return false;
     }
   }
@@ -109,15 +108,14 @@ export class SpeechSession {
     } catch (cause) {
       if (generation !== this.generation) return;
       finish();
-      if (cause instanceof SpeechUnavailableError)
-        this.port.refused(cause.message);
-      else if (cause instanceof Error)
+      const error = asError(cause);
+      if (error instanceof SpeechUnavailableError)
+        this.port.refused(error.message);
+      else
         this.port.failed(
           "Couldn’t read aloud. Check that a text-to-speech voice is installed on your device.",
-          cause,
+          error,
         );
-      // Anything else thrown is a bug, and escapes.
-      else throw cause;
     }
   }
 }

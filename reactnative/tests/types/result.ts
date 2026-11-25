@@ -13,7 +13,7 @@ import {
   orThrow,
   type Result,
 } from "../../src/utils/result.ts";
-import { invariant, present } from "../../src/utils/invariant.ts";
+import { asError, invariant, present } from "../../src/utils/invariant.ts";
 
 // Checks that `T` and `U` are the same type.
 type Same<T, U> =
@@ -82,4 +82,16 @@ export function invariants(value: string | null, either: number | string) {
   const known = present(value, "Set before it is read.");
   same<typeof known, string>(true);
   void known;
+}
+
+export function thrownValues(cause: unknown) {
+  // Whatever was thrown is shown as an Error.
+  same<ReturnType<typeof asError>, Error>(true);
+  void asError(cause).message;
+  // A catch-all's failure is an Error even for a thrown non-Error.
+  const caught = capture([Error], (): number => {
+    throw cause;
+  });
+  same<typeof caught, Result<number, Error>>(true);
+  void caught;
 }
