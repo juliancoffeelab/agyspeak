@@ -589,9 +589,11 @@ export class ChatWorkspace {
     await this.flushDraft();
     this.current.draft.close();
     // A kept draft that still can't be saved is lost: nothing is left
-    // open to tell.
+    // open to tell, so it is only logged.
     for (const draft of this.retained.values()) {
-      await draft.flush();
+      const flushed = await draft.flush();
+      if (!flushed.ok)
+        console.error("Couldn’t save a kept draft.", flushed.error.cause);
       draft.close();
     }
     this.retained.clear();
