@@ -1,5 +1,6 @@
 import Fuse from "fuse.js/basic";
 import langs from "langs";
+import { capture } from "../../utils/result.ts";
 
 export type SpeechLanguage = string;
 // The voice an utterance is spoken in; null is the device's default voice.
@@ -30,27 +31,20 @@ function languageTag(value: string): string | undefined {
       )
       .join("-");
   }
-  try {
-    return Intl.getCanonicalLocales(tag)[0];
-  } catch {
-    return;
-  }
+  // A string tag is refused only as malformed.
+  const canonical = capture([RangeError], () => Intl.getCanonicalLocales(tag));
+  return canonical.ok ? canonical.value[0] : undefined;
 }
 function displayName(code: string, locale?: string): string | undefined {
-  try {
-    if (typeof Intl.DisplayNames === "function") {
-      const name = new Intl.DisplayNames(
-        locale !== undefined ? [locale] : undefined,
-        {
-          type: "language",
-          fallback: "none",
-        },
-      ).of(code);
-      if (name !== undefined) return name;
-    }
-  } catch {
-    /* Some native runtimes cannot provide display names. */
-  }
+  if (typeof Intl.DisplayNames !== "function") return undefined;
+  const name = capture([Error], () =>
+    new Intl.DisplayNames(locale !== undefined ? [locale] : undefined, {
+      type: "language",
+      fallback: "none",
+    }).of(code),
+  );
+  // Some native runtimes cannot provide display names.
+  return name.ok ? name.value : undefined;
 }
 function languageNames(code: string) {
   const base = code.split("-")[0];

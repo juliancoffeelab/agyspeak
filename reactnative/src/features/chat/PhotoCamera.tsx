@@ -61,13 +61,12 @@ export function PhotoCamera({
   async function readyCamera() {
     const camera = cameraRef.current;
     if (camera === null) return;
-    try {
-      const sizes = await camera.getAvailablePictureSizesAsync();
-      if (aliveRef.current && cameraRef.current === camera)
-        setSize(cameraPictureSize(sizes));
-    } catch {
-      /* Keep the platform default if size discovery is unavailable. */
-    }
+    const discovered = await captureAsync([Error], async () =>
+      cameraPictureSize(await camera.getAvailablePictureSizesAsync()),
+    );
+    // Keep the platform default if size discovery is unavailable.
+    if (discovered.ok && aliveRef.current && cameraRef.current === camera)
+      setSize(discovered.value);
     if (aliveRef.current && cameraRef.current === camera) setReady(true);
   }
   async function shoot() {
