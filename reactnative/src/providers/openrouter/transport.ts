@@ -1,6 +1,6 @@
 import { createParser } from "eventsource-parser";
 import { z } from "zod";
-import { capture } from "../../utils/result.ts";
+import { capture, captureAsync } from "../../utils/result.ts";
 
 // Provider-owned request types. Chat maps its records into these.
 export type AudioPayload = { data: string; format: string };
@@ -314,17 +314,17 @@ export async function completeReply(
   };
   // A rejected request or body read is the connection failing, whatever the
   // platform calls it. An abort is our own and passes through.
-  const unreachable = (cause: unknown): never => {
-    if (controller.signal.aborted) throw cause;
-    throw new Error(
-      "Couldn’t reach OpenRouter. Check your connection and retry.",
-      { cause },
-    );
-  };
+  const unreachable = (cause: Error): Error =>
+    controller.signal.aborted
+      ? cause
+      : new Error(
+          "Couldn’t reach OpenRouter. Check your connection and retry.",
+          { cause },
+        );
   try {
-    const response = await fetcher(
-      "https://openrouter.ai/api/v1/chat/completions",
-      {
+    const reply = await captureAsync([Error], async (): Promise<Completion> => {
+      // Built first: only sending it is the connection.
+      const request: RequestInit = {
         method: "POST",
         headers: {
           Authorization: `Bearer ${settings.apiKey}`,
@@ -343,78 +343,94 @@ export async function completeReply(
               ? { effort: "low" }
               : { enabled: false },
         }),
-      },
-    ).catch(unreachable);
-    if (!response.ok) {
-      const body: unknown = await response.json().catch(() => null);
-      throw providerError(response.status, body, settings.apiKey);
-    }
-    if (response.body === null)
-      throw new Error("OpenRouter returned no response stream.");
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let finished = false;
-    let truncated = false;
-    const parser = createParser({
-      maxBufferSize: 1_048_576,
-      onError() {
-        throw new Error("OpenRouter returned an invalid response stream.");
-      },
-      onEvent(event) {
-        if (finished || controller.signal.aborted) return;
-        if (event.data === "[DONE]") {
-          finished = true;
-          return;
-        }
-        let json: unknown;
-        try {
-          json = JSON.parse(event.data);
-        } catch {
-          throw new Error("OpenRouter returned an invalid response stream.");
-        }
-        const parsed = streamEvent.safeParse(json);
-        if (!parsed.success)
-          throw new Error("OpenRouter returned an invalid response stream.");
-        clearTimeout(silence);
-        silence = setTimeout(expire, SILENCE_LIMIT_MILLIS);
-        const data = parsed.data;
-        if (data.error !== undefined)
-          throw providerError(data.error.code ?? 502, json, settings.apiKey);
-        if (data.model !== undefined) model = data.model;
-        if (data.usage !== undefined) {
-          usage = reportUsage(usage, data.usage);
-        }
-        if (data.choices?.finish === "length") truncated = true;
-        const content = data.choices?.content ?? "";
-        if (content !== "") {
-          text += content;
-          onText(text);
-        }
-      },
-    });
-    try {
-      while (!finished) {
-        const chunk = await reader.read().catch(unreachable);
-        if (controller.signal.aborted) throw new Error("Reply cancelled.");
-        if (chunk.done) {
-          parser.feed(decoder.decode());
-          break;
-        }
-        parser.feed(decoder.decode(chunk.value, { stream: true }));
+      };
+      const sent = await captureAsync([Error], () =>
+        fetcher("https://openrouter.ai/api/v1/chat/completions", request),
+      );
+      if (!sent.ok) throw unreachable(sent.error);
+      const response = sent.value;
+      if (!response.ok) {
+        const body = await captureAsync([Error], (): Promise<unknown> =>
+          response.json(),
+        );
+        throw providerError(
+          response.status,
+          body.ok ? body.value : null,
+          settings.apiKey,
+        );
       }
-      if (!finished) throw new Error("The response stream ended early.");
-      if (truncated) return { text, model, usage, stopped: "length" };
-      if (!text.trim()) throw new Error("The model returned no text.");
-      return { text, model, usage, stopped: null };
-    } finally {
-      // Cancel unread bytes on Stop, parser errors, or after the terminal frame.
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
-    }
-  } catch (cause) {
+      if (response.body === null)
+        throw new Error("OpenRouter returned no response stream.");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let finished = false;
+      let truncated = false;
+      const parser = createParser({
+        maxBufferSize: 1_048_576,
+        onError() {
+          throw new Error("OpenRouter returned an invalid response stream.");
+        },
+        onEvent(event) {
+          if (finished || controller.signal.aborted) return;
+          if (event.data === "[DONE]") {
+            finished = true;
+            return;
+          }
+          const json = capture([SyntaxError], (): unknown =>
+            JSON.parse(event.data),
+          );
+          if (!json.ok)
+            throw new Error("OpenRouter returned an invalid response stream.");
+          const parsed = streamEvent.safeParse(json.value);
+          if (!parsed.success)
+            throw new Error("OpenRouter returned an invalid response stream.");
+          clearTimeout(silence);
+          silence = setTimeout(expire, SILENCE_LIMIT_MILLIS);
+          const data = parsed.data;
+          if (data.error !== undefined)
+            throw providerError(
+              data.error.code ?? 502,
+              json.value,
+              settings.apiKey,
+            );
+          if (data.model !== undefined) model = data.model;
+          if (data.usage !== undefined) {
+            usage = reportUsage(usage, data.usage);
+          }
+          if (data.choices?.finish === "length") truncated = true;
+          const content = data.choices?.content ?? "";
+          if (content !== "") {
+            text += content;
+            onText(text);
+          }
+        },
+      });
+      try {
+        while (!finished) {
+          const read = await captureAsync([Error], () => reader.read());
+          if (!read.ok) throw unreachable(read.error);
+          const chunk = read.value;
+          if (controller.signal.aborted) throw new Error("Reply cancelled.");
+          if (chunk.done) {
+            parser.feed(decoder.decode());
+            break;
+          }
+          parser.feed(decoder.decode(chunk.value, { stream: true }));
+        }
+        if (!finished) throw new Error("The response stream ended early.");
+        if (truncated) return { text, model, usage, stopped: "length" };
+        if (!text.trim()) throw new Error("The model returned no text.");
+        return { text, model, usage, stopped: null };
+      } finally {
+        // Cancel unread bytes on Stop, parser errors, or after the terminal frame.
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }
+    });
+    if (reply.ok) return reply.value;
     if (timedOut && !signal.aborted)
       return { text, model, usage, stopped: "timeout" };
-    throw cause;
+    throw reply.error;
   } finally {
     clearTimeout(ceiling);
     clearTimeout(silence);
