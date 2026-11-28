@@ -31,6 +31,9 @@ Everything that goes wrong is one of three things:
 - Every result is read. One dropped on purpose goes through
   `discard(result, why)`, where `why` tells a reviewer what makes dropping
   it right.
+- Work that must run one at a time goes through `serial()`
+  (`src/utils/serial.ts`), which hands each caller its own job's result.
+  One failing doesn't stop the next.
 
 ## Cleaning up
 
