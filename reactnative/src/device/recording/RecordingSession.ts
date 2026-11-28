@@ -1,6 +1,6 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
 import { present } from "../../utils/invariant.ts";
-import { capture, captureAsync } from "../../utils/result.ts";
+import { capture, captureAsync, discard } from "../../utils/result.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -152,11 +152,10 @@ export class RecordingSession {
       } finally {
         if (!started) {
           // Preparation may finish after navigation or unmount. Never start it.
-          try {
-            await this.port.stop();
-          } catch {
-            /* Native lifetime may already have ended. */
-          }
+          discard(
+            await captureAsync([Error], () => this.port.stop()),
+            "Native lifetime may already have ended.",
+          );
           const uri = this.port.uri();
           if (uri !== null && uri !== "") this.port.remove(uri);
           this.publish(empty());
@@ -250,11 +249,10 @@ export class RecordingSession {
         const accepted = await submit(clip, abort.signal);
         if (accepted) {
           this.publish(empty());
-          try {
-            this.port.remove(clip.uri);
-          } catch {
-            /* Accepted turns own their durable audio. */
-          }
+          discard(
+            capture([Error], () => this.port.remove(clip.uri)),
+            "Accepted turns own their durable audio.",
+          );
         } else this.publish({ phase: "ready" });
         return accepted;
       } finally {
