@@ -1,4 +1,6 @@
 import type { SQLiteDatabase } from "expo-sqlite";
+import { orThrow } from "../utils/result.ts";
+import { serial } from "../utils/serial.ts";
 
 export type Connection = Pick<
   SQLiteDatabase,
@@ -20,18 +22,20 @@ export type OrderedDatabase = {
 };
 
 export function orderedDatabase(db: Connection): OrderedDatabase {
-  let tail: Promise<unknown> = Promise.resolve();
+  const queue = serial();
   let closing: Promise<void> | null = null;
   return {
+    // Rejects with the error the operation threw, as storage's callers
+    // expect for now.
     run(operation) {
       if (closing !== null)
         return Promise.reject(new Error("Storage is closed."));
-      const result = tail.then(() => operation(db));
-      tail = result.catch(() => undefined);
-      return result;
+      return queue.run(() => operation(db)).then((done) => orThrow(done));
     },
     close() {
-      closing ??= tail.then(() => db.closeAsync());
+      closing ??= queue
+        .run(() => db.closeAsync())
+        .then((done) => orThrow(done));
       return closing;
     },
   };
