@@ -17,7 +17,7 @@ import SwitchCamera from "lucide-react-native/icons/switch-camera";
 import { cameraPictureSize } from "./photoInteraction";
 import { removeFile } from "../../device/files";
 import { showToast } from "../../ui/notice/Toast";
-import { asError } from "../../utils/invariant";
+import { captureAsync } from "../../utils/result";
 
 function remove(uri: string | null) {
   if (uri !== null) removeFile(uri);
@@ -97,13 +97,15 @@ export function PhotoCamera({
     setWorking(true);
     setError(null);
     try {
-      if ((await onAttach(photo)) && aliveRef.current) onClose();
-    } catch (cause) {
-      showToast({
-        kind: "failure",
-        message: "Couldn’t attach the photo.",
-        cause: asError(cause),
+      const attached = await captureAsync([Error], async () => {
+        if ((await onAttach(photo)) && aliveRef.current) onClose();
       });
+      if (!attached.ok)
+        showToast({
+          kind: "failure",
+          message: "Couldn’t attach the photo.",
+          cause: attached.error,
+        });
     } finally {
       lockedRef.current = false;
       if (aliveRef.current) setWorking(false);

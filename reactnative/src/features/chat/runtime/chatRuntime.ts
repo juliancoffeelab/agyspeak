@@ -19,7 +19,7 @@ import {
   type ProviderMessage,
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
-import { asError } from "../../../utils/invariant.ts";
+import { captureAsync } from "../../../utils/result.ts";
 
 // Carries out one chat's effects and steps its machine with what they
 // return. It holds no rules of its own: whether something may happen, and
@@ -169,24 +169,30 @@ export class ChatRuntime {
     } else if (effect.kind === "write") {
       const now = this.ports.now();
       const model = this.chat.model.id;
-      this.writing = this.ports
-        .writeLog(effect.keep, effect.entries, effect.sent, model, now)
-        .then(
-          ({ list, draft }) => {
-            // A message saved is answered even as the chat closes, so its
-            // draft knows it is taken.
-            if (!this.disposed) {
-              this.ports.onList(list);
-              this.dispatch({ kind: "saved" });
-            }
-            if (effect.sent !== null) this.ports.onSaved(effect.sent, draft);
-          },
-          (cause: unknown) => {
-            if (this.disposed) return;
-            console.error("Couldn’t save the chat.", cause);
-            this.dispatch({ kind: "save-failed", cause: asError(cause) });
-          },
-        );
+      this.writing = captureAsync([Error], () =>
+        this.ports.writeLog(
+          effect.keep,
+          effect.entries,
+          effect.sent,
+          model,
+          now,
+        ),
+      ).then((written) => {
+        if (!written.ok) {
+          if (this.disposed) return;
+          console.error("Couldn’t save the chat.", written.error);
+          this.dispatch({ kind: "save-failed", cause: written.error });
+          return;
+        }
+        const { list, draft } = written.value;
+        // A message saved is answered even as the chat closes, so its
+        // draft knows it is taken.
+        if (!this.disposed) {
+          this.ports.onList(list);
+          this.dispatch({ kind: "saved" });
+        }
+        if (effect.sent !== null) this.ports.onSaved(effect.sent, draft);
+      });
     } else void this.request(effect);
   }
 
@@ -201,44 +207,46 @@ export class ChatRuntime {
       this.view.setState({ stream });
     }
     try {
-      const apiKey = this.ports.apiKey();
-      if (apiKey === null) throw new Error(NOT_CONNECTED);
-      const messages = await providerMessages(
-        effect.messages,
-        this.ports.readMedia,
-      );
-      if (abort.signal.aborted) return;
-      const completion = await this.ports.reply(
-        messages,
-        {
-          apiKey,
-          model: effect.model,
-          sessionId: this.view.getState().id,
-          maxTokens: effect.maxTokens,
-        },
-        abort.signal,
-        (text) => {
-          stream?.update(text);
-          this.dispatch({ kind: "chunk", request: effect.id, text });
-        },
-      );
-      console.info(
-        `OpenRouter ${effect.purpose} by ${completion.model}`,
-        completion.usage,
-      );
-      this.finish(stream);
-      this.dispatch({
-        kind: "completed",
-        request: effect.id,
-        completion,
-        elapsedMillis: since(sent),
+      const done = await captureAsync([Error], async () => {
+        const apiKey = this.ports.apiKey();
+        if (apiKey === null) throw new Error(NOT_CONNECTED);
+        const messages = await providerMessages(
+          effect.messages,
+          this.ports.readMedia,
+        );
+        if (abort.signal.aborted) return;
+        const completion = await this.ports.reply(
+          messages,
+          {
+            apiKey,
+            model: effect.model,
+            sessionId: this.view.getState().id,
+            maxTokens: effect.maxTokens,
+          },
+          abort.signal,
+          (text) => {
+            stream?.update(text);
+            this.dispatch({ kind: "chunk", request: effect.id, text });
+          },
+        );
+        console.info(
+          `OpenRouter ${effect.purpose} by ${completion.model}`,
+          completion.usage,
+        );
+        this.finish(stream);
+        this.dispatch({
+          kind: "completed",
+          request: effect.id,
+          completion,
+          elapsedMillis: since(sent),
+        });
       });
-    } catch (cause) {
+      if (done.ok) return;
       this.finish(stream);
       // A stopped request was settled by the machine when it was stopped.
       if (abort.signal.aborted || this.disposed) return;
-      console.error(`OpenRouter ${effect.purpose} failed.`, cause);
-      const error = asError(cause);
+      const error = done.error;
+      console.error(`OpenRouter ${effect.purpose} failed.`, error);
       this.dispatch({
         kind: "request-failed",
         request: effect.id,
