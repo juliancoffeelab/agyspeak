@@ -12,7 +12,8 @@ async function readSavedKey(secure: {
 }): Promise<string> {
   const value = await secure.get(API_KEY_STORAGE_KEY);
   if (value === null || value === "") return "";
-  if (parseKeyInput(value) !== value)
+  const parsed = parseKeyInput(value);
+  if (!parsed.ok || parsed.value !== value)
     throw new Error("The saved OpenRouter key is invalid.");
   return value;
 }
@@ -86,16 +87,16 @@ export function createOpenRouterConnection(secure: SecretStore) {
     },
     // Only the Settings editor reads the saved key back, once it's ready.
     readForEditing: () => apiKey,
-    save(input: string) {
+    // Saves `key`, already taken by `parseKeyInput`, or "" to remove the key.
+    save(key: string) {
       if (retired)
         return Promise.reject(new Error("These settings were closed."));
       if (state.getState().status !== "ready")
         return Promise.reject(new Error("The saved key isn’t read yet."));
-      const next = input.trim() ? parseKeyInput(input) : "";
       const result = writes.then(async () => {
-        await secure.set(API_KEY_STORAGE_KEY, next);
-        apiKey = next;
-        publish({ status: "ready", connected: Boolean(next) }, revision() + 1);
+        await secure.set(API_KEY_STORAGE_KEY, key);
+        apiKey = key;
+        publish({ status: "ready", connected: Boolean(key) }, revision() + 1);
       });
       writes = result.catch(() => undefined);
       return result;

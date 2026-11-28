@@ -34,13 +34,14 @@ export function KeyScanner({
             barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
             onBarcodeScanned={({ data }) => {
               if (scannedRef.current) return;
-              try {
-                const key = parseKeyInput(data);
-                scannedRef.current = true;
-                onRead(key);
-              } catch {
+              const key = parseKeyInput(data);
+              if (!key.ok) {
+                // Either refusal: the scanner keeps reading.
                 setError("This QR does not contain an OpenRouter key.");
+                return;
               }
+              scannedRef.current = true;
+              onRead(key.value);
             }}
           />
         ) : (

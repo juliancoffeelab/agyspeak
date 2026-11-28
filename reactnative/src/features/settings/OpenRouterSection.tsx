@@ -20,6 +20,8 @@ import { useColors } from "../../ui/theme";
 import type { OpenRouterConnection } from "../../connections/openrouter";
 import { ConfirmDialog } from "../../ui/notice/ConfirmDialog";
 import { Failure } from "../../ui/notice/Failure";
+import { showToast } from "../../ui/notice/Toast";
+import { captureAsync, ok } from "../../utils/result";
 
 // The key editor and spending. It has its final layout while the saved key
 // is still being read, with nothing to edit yet; a failed read shows in its
@@ -103,23 +105,31 @@ function KeyEditor({
     setKeyError(null);
   }
   async function paste() {
-    try {
-      acceptKey(parseKeyInput(await Clipboard.getStringAsync()));
-    } catch {
-      setKeyError("Copy an OpenRouter key first");
+    const text = await captureAsync([Error], () => Clipboard.getStringAsync());
+    if (!text.ok) {
+      showToast({
+        kind: "failure",
+        message: "Couldn’t read the clipboard.",
+        cause: text.error,
+      });
+      return;
     }
+    // Either refusal: what is there isn't a key.
+    const key = parseKeyInput(text.value);
+    if (key.ok) acceptKey(key.value);
+    else setKeyError("Copy an OpenRouter key first");
   }
 
   // Replacing or removing a saved key is confirmed first.
   function save() {
     if (saving) return;
-    let next: string;
-    try {
-      next = apiKey.trim() ? parseKeyInput(apiKey) : "";
-    } catch {
+    // An empty field removes the key.
+    const parsed = apiKey.trim() ? parseKeyInput(apiKey) : ok("");
+    if (!parsed.ok) {
       setKeyError("Invalid key");
       return;
     }
+    const next = parsed.value;
     Keyboard.dismiss();
     if (next === savedKey) acceptKey(savedKey);
     else if (savedKey) setReplacement(next);
