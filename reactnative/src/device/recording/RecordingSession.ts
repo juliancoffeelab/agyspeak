@@ -1,6 +1,7 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
 import { present } from "../../utils/invariant.ts";
 import { capture, captureAsync, discard } from "../../utils/result.ts";
+import { serial } from "../../utils/serial.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -59,7 +60,7 @@ export class RecordingSession {
   private readonly listeners = new Set<() => void>();
   private active = true;
   private generation = 0;
-  private work: Promise<unknown> = Promise.resolve();
+  private readonly work = serial();
   private sending: AbortController | null = null;
   private claim: AudioClaim | null = null;
   // The recording is being ended, so a recorder found stopped didn't stop
@@ -88,21 +89,15 @@ export class RecordingSession {
     }
     this.listeners.forEach((listener) => listener());
   }
-  // Runs `action` after the work before it; what it throws is told as
-  // `failure`.
+  // Runs `action` after the work before it, whatever that threw; what it
+  // throws is told as `failure`.
   private queue(failure: string, action: () => Promise<boolean>) {
-    const task = captureAsync([Error], () => this.work.then(action)).then(
-      (done) => {
-        if (done.ok) return done.value;
-        this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
-        this.port.failed(failure, done.error);
-        return false;
-      },
-    );
-    // The next work runs whatever this one threw.
-    // eslint-disable-next-line local/catch-clause -- A queue tail spelled otherwise, left as it is while the tails are discussed.
-    this.work = task.catch(() => false);
-    return task;
+    return this.work.run(action).then((done) => {
+      if (done.ok) return done.value;
+      this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
+      this.port.failed(failure, done.error);
+      return false;
+    });
   }
   private current(ticket: number) {
     return this.active && ticket === this.generation;
