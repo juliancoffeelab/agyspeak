@@ -21,6 +21,7 @@ import {
 } from "../features/chat/runtime/responseSpeech";
 import type { SpeechSession } from "../device/speech/SpeechSession";
 import { speechVoicesQuery } from "../device/speech/voices";
+import { captureAsync, discard } from "../utils/result";
 import {
   createOpenRouterConnection,
   type OpenRouterConnection,
@@ -101,15 +102,25 @@ export async function openResources(
     onCore({ connection, preferences });
     // Warm predictable metadata in the background through the queries its
     // consumers use; they show any failure and retry it.
-    queryClient
-      .query(modelCatalogQuery(catalogStorage, fetch))
-      .catch(() => undefined);
+    void captureAsync([Error], () =>
+      queryClient.query(modelCatalogQuery(catalogStorage, fetch)),
+    ).then((warmed) =>
+      discard(
+        warmed,
+        "The model pickers show the catalog's failure and retry it.",
+      ),
+    );
     void connection.read().then(() => {
       const credential = connection.capture();
       if (credential !== null)
-        queryClient
-          .query(routerUsageQuery(credential, fetch))
-          .catch(() => undefined);
+        void captureAsync([Error], () =>
+          queryClient.query(routerUsageQuery(credential, fetch)),
+        ).then((warmed) =>
+          discard(
+            warmed,
+            "The spending section shows a usage failure and refreshes it.",
+          ),
+        );
     });
     // The tokenizer loads beside the chat's storage, which sizing waits for.
     const tokenizer = loadTokenizer();
@@ -162,7 +173,13 @@ export async function openResources(
       defaultLanguage: () => preferences.state.getState().speechLanguage,
       refused: (text) => showToast({ kind: "note", text }),
     });
-    queryClient.query(speechVoicesQuery).catch(() => undefined);
+    void captureAsync([Error], () => queryClient.query(speechVoicesQuery)).then(
+      (warmed) =>
+        discard(
+          warmed,
+          "The language picker shows a voices failure and retries it.",
+        ),
+    );
     const resources: AppResources = {
       connection,
       preferences,
