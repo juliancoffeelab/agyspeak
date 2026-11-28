@@ -1,6 +1,7 @@
 import { createStore } from "zustand/vanilla";
 import { parseKeyInput } from "../providers/openrouter/key.ts";
-import { captureAsync } from "../utils/result.ts";
+import { captureAsync, err, type Result } from "../utils/result.ts";
+import { serial } from "../utils/serial.ts";
 
 const API_KEY_STORAGE_KEY = "agyspeak.openrouter.api-key.v1";
 
@@ -65,7 +66,7 @@ export function createOpenRouterConnection(secure: SecretStore) {
       publish({ status: "ready", connected: Boolean(read.value) }, revision());
     });
   let reading = read();
-  let writes: Promise<unknown> = Promise.resolve();
+  const writes = serial();
   return {
     lifetime,
     state,
@@ -88,24 +89,22 @@ export function createOpenRouterConnection(secure: SecretStore) {
     // Only the Settings editor reads the saved key back, once it's ready.
     readForEditing: () => apiKey,
     // Saves `key`, already taken by `parseKeyInput`, or "" to remove the key.
-    save(key: string) {
+    save(key: string): Promise<Result<void, Error>> {
       if (retired)
-        return Promise.reject(new Error("These settings were closed."));
+        return Promise.resolve(err(new Error("These settings were closed.")));
       if (state.getState().status !== "ready")
-        return Promise.reject(new Error("The saved key isn’t read yet."));
-      const result = writes.then(async () => {
+        return Promise.resolve(err(new Error("The saved key isn’t read yet.")));
+      return writes.run(async () => {
         await secure.set(API_KEY_STORAGE_KEY, key);
         apiKey = key;
         publish({ status: "ready", connected: Boolean(key) }, revision() + 1);
       });
-      writes = result.catch(() => undefined);
-      return result;
     },
-    // Rejects later saves and settles once every accepted save is durable.
+    // Fails later saves and settles once every accepted save is durable.
     // A read still under way is abandoned: its result is never published.
     retire() {
       retired = true;
-      return writes.then(() => undefined);
+      return writes.drained();
     },
   };
 }

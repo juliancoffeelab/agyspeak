@@ -147,7 +147,7 @@ function KeyEditor({
     setSaving(true);
     setSaveFailure(null);
     try {
-      const saved = await captureAsync([Error], () => connection.save(next));
+      const saved = await connection.save(next);
       if (saved.ok) acceptKey(next);
       else setSaveFailure({ key: next, cause: saved.error });
     } finally {
