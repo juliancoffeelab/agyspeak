@@ -1,5 +1,6 @@
 import type { AudioArbiter } from "../audio.ts";
-import { captureAsync } from "../../utils/result.ts";
+import { captureAsync, orThrow } from "../../utils/result.ts";
+import { serial } from "../../utils/serial.ts";
 import type { SpeechLanguage, SpeechSelection } from "./language";
 
 export type SpeechOutcome = "finished" | "stopped";
@@ -30,7 +31,7 @@ export class SpeechSession {
   private generation = 0;
   private pendingStops = 0;
   private stopFailed = false;
-  private stopping: Promise<void> = Promise.resolve();
+  private readonly stops = serial();
   constructor(port: SpeechPort) {
     this.port = port;
     this.state.recording = port.audio.holds();
@@ -51,24 +52,17 @@ export class SpeechSession {
     this.state = { ...this.state, ...update };
     this.listeners.forEach((listener) => listener());
   }
+  // Stops the device one stop at a time; `pendingStops` counts those not
+  // yet settled, and `stopFailed` whether the last one failed.
   private silence() {
     this.pendingStops++;
-    const stop = this.stopping
-      .then(async () => {
-        try {
-          await this.port.stop();
-          this.stopFailed = false;
-        } catch (cause) {
-          this.stopFailed = true;
-          throw cause;
-        }
-      })
-      .finally(() => {
+    return this.stops
+      .run(() => this.port.stop())
+      .then((stopped) => {
+        this.stopFailed = !stopped.ok;
         this.pendingStops--;
+        return stopped;
       });
-    // eslint-disable-next-line local/catch-clause -- A queue tail spelled otherwise, left as it is while the tails are discussed.
-    this.stopping = stop.catch(() => {});
-    return stop;
   }
   async stop(): Promise<boolean> {
     if (
@@ -79,7 +73,7 @@ export class SpeechSession {
       return true;
     const generation = ++this.generation;
     this.publish({ playing: null });
-    const stopped = await captureAsync([Error], () => this.silence());
+    const stopped = await this.silence();
     if (stopped.ok) return true;
     if (generation === this.generation)
       this.port.failed("Couldn’t stop speech. Try again.", stopped.error);
@@ -97,7 +91,7 @@ export class SpeechSession {
       }
     };
     const played = await captureAsync([Error], async () => {
-      await this.silence();
+      orThrow(await this.silence());
       if (generation !== this.generation || this.state.recording) return;
       const selection = await this.port.prepare(language);
       if (generation !== this.generation || this.state.recording) return;
