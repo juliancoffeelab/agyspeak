@@ -13,6 +13,7 @@ import { connect } from "../../helpers/sqlite.mjs";
 const { API_KEY_STORAGE_KEY, readSavedKey } = connectionTests;
 
 const MOCK_API_KEY = "sk-or-1111111111111111";
+const SAVED = { ok: true, value: undefined };
 function stores() {
   const secrets = new Map();
   const secure = {
@@ -59,12 +60,12 @@ test("model saves never touch secure storage; key removal stays removed on reope
   const connection = createOpenRouterConnection(stores_.secure);
   await connection.read();
   const preferences = createPreferences(database.database, initial);
-  await connection.save(MOCK_API_KEY);
+  assert.deepEqual(await connection.save(MOCK_API_KEY), SAVED);
   await preferences.saveDefaultModel("custom/model");
   assert.deepEqual([...stores_.secrets], [[API_KEY_STORAGE_KEY, MOCK_API_KEY]]);
   assert.equal((await start(stores_, database)).defaultModel, "custom/model");
   await preferences.saveDefaultModel(" ");
-  await connection.save("");
+  assert.deepEqual(await connection.save(""), SAVED);
   assert.deepEqual(await start(stores_, database), {
     apiKey: "",
     defaultModel: "openrouter/free",
@@ -88,7 +89,7 @@ test("connection state publishes presence and revision, never the key", async ()
     revision: 0,
   });
   const captured = connection.capture();
-  await connection.save("");
+  assert.deepEqual(await connection.save(""), SAVED);
   assert.deepEqual(connection.state.getState(), {
     status: "ready",
     connected: false,
@@ -115,7 +116,10 @@ test("an unreadable saved key is a failure, kept unchanged until read again", as
   assert.equal(failed.status, "failed");
   assert.match(failed.failure.message, /invalid/);
   assert.equal(connection.capture(), null);
-  await assert.rejects(connection.save(MOCK_API_KEY), /isn’t read yet/);
+  assert.match(
+    (await connection.save(MOCK_API_KEY)).error.message,
+    /isn’t read yet/,
+  );
   assert.equal(stores_.secrets.get(API_KEY_STORAGE_KEY), ` ${MOCK_API_KEY}`);
   stores_.secrets.set(API_KEY_STORAGE_KEY, MOCK_API_KEY);
   await connection.reload();
@@ -189,7 +193,10 @@ test("closing storage finishes accepted preference saves before a replacement re
     database.database.close(),
   ]);
   await assert.rejects(old.saveDefaultModel("late/model"), /closed/);
-  await assert.rejects(oldConnection.save(MOCK_API_KEY), /closed/);
+  assert.match(
+    (await oldConnection.save(MOCK_API_KEY)).error.message,
+    /closed/,
+  );
   await Promise.all([accepted, closed]);
   assert.equal(old.state.getState().defaultModel, "accepted/model");
   assert.equal(

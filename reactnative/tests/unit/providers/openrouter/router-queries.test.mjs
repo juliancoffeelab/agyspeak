@@ -219,7 +219,10 @@ test("a recreated connection owner never sees usage cached for an earlier key", 
     owners.push(createOpenRouterConnection(secure));
     await owners[0].read();
     assert.equal(await observe(owners[0]), 1);
-    await owners[0].save(MOCK_SECOND_CREDENTIAL.apiKey);
+    assert.equal(
+      (await owners[0].save(MOCK_SECOND_CREDENTIAL.apiKey)).ok,
+      true,
+    );
     discardUsage(client, owners[0].lifetime, 1);
     assert.equal(client.getQueryCache().getAll().length, 0);
     // A new scope reads the replacement key and starts again at revision 0.
