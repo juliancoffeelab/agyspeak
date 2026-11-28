@@ -1,5 +1,5 @@
 import { speechChunks } from "./text.ts";
-import { asError } from "../../utils/invariant.ts";
+import { capture } from "../../utils/result.ts";
 import type { SpeechOutcome } from "./SpeechSession";
 import type { SpeechSelection } from "./language";
 
@@ -53,15 +53,14 @@ export class PromiseSpeech {
             else resolve(result);
           };
           stopChunk = () => settle("stopped");
-          try {
+          const started = capture([Error], () =>
             this.native.speak(chunk, selection, {
               onDone: () => settle("finished"),
               onStopped: () => settle("stopped"),
               onError: () => settle(new Error("Speech failed")),
-            });
-          } catch (cause) {
-            settle(asError(cause));
-          }
+            }),
+          );
+          if (!started.ok) settle(started.error);
         });
         if (stopped || outcome === "stopped") return "stopped";
       }

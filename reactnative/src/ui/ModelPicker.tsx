@@ -17,7 +17,7 @@ import { useColors } from "./theme";
 import { Failure } from "./notice/Failure";
 import { Overlay } from "./Overlay";
 import { Screen } from "./Screen";
-import { asError } from "../utils/invariant";
+import { captureAsync } from "../utils/result";
 
 // Search, suggestions and selection of an OpenRouter model. The caller owns
 // what the choice means and how it is saved; `onSelect` resolves true once
@@ -50,9 +50,10 @@ export function ModelPicker({
     setSaving(true);
     setUnsaved(null);
     try {
-      if (await onSelect(id)) onClose();
-    } catch (cause) {
-      setUnsaved({ cause: asError(cause) });
+      const chosen = await captureAsync([Error], async () => {
+        if (await onSelect(id)) onClose();
+      });
+      if (!chosen.ok) setUnsaved({ cause: chosen.error });
     } finally {
       setSaving(false);
     }

@@ -5,7 +5,7 @@ import {
   type AppResources,
   type CoreResources,
 } from "./resources";
-import { asError } from "../utils/invariant";
+import { captureAsync } from "../utils/result";
 
 // Settings opens with `core`; the chat needs every resource. A failure keeps
 // the original error, with its stack and causes, for display.
@@ -32,23 +32,23 @@ export function useResources(queryClient: QueryClient) {
         if (mounted) setStartup({ status: "opening", core });
       }),
     );
-    opened.then(
-      ({ resources }) => {
-        if (mounted)
-          setStartup({
-            status: "ready",
-            core: {
-              connection: resources.connection,
-              preferences: resources.preferences,
-            },
-            resources,
-          });
-      },
-      (error: unknown) => {
-        console.error("Could not open app data", error);
-        if (mounted) setStartup({ status: "failed", error: asError(error) });
-      },
-    );
+    void captureAsync([Error], () => opened).then((result) => {
+      if (!result.ok) {
+        console.error("Could not open app data", result.error);
+        if (mounted) setStartup({ status: "failed", error: result.error });
+        return;
+      }
+      const { resources } = result.value;
+      if (mounted)
+        setStartup({
+          status: "ready",
+          core: {
+            connection: resources.connection,
+            preferences: resources.preferences,
+          },
+          resources,
+        });
+    });
     return () => {
       mounted = false;
       // The disposed resources never show again, including when the effect

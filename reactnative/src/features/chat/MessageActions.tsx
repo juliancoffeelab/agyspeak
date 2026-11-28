@@ -43,7 +43,7 @@ import { useChatScope } from "./chatContext";
 import type { Usage } from "../../providers/openrouter/transport";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
-import { asError } from "../../utils/invariant";
+import { captureAsync } from "../../utils/result";
 
 // The row under a message: reading it aloud and in which language, copying
 // it, and a menu of what is known about it and what can be done with it.
@@ -136,21 +136,21 @@ export const MessageActions = memo(function MessageActions({
     };
   }, []);
   async function copy(copiedText: string) {
-    try {
+    const copied = await captureAsync([Error], async () => {
       await Clipboard.setStringAsync(copiedText);
       if (!aliveRef.current) return;
       setCopiedId(id);
       if (timerRef.current !== null) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopiedId(null), 1800);
-    } catch (cause) {
+    });
+    if (!copied.ok)
       showToast({
         kind: "failure",
         message: reply
           ? "Couldn’t copy the response."
           : "Couldn’t copy the message.",
-        cause: asError(cause),
+        cause: copied.error,
       });
-    }
   }
 
   const info = menuInfo(message, gauge, colors.muted);

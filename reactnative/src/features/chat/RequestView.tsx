@@ -28,7 +28,7 @@ import { showToast } from "../../ui/notice/Toast";
 import { Overlay } from "../../ui/Overlay";
 import { Screen } from "../../ui/Screen";
 import { useColors } from "../../ui/theme";
-import { asError } from "../../utils/invariant";
+import { captureAsync } from "../../utils/result";
 
 // Messages exactly as a request sends them (see `shownRequest`), message by
 // message with its role, its text verbatim and its media by size. They are
@@ -71,16 +71,17 @@ export function RequestView({
             disabled={messages === null}
             onPress={() => {
               if (messages === null) return;
-              void Clipboard.setStringAsync(requestTranscript(messages)).then(
-                () => setCopied(true),
-                (cause: unknown) => {
+              void captureAsync([Error], () =>
+                Clipboard.setStringAsync(requestTranscript(messages)),
+              ).then((written) => {
+                if (written.ok) setCopied(true);
+                else
                   showToast({
                     kind: "failure",
                     message: "Couldn’t copy the messages.",
-                    cause: asError(cause),
+                    cause: written.error,
                   });
-                },
-              );
+              });
             }}
             style={[styles.icon, { opacity: messages === null ? 0.35 : 1 }]}
           >

@@ -1,6 +1,6 @@
 import { createStore } from "zustand/vanilla";
 import { parseKeyInput } from "../providers/openrouter/key.ts";
-import { asError } from "../utils/invariant.ts";
+import { captureAsync } from "../utils/result.ts";
 
 const API_KEY_STORAGE_KEY = "agyspeak.openrouter.api-key.v1";
 
@@ -54,17 +54,15 @@ export function createOpenRouterConnection(secure: SecretStore) {
     state.setState({ ...status, revision }, true);
   const revision = () => state.getState().revision;
   const read = () =>
-    readSavedKey(secure).then(
-      (key) => {
-        if (retired) return;
-        apiKey = key;
-        publish({ status: "ready", connected: Boolean(key) }, revision());
-      },
-      (failure: unknown) => {
-        if (retired) return;
-        publish({ status: "failed", failure: asError(failure) }, revision());
-      },
-    );
+    captureAsync([Error], () => readSavedKey(secure)).then((read) => {
+      if (retired) return;
+      if (!read.ok) {
+        publish({ status: "failed", failure: read.error }, revision());
+        return;
+      }
+      apiKey = read.value;
+      publish({ status: "ready", connected: Boolean(read.value) }, revision());
+    });
   let reading = read();
   let writes: Promise<unknown> = Promise.resolve();
   return {

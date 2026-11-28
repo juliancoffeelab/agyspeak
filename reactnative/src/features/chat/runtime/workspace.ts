@@ -38,7 +38,6 @@ import {
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
 import { capture, captureAsync } from "../../../utils/result.ts";
-import { asError } from "../../../utils/invariant.ts";
 
 // The chats this session works with: the list, the open chat and its draft,
 // and one runtime for each chat opened, which goes on while another is
@@ -498,24 +497,25 @@ export class ChatWorkspace {
     previous.suspended = true;
     this.publish({ busy: true, openFailure: null });
     try {
-      // A failed draft save does not block navigation; the draft is kept, as
-      // one whose message is being sent is.
-      const flushed = await previous.flush();
-      const kept = !flushed.ok || previous.sending;
-      const { store } = this.options;
-      const workspace = await (id === null
-        ? store.activateNew()
-        : store.activate(id));
-      if (kept) this.retained.set(previous.chatId, previous);
-      else previous.close();
-      this.open(workspace);
-      if (!flushed.ok && this.retained.get(previous.chatId) === previous)
-        this.failed(KEPT_DRAFT_UNSAVED, flushed.error.cause);
-      return true;
-    } catch (error) {
-      console.error("Couldn’t open the chat.", error);
+      const opened = await captureAsync([Error], async () => {
+        // A failed draft save does not block navigation; the draft is kept, as
+        // one whose message is being sent is.
+        const flushed = await previous.flush();
+        const kept = !flushed.ok || previous.sending;
+        const { store } = this.options;
+        const workspace = await (id === null
+          ? store.activateNew()
+          : store.activate(id));
+        if (kept) this.retained.set(previous.chatId, previous);
+        else previous.close();
+        this.open(workspace);
+        if (!flushed.ok && this.retained.get(previous.chatId) === previous)
+          this.failed(KEPT_DRAFT_UNSAVED, flushed.error.cause);
+      });
+      if (opened.ok) return true;
+      console.error("Couldn’t open the chat.", opened.error);
       previous.suspended = false;
-      this.publish({ openFailure: { id, error: asError(error) } });
+      this.publish({ openFailure: { id, error: opened.error } });
       return false;
     } finally {
       this.publish({ busy: false });
@@ -526,12 +526,11 @@ export class ChatWorkspace {
   // this; a newer list from any write supersedes the result.
   async loadChats() {
     if (this.disposed) return;
-    try {
+    const read = await captureAsync([Error], async () => {
       const list = await this.options.store.readChats();
       if (!this.disposed) this.applyList(list);
-    } catch (cause) {
-      if (!this.disposed) this.publish({ chatsFailure: asError(cause) });
-    }
+    });
+    if (!read.ok && !this.disposed) this.publish({ chatsFailure: read.error });
   }
 
   // Puts away the chat that couldn't be opened; the open chat stays.

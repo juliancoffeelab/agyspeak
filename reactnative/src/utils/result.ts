@@ -1,4 +1,4 @@
-import { asError, InvariantError } from "./invariant.ts";
+import { InvariantError } from "./invariant.ts";
 
 /**
  * Successful and failed values, as a plain union.
@@ -15,8 +15,8 @@ import { asError, InvariantError } from "./invariant.ts";
  * turn the errors of listed classes into failures: `catching` and
  * `catchingAsync` wrap a function, `capture` and `captureAsync` run one on
  * the spot. Anything thrown that isn't an `Error` is a bug, and is first
- * made one (`asError` in `invariant.ts`); then an error of no listed class
- * is rethrown.
+ * made one, an `InvariantError` whose `cause` is what was thrown; then an
+ * error of no listed class is rethrown.
  *
  * ## Narrowing
  * `if (!result.ok)` narrows to the failure; after an early return, the
@@ -83,6 +83,19 @@ type Caught<C extends ErrorClasses> = Instance<C[number]>;
 type Synchronous<T> = [Extract<T, PromiseLike<unknown>>] extends [never]
   ? unknown
   : never;
+
+// Why what was thrown is an `Error`: the message of the `InvariantError` that
+// `asError` makes of anything else.
+const ONLY_ERRORS = "Only an Error is thrown.";
+
+// What was thrown, as an `Error`: an `Error` as it is, anything else as
+// `InvariantError(ONLY_ERRORS, { cause })`, since only an `Error` is ever
+// thrown, and anything else is a bug.
+function asError(cause: unknown): Error {
+  return cause instanceof Error
+    ? cause
+    : new InvariantError(ONLY_ERRORS, { cause });
+}
 
 function isCaught<C extends ErrorClasses>(
   thrown: unknown,

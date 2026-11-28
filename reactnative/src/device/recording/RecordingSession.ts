@@ -1,5 +1,6 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
-import { asError, present } from "../../utils/invariant.ts";
+import { present } from "../../utils/invariant.ts";
+import { capture, captureAsync } from "../../utils/result.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -90,11 +91,14 @@ export class RecordingSession {
   // Runs `action` after the work before it; what it throws is told as
   // `failure`.
   private queue(failure: string, action: () => Promise<boolean>) {
-    const task = this.work.then(action).catch((cause: unknown) => {
-      this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
-      this.port.failed(failure, asError(cause));
-      return false;
-    });
+    const task = captureAsync([Error], () => this.work.then(action)).then(
+      (done) => {
+        if (done.ok) return done.value;
+        this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
+        this.port.failed(failure, done.error);
+        return false;
+      },
+    );
     // The next work runs whatever this one threw.
     this.work = task.catch(() => false);
     return task;
@@ -163,7 +167,7 @@ export class RecordingSession {
 
   sample() {
     if (this.state.phase !== "recording") return;
-    try {
+    const sampled = capture([Error], () => {
       const status = this.port.status();
       this.publish({
         durationMillis: Math.max(recorded(this.state), status.durationMillis),
@@ -181,9 +185,10 @@ export class RecordingSession {
           return true;
         });
       }
-    } catch (cause) {
+    });
+    if (!sampled.ok) {
       this.setActive(false);
-      this.port.failed("Recording was interrupted.", asError(cause));
+      this.port.failed("Recording was interrupted.", sampled.error);
     }
   }
 
