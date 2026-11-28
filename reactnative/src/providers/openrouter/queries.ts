@@ -6,7 +6,7 @@ import {
   RouterAuthenticationError,
 } from "./metadata.ts";
 import type { RouterModel, RouterUsage } from "./metadata";
-import { captureAsync } from "../../utils/result.ts";
+import { captureAsync, discard } from "../../utils/result.ts";
 
 type CatalogStorage = {
   read: () => Promise<RouterModel[]>;
@@ -32,8 +32,10 @@ export function modelCatalogQuery(
       const models = parseModels(
         await routerGet("models", signal, null, fetcher),
       );
-      // Keep the usable in-memory result even if the device cannot write its cache.
-      await storage.write(models).catch(() => undefined);
+      discard(
+        await captureAsync([Error], () => storage.write(models)),
+        "The catalog is kept in memory, and one not saved is downloaded again next launch.",
+      );
       return models;
     },
   });

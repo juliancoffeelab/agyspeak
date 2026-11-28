@@ -1,6 +1,6 @@
 import { createParser } from "eventsource-parser";
 import { z } from "zod";
-import { capture, captureAsync } from "../../utils/result.ts";
+import { capture, captureAsync, discard } from "../../utils/result.ts";
 
 // Provider-owned request types. Chat maps its records into these.
 export type AudioPayload = { data: string; format: string };
@@ -423,7 +423,10 @@ export async function completeReply(
         return { text, model, usage, stopped: null };
       } finally {
         // Cancel unread bytes on Stop, parser errors, or after the terminal frame.
-        await reader.cancel().catch(() => undefined);
+        discard(
+          await captureAsync([Error], () => reader.cancel()),
+          "The reply is already decided, and the stream is released next either way.",
+        );
         reader.releaseLock();
       }
     });
