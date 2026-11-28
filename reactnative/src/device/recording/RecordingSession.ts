@@ -1,5 +1,6 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
-import { asError, present } from "../../utils/invariant.ts";
+import { present } from "../../utils/invariant.ts";
+import { capture, captureAsync, discard } from "../../utils/result.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -90,11 +91,14 @@ export class RecordingSession {
   // Runs `action` after the work before it; what it throws is told as
   // `failure`.
   private queue(failure: string, action: () => Promise<boolean>) {
-    const task = this.work.then(action).catch((cause: unknown) => {
-      this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
-      this.port.failed(failure, asError(cause));
-      return false;
-    });
+    const task = captureAsync([Error], () => this.work.then(action)).then(
+      (done) => {
+        if (done.ok) return done.value;
+        this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
+        this.port.failed(failure, done.error);
+        return false;
+      },
+    );
     // The next work runs whatever this one threw.
     this.work = task.catch(() => false);
     return task;
@@ -148,11 +152,10 @@ export class RecordingSession {
       } finally {
         if (!started) {
           // Preparation may finish after navigation or unmount. Never start it.
-          try {
-            await this.port.stop();
-          } catch {
-            /* Native lifetime may already have ended. */
-          }
+          discard(
+            await captureAsync([Error], () => this.port.stop()),
+            "Native lifetime may already have ended.",
+          );
           const uri = this.port.uri();
           if (uri !== null && uri !== "") this.port.remove(uri);
           this.publish(empty());
@@ -163,7 +166,7 @@ export class RecordingSession {
 
   sample() {
     if (this.state.phase !== "recording") return;
-    try {
+    const sampled = capture([Error], () => {
       const status = this.port.status();
       this.publish({
         durationMillis: Math.max(recorded(this.state), status.durationMillis),
@@ -181,9 +184,10 @@ export class RecordingSession {
           return true;
         });
       }
-    } catch (cause) {
+    });
+    if (!sampled.ok) {
       this.setActive(false);
-      this.port.failed("Recording was interrupted.", asError(cause));
+      this.port.failed("Recording was interrupted.", sampled.error);
     }
   }
 
@@ -245,11 +249,10 @@ export class RecordingSession {
         const accepted = await submit(clip, abort.signal);
         if (accepted) {
           this.publish(empty());
-          try {
-            this.port.remove(clip.uri);
-          } catch {
-            /* Accepted turns own their durable audio. */
-          }
+          discard(
+            capture([Error], () => this.port.remove(clip.uri)),
+            "Accepted turns own their durable audio.",
+          );
         } else this.publish({ phase: "ready" });
         return accepted;
       } finally {

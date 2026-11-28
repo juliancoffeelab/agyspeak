@@ -1,5 +1,5 @@
 import type { AudioArbiter } from "../audio.ts";
-import { asError } from "../../utils/invariant.ts";
+import { captureAsync } from "../../utils/result.ts";
 import type { SpeechLanguage, SpeechSelection } from "./language";
 
 export type SpeechOutcome = "finished" | "stopped";
@@ -78,14 +78,11 @@ export class SpeechSession {
       return true;
     const generation = ++this.generation;
     this.publish({ playing: null });
-    try {
-      await this.silence();
-      return true;
-    } catch (cause) {
-      if (generation === this.generation)
-        this.port.failed("Couldn’t stop speech. Try again.", asError(cause));
-      return false;
-    }
+    const stopped = await captureAsync([Error], () => this.silence());
+    if (stopped.ok) return true;
+    if (generation === this.generation)
+      this.port.failed("Couldn’t stop speech. Try again.", stopped.error);
+    return false;
   }
   // Replaces whatever is playing. Nothing starts while recording.
   async play(key: string, prose: string, language: SpeechLanguage | null) {
@@ -98,24 +95,22 @@ export class SpeechSession {
         this.publish({ playing: null });
       }
     };
-    try {
+    const played = await captureAsync([Error], async () => {
       await this.silence();
       if (generation !== this.generation || this.state.recording) return;
       const selection = await this.port.prepare(language);
       if (generation !== this.generation || this.state.recording) return;
       await this.port.speak(prose, selection);
       finish();
-    } catch (cause) {
-      if (generation !== this.generation) return;
-      finish();
-      const error = asError(cause);
-      if (error instanceof SpeechUnavailableError)
-        this.port.refused(error.message);
-      else
-        this.port.failed(
-          "Couldn’t read aloud. Check that a text-to-speech voice is installed on your device.",
-          error,
-        );
-    }
+    });
+    if (played.ok || generation !== this.generation) return;
+    finish();
+    if (played.error instanceof SpeechUnavailableError)
+      this.port.refused(played.error.message);
+    else
+      this.port.failed(
+        "Couldn’t read aloud. Check that a text-to-speech voice is installed on your device.",
+        played.error,
+      );
   }
 }

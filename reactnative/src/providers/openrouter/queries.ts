@@ -6,6 +6,7 @@ import {
   RouterAuthenticationError,
 } from "./metadata.ts";
 import type { RouterModel, RouterUsage } from "./metadata";
+import { captureAsync, discard } from "../../utils/result.ts";
 
 type CatalogStorage = {
   read: () => Promise<RouterModel[]>;
@@ -24,17 +25,17 @@ export function modelCatalogQuery(
     retry: false,
     queryFn: async ({ signal, client }) => {
       if (client.getQueryData<RouterModel[]>(MODEL_CATALOG_KEY) === undefined) {
-        try {
-          return await storage.read();
-        } catch {
-          /* Download the catalog when its saved file is absent or invalid. */
-        }
+        // Download the catalog when its saved file is absent or invalid.
+        const saved = await captureAsync([Error], () => storage.read());
+        if (saved.ok) return saved.value;
       }
       const models = parseModels(
         await routerGet("models", signal, null, fetcher),
       );
-      // Keep the usable in-memory result even if the device cannot write its cache.
-      await storage.write(models).catch(() => undefined);
+      discard(
+        await captureAsync([Error], () => storage.write(models)),
+        "The catalog is kept in memory, and one not saved is downloaded again next launch.",
+      );
       return models;
     },
   });
@@ -79,11 +80,11 @@ export function routerUsageQuery(
       if (credential === null) throw new Error("OpenRouter is not connected.");
       const [key, credits] = await Promise.all([
         routerGet("key", signal, credential.apiKey, fetcher),
-        routerGet("credits", signal, credential.apiKey, fetcher).catch(
-          () => null,
+        captureAsync([Error], () =>
+          routerGet("credits", signal, credential.apiKey, fetcher),
         ),
       ]);
-      return parseUsage(key, credits);
+      return parseUsage(key, credits.ok ? credits.value : null);
     },
   });
 }

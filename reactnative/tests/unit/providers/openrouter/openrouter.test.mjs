@@ -274,16 +274,28 @@ test("aborting propagates to the transport", async () => {
 
 test("QR and clipboard key formats are validated without executing links or accepting arbitrary QR data", () => {
   const key = "sk-or-v1-dummy-valid-key-for-tests";
-  assert.equal(parseKeyInput(`  ${key}\n`), key);
-  assert.equal(parseKeyInput(`Bearer ${key}`), key);
-  assert.equal(
+  const taken = { ok: true, value: key };
+  assert.deepEqual(parseKeyInput(`  ${key}\n`), taken);
+  assert.deepEqual(parseKeyInput(`Bearer ${key}`), taken);
+  assert.deepEqual(
     parseKeyInput(
       JSON.stringify({ type: "agyspeak.openrouter-key", version: 1, key }),
     ),
-    key,
+    taken,
   );
-  assert.throws(() => parseKeyInput("https://example.com"));
-  assert.throws(() => parseKeyInput('{"type":"unrelated","key":"secret"}'));
+  const refused = (error) => ({ ok: false, error });
+  assert.deepEqual(parseKeyInput("https://example.com"), refused("not-a-key"));
+  assert.deepEqual(
+    parseKeyInput('{"type":"unrelated","key":"secret"}'),
+    refused("not-our-qr"),
+  );
+  assert.deepEqual(parseKeyInput(`{"key":"${key}"`), refused("not-our-qr"));
+  assert.deepEqual(
+    parseKeyInput(
+      JSON.stringify({ type: "agyspeak.openrouter-key", version: 1, key: "x" }),
+    ),
+    refused("not-a-key"),
+  );
 });
 
 test("provider errors retain actionable details and redact credentials", async () => {

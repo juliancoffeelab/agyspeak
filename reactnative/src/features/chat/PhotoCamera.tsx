@@ -16,8 +16,9 @@ import X from "lucide-react-native/icons/x";
 import SwitchCamera from "lucide-react-native/icons/switch-camera";
 import { cameraPictureSize } from "./photoInteraction";
 import { removeFile } from "../../device/files";
+import { Failure } from "../../ui/notice/Failure";
 import { showToast } from "../../ui/notice/Toast";
-import { asError } from "../../utils/invariant";
+import { captureAsync } from "../../utils/result";
 
 function remove(uri: string | null) {
   if (uri !== null) removeFile(uri);
@@ -44,6 +45,7 @@ export function PhotoCamera({
     AppState.currentState === "active",
   );
   const [error, setError] = useState<string | null>(null);
+  const [shotFailure, setShotFailure] = useState<Error | null>(null);
   useEffect(() => {
     aliveRef.current = true;
     const subscription = AppState.addEventListener("change", (state) => {
@@ -59,13 +61,12 @@ export function PhotoCamera({
   async function readyCamera() {
     const camera = cameraRef.current;
     if (camera === null) return;
-    try {
-      const sizes = await camera.getAvailablePictureSizesAsync();
-      if (aliveRef.current && cameraRef.current === camera)
-        setSize(cameraPictureSize(sizes));
-    } catch {
-      /* Keep the platform default if size discovery is unavailable. */
-    }
+    const discovered = await captureAsync([Error], async () =>
+      cameraPictureSize(await camera.getAvailablePictureSizesAsync()),
+    );
+    // Keep the platform default if size discovery is unavailable.
+    if (discovered.ok && aliveRef.current && cameraRef.current === camera)
+      setSize(discovered.value);
     if (aliveRef.current && cameraRef.current === camera) setReady(true);
   }
   async function shoot() {
@@ -73,19 +74,22 @@ export function PhotoCamera({
     lockedRef.current = true;
     setWorking(true);
     setError(null);
+    setShotFailure(null);
+    const camera = cameraRef.current;
     try {
-      const shot = await cameraRef.current.takePictureAsync({
-        quality: 0.85,
-        shutterSound: false,
-      });
+      const shot = await captureAsync([Error], () =>
+        camera.takePictureAsync({ quality: 0.85, shutterSound: false }),
+      );
       if (!aliveRef.current) {
-        remove(shot.uri);
+        if (shot.ok) remove(shot.value.uri);
         return;
       }
-      uriRef.current = shot.uri;
-      setPhoto(shot);
-    } catch {
-      if (aliveRef.current) setError("Couldn’t take the photo. Try again.");
+      if (!shot.ok) {
+        setShotFailure(shot.error);
+        return;
+      }
+      uriRef.current = shot.value.uri;
+      setPhoto(shot.value);
     } finally {
       lockedRef.current = false;
       if (aliveRef.current) setWorking(false);
@@ -97,13 +101,15 @@ export function PhotoCamera({
     setWorking(true);
     setError(null);
     try {
-      if ((await onAttach(photo)) && aliveRef.current) onClose();
-    } catch (cause) {
-      showToast({
-        kind: "failure",
-        message: "Couldn’t attach the photo.",
-        cause: asError(cause),
+      const attached = await captureAsync([Error], async () => {
+        if ((await onAttach(photo)) && aliveRef.current) onClose();
       });
+      if (!attached.ok)
+        showToast({
+          kind: "failure",
+          message: "Couldn’t attach the photo.",
+          cause: attached.error,
+        });
     } finally {
       lockedRef.current = false;
       if (aliveRef.current) setWorking(false);
@@ -160,6 +166,16 @@ export function PhotoCamera({
           <Text accessibilityRole="alert" style={styles.error}>
             {error}
           </Text>
+        )}
+        {shotFailure !== null && (
+          <View style={styles.failure}>
+            <Failure
+              message="Couldn’t take the photo."
+              behind={{ kind: "thrown", cause: shotFailure }}
+            >
+              <Failure.Retry onPress={() => void shoot()} />
+            </Failure>
+          </View>
         )}
         <View style={styles.actions}>
           {photo !== null ? (
@@ -255,6 +271,7 @@ const styles = StyleSheet.create({
   label: { color: "white", fontSize: 16 },
   attachLabel: { color: "black", fontSize: 16, fontWeight: "600" },
   error: { color: "white", padding: 16 },
+  failure: { padding: 16 },
   shutter: {
     width: 76,
     height: 76,

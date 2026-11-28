@@ -29,7 +29,7 @@ import type {
 import { notify } from "../../ui/notice/ConfirmDialog";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
-import { asError } from "../../utils/invariant";
+import { captureAsync } from "../../utils/result";
 import { useStore } from "zustand";
 import {
   useChatScope,
@@ -252,9 +252,9 @@ function DraftComposer({
     lockRef.current = true;
     setWorking(true);
     try {
-      await action();
-    } catch (cause) {
-      showToast({ kind: "failure", message: failure, cause: asError(cause) });
+      const done = await captureAsync([Error], action);
+      if (!done.ok)
+        showToast({ kind: "failure", message: failure, cause: done.error });
     } finally {
       lockRef.current = false;
       if (aliveRef.current) setWorking(false);

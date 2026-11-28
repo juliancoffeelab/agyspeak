@@ -10,6 +10,7 @@ import importX from "eslint-plugin-import-x";
 import { createTypeScriptImportResolver } from "eslint-import-resolver-typescript";
 import globals from "globals";
 import tseslint from "typescript-eslint";
+import { catchClauseRule } from "./eslint-rules/catch-clause.mjs";
 import { constantCaseRule } from "./eslint-rules/constant-case.mjs";
 import { migrationBoundaryRule } from "./eslint-rules/migration-boundary.mjs";
 import {
@@ -223,6 +224,7 @@ export default defineConfig([
     plugins: {
       local: {
         rules: {
+          "catch-clause": catchClauseRule,
           "constant-case": constantCaseRule,
           "migration-boundary": migrationBoundaryRule,
           "unused-result": unusedResultRule,
@@ -247,6 +249,12 @@ export default defineConfig([
       "local/unused-result": "error",
       "local/unused-result-disable": "error",
     },
+  },
+  {
+    // Failures are caught through result.ts, the one place that catches.
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["src/utils/result.ts"],
+    rules: { "local/catch-clause": "error" },
   },
   {
     files: ["tests/**"],
