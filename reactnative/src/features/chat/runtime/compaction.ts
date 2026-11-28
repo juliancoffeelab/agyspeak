@@ -1,4 +1,5 @@
 import { tailStart } from "./breaks.ts";
+import { captureAsync } from "../../../utils/result.ts";
 
 // The budget. A chat's limit is the most tokens one of its requests may
 // hold with what it writes: the smaller of this cap and the model's context
@@ -57,18 +58,19 @@ export class TokenizerLoadError extends Error {
 let countTokens: ((text: string) => number) | null = null;
 let loading: Promise<void> | null = null;
 export function loadTokenizer(): Promise<void> {
-  loading ??= import("gpt-tokenizer/encoding/o200k_base").then(
-    (tokenizer) => {
-      // Text that spells a special token is counted as plain text.
-      const plain = { disallowedSpecial: new Set<string>() };
-      countTokens = (text) => tokenizer.countTokens(text, plain);
-      checkFloor();
-    },
-    (cause: unknown) => {
+  loading ??= captureAsync(
+    [Error],
+    () => import("gpt-tokenizer/encoding/o200k_base"),
+  ).then((tokenizer) => {
+    if (!tokenizer.ok) {
       loading = null;
-      throw new TokenizerLoadError(cause);
-    },
-  );
+      throw new TokenizerLoadError(tokenizer.error);
+    }
+    // Text that spells a special token is counted as plain text.
+    const plain = { disallowedSpecial: new Set<string>() };
+    countTokens = (text) => tokenizer.value.countTokens(text, plain);
+    checkFloor();
+  });
   return loading;
 }
 export function textTokens(text: string): number {
