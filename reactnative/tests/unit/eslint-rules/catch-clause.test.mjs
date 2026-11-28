@@ -61,8 +61,8 @@ TESTER.run("catch-clause", catchClauseRule, {
     valid(
       "try { a(); } catch (cause) { switch (x) { case true: break; } throw cause; }",
     ),
-    // The queue tail, and `.then` without a failure handler.
-    valid("void p.catch(() => undefined); void p.then(f);"),
+    // `.then` without a failure handler.
+    valid("void p.then(f); void p.then(f).finally(a);"),
     // Not a promise's: whatever the argument.
     valid(
       "schema.catch(undefined); schema.catch(() => null); schema.catch(fail);",
@@ -97,6 +97,8 @@ TESTER.run("catch-clause", catchClauseRule, {
     // `.then` with a failure handler, any of them.
     handler("void p.then(f, (cause) => b(cause));"),
     handler("void p.then(f, () => undefined);"),
+    // The old queue tail, and a `.catch` with no handler at all.
+    handler("void p.catch(() => undefined); void p.catch();", 2),
     // A maybe-promise and a thenable are promises all the same.
     handler("void maybe?.catch(() => null); void thenable.then(f, fail);", 2),
     handler("stream.then(f, fail);"),

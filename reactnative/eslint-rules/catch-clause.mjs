@@ -8,14 +8,12 @@ import ts from "typescript";
 // another way, a `return`, or a `break` or `continue` out of it (one in a
 // function or loop of its own doesn't leave it).
 //
-// A promise's failure handler is the same thing as a clause, whether it
-// reads the failure or supplies a value in its place, so on a promise-like
-// (a value with a callable `then`) `.then(onValue, onFailure)` is reported,
-// and so is `.catch(handler)`, except spelled exactly
-// `.catch(() => undefined)`. That one is a stopgap for the queue tails,
-// which keep a chain of work going past a failure that its own caller
-// handles. A `.catch` on anything else, such as a zod schema, isn't a
-// promise's. Needs type information.
+// A promise's failure handler is the same thing as a clause, whatever it
+// does with the failure, so on a promise-like (a value with a callable
+// `then`) every `.catch(…)` and every `.then(onValue, onFailure)` is
+// reported. Work that must go on past a failure runs through `serial`
+// (src/utils/serial.ts). A `.catch` on anything else, such as a zod
+// schema, isn't a promise's. Needs type information.
 
 const FUNCTIONS = new Set([
   "FunctionDeclaration",
@@ -57,17 +55,6 @@ function rethrows(clause, keys) {
     last.argument.type === "Identifier" &&
     last.argument.name === clause.param.name &&
     !leaves(statements.slice(0, -1), keys, 0, 0)
-  );
-}
-
-// Whether `handler` is the queue tail's `() => undefined`.
-function isQueueTail(handler) {
-  return (
-    handler.type === "ArrowFunctionExpression" &&
-    !handler.async &&
-    handler.params.length === 0 &&
-    handler.body.type === "Identifier" &&
-    handler.body.name === "undefined"
   );
 }
 
@@ -122,17 +109,10 @@ export const catchClauseRule = {
         const callee = node.callee;
         if (callee.type !== "MemberExpression" || callee.computed) return;
         const name = callee.property.name;
-        const handler =
-          name === "catch" && !isQueueTail(node.arguments[0] ?? {})
-            ? node.arguments[0]
-            : name === "then"
-              ? node.arguments[1]
-              : undefined;
-        if (
-          handler !== undefined &&
-          isPromiseLike(checker, typeOf(callee.object))
-        )
-          context.report({ node: handler, messageId: "handler" });
+        const handles =
+          name === "catch" || (name === "then" && node.arguments.length > 1);
+        if (handles && isPromiseLike(checker, typeOf(callee.object)))
+          context.report({ node: callee.property, messageId: "handler" });
       },
     };
   },
