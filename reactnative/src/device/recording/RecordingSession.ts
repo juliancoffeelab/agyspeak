@@ -100,6 +100,7 @@ export class RecordingSession {
       },
     );
     // The next work runs whatever this one threw.
+    // eslint-disable-next-line local/catch-clause -- A queue tail spelled otherwise, left as it is while the tails are discussed.
     this.work = task.catch(() => false);
     return task;
   }

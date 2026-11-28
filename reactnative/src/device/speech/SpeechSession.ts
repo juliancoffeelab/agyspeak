@@ -66,6 +66,7 @@ export class SpeechSession {
       .finally(() => {
         this.pendingStops--;
       });
+    // eslint-disable-next-line local/catch-clause -- A queue tail spelled otherwise, left as it is while the tails are discussed.
     this.stopping = stop.catch(() => {});
     return stop;
   }
