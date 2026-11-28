@@ -12,7 +12,11 @@ import { test } from "node:test";
 // with. A block runs as one module after its types are stripped, the way
 // Node runs TypeScript, so it checks behaviour, not types (types are checked
 // by tests/types/result.ts). It sees every export of these modules.
-const MODULES = ["src/utils/result.ts", "src/utils/invariant.ts"];
+const MODULES = [
+  "src/utils/result.ts",
+  "src/utils/invariant.ts",
+  "src/utils/serial.ts",
+];
 
 const DECLARATION =
   /^export (?:abstract )?(class|function|const|type|interface) (\w+)/;

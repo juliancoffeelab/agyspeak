@@ -1,3 +1,5 @@
+import ts from "typescript";
+
 // A failure is caught with `capture` or `catching` (src/utils/result.ts) and
 // the classes expected there, and one dropped on purpose goes through
 // `discard`: see the handling-failures skill. So a `catch` clause stays only
@@ -6,13 +8,12 @@
 // another way, a `return`, or a `break` or `continue` out of it (one in a
 // function or loop of its own doesn't leave it).
 //
-// A handler of a promise's failure is the same thing as a clause, so
-// `.catch(handler)` and `.then(onValue, handler)` are reported when the
-// handler reads the failure: a function with a parameter, or one passed by
-// name. One that reads nothing, such as `.catch(() => undefined)` keeping a
-// queue going, stays. Without type information any `.catch` counts, a zod
-// schema's included, though `.catch(undefined)` and other literals aren't
-// handlers.
+// A promise's failure handler is the same thing as a clause, whatever it
+// does with the failure, so on a promise-like (a value with a callable
+// `then`) every `.catch(…)` and every `.then(onValue, onFailure)` is
+// reported. Work that must go on past a failure runs through `serial`
+// (src/utils/serial.ts). A `.catch` on anything else, such as a zod
+// schema, isn't a promise's. Needs type information.
 
 const FUNCTIONS = new Set([
   "FunctionDeclaration",
@@ -57,12 +58,22 @@ function rethrows(clause, keys) {
   );
 }
 
-// Whether `handler` reads the failure it is given.
-function readsFailure(handler) {
-  if (handler === undefined) return false;
-  if (FUNCTIONS.has(handler.type)) return handler.params.length > 0;
-  if (handler.type === "Identifier") return handler.name !== "undefined";
-  return handler.type === "MemberExpression";
+// Whether a value of `type`, null and undefined aside, has a callable `then`.
+function isPromiseLike(checker, type) {
+  const members = (type.isUnion() ? type.types : [type]).filter(
+    (member) =>
+      !(
+        member.flags &
+        (ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void)
+      ),
+  );
+  return members.some((member) => {
+    const then = member.getProperty("then");
+    return (
+      then !== undefined &&
+      checker.getTypeOfSymbol(then).getCallSignatures().length > 0
+    );
+  });
 }
 
 const HOW =
@@ -78,10 +89,16 @@ export const catchClauseRule = {
     schema: [],
     messages: {
       clause: `${HOW} A \`catch\` clause is only for acting on what it caught and rethrowing it.`,
-      handler: `${HOW} A failure handler that reads the failure is a \`catch\` clause all the same.`,
+      handler: `${HOW} A promise's failure handler is a \`catch\` clause all the same.`,
     },
   },
   create(context) {
+    const services = context.sourceCode.parserServices;
+    if (!services?.program)
+      throw new Error("local/catch-clause needs type information.");
+    const checker = services.program.getTypeChecker();
+    const typeOf = (node) =>
+      checker.getTypeAtLocation(services.esTreeNodeToTSNodeMap.get(node));
     const keys = context.sourceCode.visitorKeys;
     return {
       CatchClause(node) {
@@ -92,14 +109,10 @@ export const catchClauseRule = {
         const callee = node.callee;
         if (callee.type !== "MemberExpression" || callee.computed) return;
         const name = callee.property.name;
-        const handler =
-          name === "catch"
-            ? node.arguments[0]
-            : name === "then"
-              ? node.arguments[1]
-              : undefined;
-        if (readsFailure(handler))
-          context.report({ node: handler, messageId: "handler" });
+        const handles =
+          name === "catch" || (name === "then" && node.arguments.length > 1);
+        if (handles && isPromiseLike(checker, typeOf(callee.object)))
+          context.report({ node: callee.property, messageId: "handler" });
       },
     };
   },

@@ -21,7 +21,7 @@ import {
 } from "../features/chat/runtime/responseSpeech";
 import type { SpeechSession } from "../device/speech/SpeechSession";
 import { speechVoicesQuery } from "../device/speech/voices";
-import { captureAsync, discard } from "../utils/result";
+import { captureAsync, discard, orThrow } from "../utils/result";
 import {
   createOpenRouterConnection,
   type OpenRouterConnection,
@@ -123,12 +123,12 @@ export async function openResources(
         );
     });
     // The tokenizer loads beside the chat's storage, which sizing waits for.
-    const tokenizer = loadTokenizer();
-    // Awaited below; a storage failure first leaves it handled.
-    tokenizer.catch(() => undefined);
+    // Its outcome is read once storage is ready; a storage failure first
+    // leaves it unread.
+    const tokenizer = captureAsync([Error], () => loadTokenizer());
     const store = new ChatRepository(db, randomUUID);
     await store.initialize();
-    await tokenizer;
+    orThrow(await tokenizer);
     const catalog = () =>
       queryClient.getQueryData<RouterModel[]>(MODEL_CATALOG_KEY);
     const controller = new ChatWorkspace({

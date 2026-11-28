@@ -251,9 +251,9 @@ export default defineConfig([
     },
   },
   {
-    // Failures are caught through result.ts, the one place that catches.
+    // Failures are caught through src/utils, through result.ts and serial.ts.
     files: ["src/**/*.{ts,tsx}"],
-    ignores: ["src/utils/result.ts"],
+    ignores: ["src/utils/**"],
     rules: { "local/catch-clause": "error" },
   },
   {
