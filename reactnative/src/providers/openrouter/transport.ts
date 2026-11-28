@@ -1,5 +1,6 @@
 import { createParser } from "eventsource-parser";
 import { z } from "zod";
+import { capture } from "../../utils/result.ts";
 
 // Provider-owned request types. Chat maps its records into these.
 export type AudioPayload = { data: string; format: string };
@@ -214,17 +215,15 @@ function providerError(status: number, body: unknown, apiKey: string) {
   if (message !== "") details.push(message);
   const raw = error?.metadata?.raw;
   if (raw !== undefined) {
-    try {
-      const nested = nestedError.safeParse(JSON.parse(raw));
-      if (nested.success)
-        details.push(
-          "error" in nested.data
-            ? nested.data.error.message
-            : nested.data.message,
-        );
-    } catch {
-      /* Keep the public message; never display an arbitrary raw body. */
-    }
+    // Keep the public message; never display an arbitrary raw body.
+    const json = capture([SyntaxError], (): unknown => JSON.parse(raw));
+    const nested = nestedError.safeParse(json.ok ? json.value : undefined);
+    if (nested.success)
+      details.push(
+        "error" in nested.data
+          ? nested.data.error.message
+          : nested.data.message,
+      );
   }
   const detail = [...new Set(details)]
     .join(" ")
