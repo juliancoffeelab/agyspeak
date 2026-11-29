@@ -137,19 +137,13 @@ test("a saved message's draft shows what its write left there, even what a write
     const draft = controller.state.getState().open.draft;
     await draft.addPhotos([MOCK_JPEG_PHOTO]);
     const [photo] = draft.getPhotos();
-    // A write that takes neither the message's text nor its photo from
-    // the draft, as a broken one might.
+    // A write that takes the message's text but not its photo from the
+    // draft, as a broken one might.
     const write = store.writeLog.bind(store);
     store.writeLog = (chatId, keep, entries, sent, ...rest) =>
-      write(
-        chatId,
-        keep,
-        entries,
-        sent && { ...sent, photos: [], audio: { key: "0" } },
-        ...rest,
-      );
+      write(chatId, keep, entries, sent && { ...sent, photos: [] }, ...rest);
     assert.equal(await say(controller, "caption"), "saved");
-    assert.equal(draft.value.text, "caption");
+    assert.equal(draft.value.text, "");
     assert.deepEqual(draft.getPhotos(), [photo]);
     assert.deepEqual(savedPhotos(sqlite, "chat"), [photo]);
   } finally {
@@ -390,6 +384,26 @@ test("photo drafts survive reopening, stay with their chat, and go with it", asy
     await store.addPhotoDraft(fresh, [{ ...MOCK_JPEG_PHOTO, width: 200 }]);
     assert.equal(savedPhotos(connection.sqlite, fresh)[0].width, 200);
     assert.equal(savedPhotos(connection.sqlite, id)[0].width, 100);
+    // A chat's message can't take another chat's photo: nothing is written.
+    const foreign = {
+      kind: "user",
+      text: "",
+      audio: null,
+      photos: metadata.map(({ key, width, height, encodedLength }) => ({
+        key,
+        width,
+        height,
+        encodedLength,
+      })),
+      postedAt: 2,
+    };
+    await assert.rejects(
+      store.writeLog(fresh, 0, [foreign], foreign, "vision", 2),
+      /isn’t in its chat’s draft/,
+    );
+    assert.deepEqual(savedPhotos(connection.sqlite, id), metadata);
+    assert.equal(savedPhotos(connection.sqlite, fresh).length, 1);
+    assert.equal((await store.activate(fresh)).chat.log.length, 0);
     await store.remove(id);
     assert.equal(savedPhotos(connection.sqlite, id).length, 0);
     await assert.rejects(
