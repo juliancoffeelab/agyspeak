@@ -9,12 +9,17 @@ import {
 } from "./machine.ts";
 import type { Entry, RequestMessage, UserEntry } from "./log.ts";
 import { StreamingText } from "./StreamingText.ts";
-import type { ChatList } from "../storage/repository.ts";
+import type {
+  ChatList,
+  DraftContents,
+  WrittenLog,
+} from "../storage/repository.ts";
 import {
   ProviderError,
   type ProviderMessage,
   type StreamReply,
 } from "../../../providers/openrouter/transport.ts";
+import { captureAsync } from "../../../utils/result.ts";
 
 // Carries out one chat's effects and steps its machine with what they
 // return. It holds no rules of its own: whether something may happen, and
@@ -28,18 +33,19 @@ export type RuntimePorts = {
   reply: StreamReply;
   readMedia: (keys: readonly string[]) => Promise<Map<string, string>>;
   // Writes the log as a write effect says, taking `sent` from the draft
-  // in the same transaction.
+  // in the same transaction, and reads what it left.
   writeLog: (
     keep: number,
     entries: readonly Entry[],
     sent: UserEntry | null,
     model: string,
     now: number,
-  ) => Promise<ChatList>;
+  ) => Promise<WrittenLog>;
   // A write's result: the list of chats as it left it.
   onList: (list: ChatList) => void;
-  // A message sent from the chat, now saved.
-  onSaved: (message: UserEntry) => void;
+  // A message sent from the chat, now saved, and its chat's draft as the
+  // write of it left it.
+  onSaved: (message: UserEntry, draft: DraftContents) => void;
   // A message the chat gives back to be edited.
   onReturned: (message: UserEntry) => void;
   now: () => number;
@@ -61,38 +67,34 @@ export type ChatView = {
   thumbnails: Readonly<Record<string, string>>;
 };
 
-const errorText = (cause: unknown) =>
-  cause instanceof Error ? cause.message : String(cause);
-
 // The provider messages of `messages`, their media read from storage.
 export async function providerMessages(
   messages: readonly RequestMessage[],
   readMedia: RuntimePorts["readMedia"],
 ): Promise<ProviderMessage[]> {
-  const keys = messages.flatMap((message) => [
-    ...(message.audio ? [message.audio.key] : []),
-    ...(message.photos ?? []).map((photo) => photo.key),
-  ]);
-  const media = keys.length ? await readMedia(keys) : new Map<string, string>();
+  const keys = messages.flatMap((message) =>
+    message.media.map((media) =>
+      media.kind === "audio" ? media.audio.key : media.photo.key,
+    ),
+  );
+  const read = keys.length ? await readMedia(keys) : new Map<string, string>();
   const bytes = (key: string) => {
-    const data = media.get(key);
+    const data = read.get(key);
     if (data === undefined) throw new Error(`Media ${key} wasn’t read.`);
     return data;
   };
   return messages.map((message) => ({
     role: message.role,
     text: message.text,
-    ...(message.audio
-      ? {
-          audio: {
-            data: bytes(message.audio.key),
-            format: message.audio.format,
-          },
-        }
-      : {}),
-    ...(message.photos?.length
-      ? { photos: message.photos.map((photo) => ({ data: bytes(photo.key) })) }
-      : {}),
+    media: message.media.map((media) =>
+      media.kind === "audio"
+        ? {
+            kind: "audio" as const,
+            data: bytes(media.audio.key),
+            format: media.audio.format,
+          }
+        : { kind: "photo" as const, data: bytes(media.photo.key) },
+    ),
   }));
 }
 
@@ -167,21 +169,30 @@ export class ChatRuntime {
     } else if (effect.kind === "write") {
       const now = this.ports.now();
       const model = this.chat.model.id;
-      this.writing = this.ports
-        .writeLog(effect.keep, effect.entries, effect.sent, model, now)
-        .then(
-          (list) => {
-            if (this.disposed) return;
-            this.ports.onList(list);
-            this.dispatch({ kind: "saved" });
-            if (effect.sent) this.ports.onSaved(effect.sent);
-          },
-          (cause: unknown) => {
-            if (this.disposed) return;
-            console.error("Couldn’t save the chat.", cause);
-            this.dispatch({ kind: "save-failed", cause });
-          },
-        );
+      this.writing = captureAsync([Error], () =>
+        this.ports.writeLog(
+          effect.keep,
+          effect.entries,
+          effect.sent,
+          model,
+          now,
+        ),
+      ).then((written) => {
+        if (!written.ok) {
+          if (this.disposed) return;
+          console.error("Couldn’t save the chat.", written.error);
+          this.dispatch({ kind: "save-failed", cause: written.error });
+          return;
+        }
+        const { list, draft } = written.value;
+        // A message saved is answered even as the chat closes, so its
+        // draft knows it is taken.
+        if (!this.disposed) {
+          this.ports.onList(list);
+          this.dispatch({ kind: "saved" });
+        }
+        if (effect.sent !== null) this.ports.onSaved(effect.sent, draft);
+      });
     } else void this.request(effect);
   }
 
@@ -191,57 +202,60 @@ export class ChatRuntime {
     const sent = performance.now();
     if (effect.purpose === "reply") this.replies.set(effect.id, sent);
     const stream = effect.purpose === "reply" ? new StreamingText() : null;
-    if (stream) {
+    if (stream !== null) {
       this.closeStream();
       this.view.setState({ stream });
     }
     try {
-      const apiKey = this.ports.apiKey();
-      if (apiKey === null) throw new Error(NOT_CONNECTED);
-      const messages = await providerMessages(
-        effect.messages,
-        this.ports.readMedia,
-      );
-      if (abort.signal.aborted) return;
-      const completion = await this.ports.reply(
-        messages,
-        {
-          apiKey,
-          model: effect.model,
-          sessionId: this.view.getState().id,
-          maxTokens: effect.maxTokens,
-        },
-        abort.signal,
-        (text) => {
-          stream?.update(text);
-          this.dispatch({ kind: "chunk", request: effect.id, text });
-        },
-      );
-      console.info(
-        `OpenRouter ${effect.purpose} by ${completion.model}`,
-        completion.usage,
-      );
-      this.finish(stream);
-      this.dispatch({
-        kind: "completed",
-        request: effect.id,
-        completion,
-        elapsedMillis: since(sent),
+      const done = await captureAsync([Error], async () => {
+        const apiKey = this.ports.apiKey();
+        if (apiKey === null) throw new Error(NOT_CONNECTED);
+        const messages = await providerMessages(
+          effect.messages,
+          this.ports.readMedia,
+        );
+        if (abort.signal.aborted) return;
+        const completion = await this.ports.reply(
+          messages,
+          {
+            apiKey,
+            model: effect.model,
+            sessionId: this.view.getState().id,
+            maxTokens: effect.maxTokens,
+          },
+          abort.signal,
+          (text) => {
+            stream?.update(text);
+            this.dispatch({ kind: "chunk", request: effect.id, text });
+          },
+        );
+        console.info(
+          `OpenRouter ${effect.purpose} by ${completion.model}`,
+          completion.usage,
+        );
+        this.finish(stream);
+        this.dispatch({
+          kind: "completed",
+          request: effect.id,
+          completion,
+          elapsedMillis: since(sent),
+        });
       });
-    } catch (cause) {
+      if (done.ok) return;
       this.finish(stream);
       // A stopped request was settled by the machine when it was stopped.
       if (abort.signal.aborted || this.disposed) return;
-      console.error(`OpenRouter ${effect.purpose} failed.`, cause);
+      const error = done.error;
+      console.error(`OpenRouter ${effect.purpose} failed.`, error);
       this.dispatch({
         kind: "request-failed",
         request: effect.id,
-        error: errorText(cause),
+        error: error.message,
         providerError:
-          cause instanceof ProviderError
-            ? { message: cause.providerMessage }
+          error instanceof ProviderError
+            ? { message: error.providerMessage }
             : null,
-        cause,
+        cause: error,
         elapsedMillis: since(sent),
       });
     } finally {

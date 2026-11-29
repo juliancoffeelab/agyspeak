@@ -83,7 +83,7 @@ export function parseModels(value: unknown): RouterModel[] {
     if (!item.endpoints.includes("/api/v1/chat/completions")) continue;
     const inputs = item.architecture?.input_modalities;
     const outputs = item.architecture?.output_modalities;
-    if (outputs && !outputs.includes("text")) continue;
+    if (outputs !== undefined && !outputs.includes("text")) continue;
     models.push({
       inputPrice: item.pricing?.prompt ?? null,
       outputPrice: item.pricing?.completion ?? null,
@@ -194,7 +194,7 @@ export async function routerGet(
   try {
     const response = await fetcher(`https://openrouter.ai/api/v1/${path}`, {
       signal: controller.signal,
-      headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
+      headers: apiKey !== null ? { Authorization: `Bearer ${apiKey}` } : {},
     });
     if (response.status === 401 || response.status === 403)
       throw new RouterAuthenticationError("OpenRouter rejected this key.");

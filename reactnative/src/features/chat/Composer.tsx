@@ -19,16 +19,17 @@ import X from "lucide-react-native/icons/x";
 import { useRecording } from "./useRecording";
 import { PhotoCamera } from "./PhotoCamera";
 import { AttachmentMenu } from "./AttachmentMenu";
-import { usePhotoAttachments } from "./usePhotoAttachments";
+import { edited, usePhotoAttachments } from "./usePhotoAttachments";
 import { recordingSeconds } from "./runtime/compaction";
 import type {
   AudioInput,
   PhotoAttachment,
-  PhotoInput,
   PhotoReference,
 } from "./storage/contracts";
-import { notify } from "../../ui/notice";
+import { notify } from "../../ui/notice/ConfirmDialog";
+import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
+import { captureAsync } from "../../utils/result";
 import { useStore } from "zustand";
 import {
   useChatScope,
@@ -39,7 +40,7 @@ import {
 import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
-import { LiveAudioWaveform, audioTime } from "./AudioWaveform";
+import { LiveAudioWaveform, audioLength } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
 // fresh composer session.
@@ -60,8 +61,7 @@ function Composer({
   // What runs in the chat is stopped from here, a message waiting for room
   // as a reply is.
   const pending = useOpenChat((view) => refusal(view.chat, "stop") === null);
-  // The chat as the send is checked against; checks are read again when it
-  // changes.
+  // The chat a send is checked against, so checks follow it.
   const chat = useOpenChat((view) => view.chat);
   const connected = useStore(
     connection.state,
@@ -76,7 +76,7 @@ function Composer({
     <DraftComposer
       key={draft.key}
       draft={draft}
-      sendIssue={(message) => (chat ? commands.sendIssue(message) : null)}
+      sendIssue={(message) => commands.sendIssue(chat, message)}
       onOpenPhoto={onOpenPhoto}
       audioIssue={audioIssue}
       imageIssue={imageIssue}
@@ -84,12 +84,13 @@ function Composer({
       disabled={busy}
       connected={connected}
       pending={pending}
-      onSendText={(text, photos) => commands.send(text, photos).then(sent)}
+      onSendText={() => commands.send().then(sent)}
       onStopReply={() => {
         const refused = commands.command({ kind: "stop" });
-        if (refused) notify("Couldn’t stop", refused);
+        if (refused !== null) showToast({ kind: "note", text: refused });
       }}
-      onSend={(audio) => commands.sendAudio(audio).then(sent)}
+      onStageRecording={(audio) => commands.stageRecording(audio)}
+      onSendRecording={() => commands.sendRecording().then(sent)}
     />
   );
 }
@@ -158,7 +159,12 @@ type Props = {
   sendIssue: (
     message:
       | { kind: "text"; text: string; photos: readonly PhotoAttachment[] }
-      | { kind: "recording"; durationMillis: number; format: string },
+      | {
+          kind: "recording";
+          format: string;
+          encodedLength: number;
+          durationMillis: number | null;
+        },
   ) => string | null;
   audioIssue: string | null;
   imageIssue: string | null;
@@ -167,9 +173,10 @@ type Props = {
   // Whether a saved key is ready to send with; only sending waits for it.
   connected: boolean;
   pending: boolean;
-  onSendText: (text: string, photos: PhotoInput[]) => Promise<TurnResult>;
+  onSendText: () => Promise<TurnResult>;
   onStopReply: () => void;
-  onSend: (audio: AudioInput) => Promise<TurnResult>;
+  onStageRecording: (audio: AudioInput) => Promise<boolean>;
+  onSendRecording: () => Promise<TurnResult>;
 };
 
 function DraftComposer({
@@ -184,11 +191,22 @@ function DraftComposer({
   pending,
   onSendText,
   onStopReply,
-  onSend,
+  onStageRecording,
+  onSendRecording,
 }: Props) {
   const colors = useColors();
   const { budget } = useChatModel();
-  const recording = useRecording(active, onSend);
+  const recording = useRecording(active, onStageRecording);
+  // The draft's recording, saved; a clip just recorded is the session's
+  // until it is sent, which saves it here first.
+  const saved = useSyncExternalStore(draft.subscribe, draft.getRecording);
+  // While a message is sent from the draft, what it holds is the message's:
+  // nothing of it is shown or edited, and the field's text is left as it
+  // is, cleared once the message is saved.
+  const sending = useSyncExternalStore(draft.subscribe, () => draft.sending);
+  // A text send here: its field stays hidden until it is cleared.
+  const [clearing, setClearing] = useState(false);
+  const hidden = sending || clearing;
   const images = usePhotoAttachments(active, draft);
   const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<TextInputInstance>(null);
@@ -197,8 +215,13 @@ function DraftComposer({
   // the live draft there would write the field's own text back to it a
   // moment late, which can break a word a predictive keyboard is composing
   // and lose keys. The field gets the draft as it was when this composer was
-  // made; a restored draft is written to it directly.
-  const [initialText] = useState(() => draft.value.text);
+  // made, and keeps its text while a message is sent. A field made again
+  // shows the text a saved message left in the draft (see `send`).
+  const [field, setField] = useState(() => ({
+    key: 0,
+    text: draft.value.text,
+  }));
+  const { key: fieldKey, text: fieldText } = field;
   const hasText = useSyncExternalStore(
     draft.subscribe,
     () => draft.value.text.trim().length > 0,
@@ -212,7 +235,6 @@ function DraftComposer({
     }),
   );
   const [working, setWorking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const lockRef = useRef(false);
   const aliveRef = useRef(true);
 
@@ -222,84 +244,94 @@ function DraftComposer({
       aliveRef.current = false;
     };
   }, []);
-  // A message given back to the draft is written to the field.
-  useEffect(
-    () =>
-      draft.onRestored((text) => inputRef.current?.setNativeProps({ text })),
-    [draft],
-  );
 
-  async function run(action: () => Promise<void>) {
+  // Runs one action of the composer at a time; what it throws is told as
+  // `failure`.
+  async function run(action: () => Promise<void>, failure: string) {
     if (lockRef.current) return;
     lockRef.current = true;
     setWorking(true);
-    setError(null);
     try {
-      await action();
-    } catch (cause) {
-      if (aliveRef.current)
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Couldn’t read the attachment. Please try again.",
-        );
+      const done = await captureAsync([Error], action);
+      if (!done.ok)
+        showToast({ kind: "failure", message: failure, cause: done.error });
     } finally {
       lockRef.current = false;
       if (aliveRef.current) setWorking(false);
     }
   }
 
+  async function sendRecording() {
+    if (aliveRef.current && !draft.suspended) await onSendRecording();
+  }
   async function send() {
-    if (hasAudio) await recording.send();
-    else {
-      const photos = images.photos.length ? await images.read() : [];
-      if (!aliveRef.current || draft.suspended || !images.isActive()) return;
-      await draft.submit(
-        (text) => onSendText(text, photos),
-        () => {
-          inputRef.current?.clear();
-        },
-        (text) => {
-          if (!aliveRef.current) return;
-          inputRef.current?.setNativeProps({ text });
-        },
-        images.photos.length > 0,
-      );
+    if (saved !== null) await sendRecording();
+    else if (hasAudio) {
+      if (await recording.send()) await sendRecording();
+    } else {
+      setClearing(true);
+      try {
+        // Saved, the field shows what the write left in the draft: nothing,
+        // as a message's write leaves it, or else a field made with it.
+        if ((await onSendText()) === "saved" && aliveRef.current) {
+          const left = draft.value.text;
+          if (left === "") inputRef.current?.clear();
+          else setField((shown) => ({ key: shown.key + 1, text: left }));
+        }
+      } finally {
+        if (aliveRef.current) setClearing(false);
+      }
     }
   }
 
-  function explain(message: string) {
-    notify("Input unavailable", message);
+  function explain(reason: string) {
+    notify({ title: "Input unavailable", reason });
   }
 
   const capture = recording.state;
-  const hasAudio = capture.phase === "recording" || capture.clip !== null;
+  const hasAudio =
+    saved !== null || capture.phase === "recording" || capture.clip !== null;
+  const shownAudio = hasAudio && !hidden;
   const canSend = hasAudio || hasText || images.photos.length > 0;
   // With nothing typed or attached the primary button records.
   const primaryIssue = pending
     ? null
     : !canSend || hasAudio
-      ? sendIssue({
-          kind: "recording",
-          // A recording's size is exact once its length is known.
-          durationMillis:
-            capture.clip?.durationMillis ?? capture.durationMillis,
-          format: capture.clip?.format ?? "m4a",
-        })
+      ? sendIssue(
+          saved !== null
+            ? {
+                kind: "recording",
+                format: saved.format,
+                encodedLength: saved.encodedLength,
+                durationMillis: saved.durationMillis,
+              }
+            : {
+                kind: "recording",
+                format: capture.clip?.format ?? "m4a",
+                // Not saved yet, its size is unknown: a recording's length
+                // is its duration, and a picked file's is checked as it is
+                // saved.
+                encodedLength: 0,
+                durationMillis: capture.durationMillis,
+              },
+        )
       : textIssue;
   async function chooseAttachment(source: "camera" | "photos" | "audio") {
     setMenuOpen(false);
     const issue = source === "audio" ? audioIssue : imageIssue;
-    if (issue) {
+    if (issue !== null) {
       explain(issue);
       return;
     }
     if (source === "audio") {
       if (images.photos.length) {
-        explain("Send or remove your photos before attaching audio.");
+        showToast({
+          kind: "note",
+          text: "Send or remove your photos before attaching audio.",
+        });
         return;
       }
-      await recording.attach();
+      if (await recording.attach()) await sendRecording();
     } else await images.pick(source);
   }
   const blocked =
@@ -307,7 +339,8 @@ function DraftComposer({
     working ||
     images.picking ||
     capture.phase === "preparing" ||
-    capture.phase === "sending";
+    capture.phase === "sending" ||
+    hidden;
   // A send stays in progress until its message is saved, and Stop is how
   // one that waits for room is taken back, so only `disabled` blocks Stop.
   const primaryBlocked = pending ? disabled : blocked || !connected;
@@ -326,22 +359,31 @@ function DraftComposer({
           imageIssue={imageIssue}
           onClose={() => setMenuOpen(false)}
           onChoose={(source) => {
-            void run(() => chooseAttachment(source));
+            void run(
+              () => chooseAttachment(source),
+              "Couldn’t add the attachment.",
+            );
           }}
         />
       )}
-      {images.photos.length > 0 && (
+      {images.photos.length > 0 && !hidden && (
         <ScrollView
           horizontal
           style={styles.previewStrip}
           contentContainerStyle={styles.previews}
         >
           {images.photos.map((photo, index) => (
-            <View key={photo.id}>
+            <View key={photo.key}>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Open attached photo ${index + 1}`}
-                onPress={() => onOpenPhoto({ id: photo.id, draft: true })}
+                onPress={() =>
+                  onOpenPhoto({
+                    key: photo.key,
+                    width: photo.width,
+                    height: photo.height,
+                  })
+                }
               >
                 <Image
                   source={{ uri: `data:image/jpeg;base64,${photo.thumbnail}` }}
@@ -354,7 +396,10 @@ function DraftComposer({
                 accessibilityLabel={`Remove photo ${index + 1}`}
                 disabled={blocked || pending}
                 onPress={() => {
-                  void run(() => images.remove(photo.id));
+                  void run(
+                    () => images.remove(photo.key),
+                    "Couldn’t remove the photo.",
+                  );
                 }}
                 style={[styles.removePhoto, { backgroundColor: colors.button }]}
               >
@@ -365,21 +410,22 @@ function DraftComposer({
         </ScrollView>
       )}
 
-      {(error ?? capture.error) !== null && (
-        <Text
-          accessibilityRole="alert"
-          style={[styles.error, { color: colors.text }]}
-        >
-          {error ?? capture.error}
-        </Text>
-      )}
       <View style={styles.row}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={hasAudio ? "Discard recording" : "Add attachment"}
+          accessibilityLabel={
+            shownAudio ? "Discard recording" : "Add attachment"
+          }
           disabled={blocked || pending}
           onPress={() => {
-            if (hasAudio) void recording.discard();
+            if (saved !== null)
+              void run(async () => {
+                edited(
+                  await draft.removeRecording(),
+                  "Couldn’t discard the recording.",
+                );
+              }, "Couldn’t discard the recording.");
+            else if (hasAudio) void recording.discard();
             else setMenuOpen(true);
           }}
           style={[
@@ -387,26 +433,42 @@ function DraftComposer({
             { opacity: blocked || pending ? 0.35 : 1 },
           ]}
         >
-          {hasAudio ? (
+          {shownAudio ? (
             <X size={22} strokeWidth={2} color={colors.muted} />
           ) : (
             <Plus size={22} strokeWidth={2} color={colors.muted} />
           )}
         </Pressable>
-        {hasAudio && (
+        {shownAudio && (
           <View style={styles.recording}>
             <View style={styles.wave}>
-              <LiveAudioWaveform levels={capture.levels} color={colors.text} />
+              <LiveAudioWaveform
+                levels={saved !== null ? (saved.levels ?? []) : capture.levels}
+                color={colors.text}
+              />
             </View>
             <Text style={[styles.timer, { color: colors.muted }]}>
-              {audioTime(capture.durationMillis)}
+              {saved !== null
+                ? audioLength(saved.durationMillis, saved.format)
+                : audioLength(
+                    capture.durationMillis,
+                    capture.clip?.format ?? "m4a",
+                  )}
             </Text>
           </View>
         )}
+        {hidden && (
+          <Text
+            style={[styles.input, styles.placeholder, { color: colors.muted }]}
+          >
+            Message…
+          </Text>
+        )}
         <TextInput
+          key={fieldKey}
           ref={inputRef}
-          defaultValue={initialText}
-          editable={!draft.suspended}
+          defaultValue={fieldText}
+          editable={!draft.suspended && !hidden}
           accessibilityLabel="Message"
           placeholder="Message…"
           placeholderTextColor={colors.muted}
@@ -417,7 +479,7 @@ function DraftComposer({
           style={[
             styles.input,
             { color: colors.text },
-            hasAudio && styles.hiddenInput,
+            (hasAudio || hidden) && styles.hiddenInput,
           ]}
         />
         <Pressable
@@ -435,8 +497,8 @@ function DraftComposer({
           accessibilityHint={primaryIssue ?? undefined}
           onPress={() => {
             if (pending) onStopReply();
-            else if (primaryIssue) explain(primaryIssue);
-            else if (canSend) void run(send);
+            else if (primaryIssue !== null) explain(primaryIssue);
+            else if (canSend) void run(send, "Couldn’t send the message.");
             else {
               Keyboard.dismiss();
               void recording.start(recordingSeconds(budget));
@@ -446,7 +508,11 @@ function DraftComposer({
             styles.primary,
             {
               opacity:
-                primaryBlocked || primaryIssue ? 0.35 : pressed ? 0.6 : 1,
+                primaryBlocked || primaryIssue !== null
+                  ? 0.35
+                  : pressed
+                    ? 0.6
+                    : 1,
             },
           ]}
         >
@@ -535,5 +601,4 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     includeFontPadding: false,
   },
-  error: { paddingHorizontal: 10, paddingVertical: 8, fontSize: 14 },
 });

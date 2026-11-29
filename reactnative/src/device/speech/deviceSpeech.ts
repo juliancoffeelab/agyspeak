@@ -16,7 +16,8 @@ type DeviceSpeechPorts = {
   voices: () => Promise<Speech.Voice[]>;
   // Marks the cache stale after a voice turns out to be missing.
   forgetVoices: () => void;
-  onError: (message: string) => void;
+  refused: (reason: string) => void;
+  failed: (message: string, cause: Error) => void;
 };
 
 // Read-aloud on the device’s TTS engine, constructed by the app scope.
@@ -29,7 +30,7 @@ export function createDeviceSpeech(ports: DeviceSpeechPorts) {
     const voices = await ports.voices();
     if (language === null) return null;
     const voice = voiceForLanguage(language, voices);
-    if (!voice) {
+    if (voice === undefined) {
       ports.forgetVoices();
       throw new SpeechUnavailableError(
         `No ${speechLanguageLabel(language)} voice is available in the selected TTS engine. Add that language in the phone’s text-to-speech settings.`,
@@ -45,7 +46,7 @@ export function createDeviceSpeech(ports: DeviceSpeechPorts) {
         ...callbacks,
         // Expo Android passes language to Locale.Builder.setLanguage(), which
         // needs a base code; the explicit voice identifier keeps the region.
-        ...(selection && {
+        ...(selection !== null && {
           voice: selection.voice,
           language: selection.language.split("-")[0],
         }),
@@ -57,7 +58,8 @@ export function createDeviceSpeech(ports: DeviceSpeechPorts) {
     prepare,
     stop: playback.stop,
     speak: playback.speak,
-    onError: ports.onError,
+    refused: ports.refused,
+    failed: ports.failed,
     audio: ports.audio,
   });
 }

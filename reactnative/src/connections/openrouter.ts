@@ -1,17 +1,20 @@
 import { createStore } from "zustand/vanilla";
 import { parseKeyInput } from "../providers/openrouter/key.ts";
+import { captureAsync, err, type Result } from "../utils/result.ts";
+import { serial } from "../utils/serial.ts";
 
-export const API_KEY_STORAGE_KEY = "agyspeak.openrouter.api-key.v1";
+const API_KEY_STORAGE_KEY = "agyspeak.openrouter.api-key.v1";
 
 // Reads the saved key in its current format: absent or empty means
 // disconnected; anything else must already be a normalized key. An unreadable
 // key rejects, so startup stops with the stored value intact.
-export async function readSavedKey(secure: {
+async function readSavedKey(secure: {
   get: (key: string) => Promise<string | null>;
 }): Promise<string> {
   const value = await secure.get(API_KEY_STORAGE_KEY);
-  if (!value) return "";
-  if (parseKeyInput(value) !== value)
+  if (value === null || value === "") return "";
+  const parsed = parseKeyInput(value);
+  if (!parsed.ok || parsed.value !== value)
     throw new Error("The saved OpenRouter key is invalid.");
   return value;
 }
@@ -31,7 +34,7 @@ let lifetimes = 0;
 // credential is replaced or removed.
 export type KeyStatus =
   | { status: "reading" }
-  | { status: "failed"; failure: unknown }
+  | { status: "failed"; failure: Error }
   | { status: "ready"; connected: boolean };
 export type ConnectionState = KeyStatus & { revision: number };
 export type Credential = { apiKey: string; lifetime: number; revision: number };
@@ -53,25 +56,17 @@ export function createOpenRouterConnection(secure: SecretStore) {
     state.setState({ ...status, revision }, true);
   const revision = () => state.getState().revision;
   const read = () =>
-    readSavedKey(secure).then(
-      (key) => {
-        if (retired) return;
-        apiKey = key;
-        publish({ status: "ready", connected: Boolean(key) }, revision());
-      },
-      (failure: unknown) => {
-        if (retired) return;
-        publish(
-          {
-            status: "failed",
-            failure: failure ?? new Error("Unknown failure."),
-          },
-          revision(),
-        );
-      },
-    );
+    captureAsync([Error], () => readSavedKey(secure)).then((read) => {
+      if (retired) return;
+      if (!read.ok) {
+        publish({ status: "failed", failure: read.error }, revision());
+        return;
+      }
+      apiKey = read.value;
+      publish({ status: "ready", connected: Boolean(read.value) }, revision());
+    });
   let reading = read();
-  let writes: Promise<unknown> = Promise.resolve();
+  const writes = serial();
   return {
     lifetime,
     state,
@@ -93,28 +88,29 @@ export function createOpenRouterConnection(secure: SecretStore) {
     },
     // Only the Settings editor reads the saved key back, once it's ready.
     readForEditing: () => apiKey,
-    save(input: string) {
+    // Saves `key`, already taken by `parseKeyInput`, or "" to remove the key.
+    save(key: string): Promise<Result<void, Error>> {
       if (retired)
-        return Promise.reject(new Error("These settings were closed."));
+        return Promise.resolve(err(new Error("These settings were closed.")));
       if (state.getState().status !== "ready")
-        return Promise.reject(new Error("The saved key isn’t read yet."));
-      const next = input.trim() ? parseKeyInput(input) : "";
-      const result = writes.then(async () => {
-        await secure.set(API_KEY_STORAGE_KEY, next);
-        apiKey = next;
-        publish({ status: "ready", connected: Boolean(next) }, revision() + 1);
+        return Promise.resolve(err(new Error("The saved key isn’t read yet.")));
+      return writes.run(async () => {
+        await secure.set(API_KEY_STORAGE_KEY, key);
+        apiKey = key;
+        publish({ status: "ready", connected: Boolean(key) }, revision() + 1);
       });
-      writes = result.catch(() => undefined);
-      return result;
     },
-    // Rejects later saves and settles once every accepted save is durable.
+    // Fails later saves and settles once every accepted save is durable.
     // A read still under way is abandoned: its result is never published.
     retire() {
       retired = true;
-      return writes.then(() => undefined);
+      return writes.drained();
     },
   };
 }
 export type OpenRouterConnection = ReturnType<
   typeof createOpenRouterConnection
 >;
+
+// For tests only.
+export const testExports = { API_KEY_STORAGE_KEY, readSavedKey };

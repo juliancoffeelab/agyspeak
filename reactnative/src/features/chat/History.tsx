@@ -11,13 +11,13 @@ import { useState, type ReactNode } from "react";
 import type { ChatSummary } from "./storage/contracts";
 import { ChatHeader } from "../../ui/ChatHeader";
 import { Screen } from "../../ui/Screen";
-import { Toast } from "../../ui/Toast";
 import { useColors } from "../../ui/theme";
 import { screenStyles } from "../../ui/screenStyles";
-import { ConfirmDialog } from "../../ui/ConfirmDialog";
+import { ConfirmDialog } from "../../ui/notice/ConfirmDialog";
 import Trash from "lucide-react-native/icons/trash";
-import { Failure } from "../../ui/Failure";
+import { Failure } from "../../ui/notice/Failure";
 import ImageIcon from "lucide-react-native/icons/image";
+import Mic from "lucide-react-native/icons/mic";
 import PencilLine from "lucide-react-native/icons/pencil-line";
 import {
   useChatScope,
@@ -78,7 +78,6 @@ function OpenHistory({ onOpenChat }: { onOpenChat: (id: string) => void }) {
   const chatsFailure = useChatState((state) => state.chatsFailure);
   const activeId = useOpenChat((view) => view.id);
   const busy = useChatState((state) => state.busy);
-  const error = useChatState((state) => state.error);
   const unsent = useOpenChat((view) => view.chat.log.length === 0);
   // The open chat's draft is the live one; the list has it as last saved.
   const activeDrafted = useDrafted(
@@ -90,10 +89,7 @@ function OpenHistory({ onOpenChat }: { onOpenChat: (id: string) => void }) {
 
   return (
     <View style={styles.screen}>
-      {error !== null && (
-        <Toast message={error} onDismiss={() => commands.dismissError()} />
-      )}
-      {deleting && (
+      {deleting !== null && (
         <ConfirmDialog
           title="Delete chat?"
           message={`“${deleting.title}” will be permanently deleted from this phone.`}
@@ -135,11 +131,10 @@ function OpenHistory({ onOpenChat }: { onOpenChat: (id: string) => void }) {
             <View style={styles.listState}>
               <Failure
                 message="Couldn’t list the saved chats."
-                hint={null}
-                error={chatsFailure}
-                onRetry={() => void commands.loadChats()}
-                onDismiss={null}
-              />
+                behind={{ kind: "thrown", cause: chatsFailure }}
+              >
+                <Failure.Retry onPress={() => void commands.loadChats()} />
+              </Failure>
             </View>
           ) : (
             <ActivityIndicator
@@ -198,12 +193,12 @@ function ChatRow({
   const title = chat?.title ?? "New chat";
   const draftText = draft?.text.trim().replace(/\s+/g, " ") ?? "";
   const label = [
-    chat ? `Open chat: ${title}` : "Open new chat",
+    chat !== null ? `Open chat: ${title}` : "Open new chat",
     replying && "replying",
-    draft &&
+    draft !== null &&
       `unsent draft${draftText && `: ${draftText}`}${
         draft.photos > 0 ? `, ${photoCount(draft.photos)}` : ""
-      }`,
+      }${draft.recording ? ", a recording" : ""}`,
   ]
     .filter(Boolean)
     .join(", ");
@@ -238,7 +233,7 @@ function ChatRow({
           </Text>
           {replying && <ActivityIndicator size="small" color={colors.muted} />}
         </View>
-        {draft ? (
+        {draft !== null ? (
           <View style={styles.draftLine}>
             <PencilLine size={16} color={colors.text} />
             {draftText !== "" && (
@@ -263,9 +258,11 @@ function ChatRow({
                 )}
               </View>
             )}
+            {draft.recording && <Mic size={16} color={colors.muted} />}
           </View>
         ) : (
-          chat?.preview && (
+          chat !== null &&
+          chat.preview !== "" && (
             <Text
               numberOfLines={1}
               style={[styles.historyPreview, { color: colors.muted }]}
@@ -274,7 +271,7 @@ function ChatRow({
             </Text>
           )
         )}
-        {chat && (
+        {chat !== null && (
           <Text style={[styles.historyDate, { color: colors.muted }]}>
             {new Date(chat.updatedAt).toLocaleString(undefined, {
               month: "short",
@@ -285,7 +282,7 @@ function ChatRow({
           </Text>
         )}
       </Pressable>
-      {chat && (
+      {chat !== null && (
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`Delete chat: ${title}`}

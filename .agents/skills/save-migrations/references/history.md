@@ -21,7 +21,7 @@ baseline, after every installation had opened a version-15 build. They dropped
 moved the unsent new chat's draft, photos and model from the empty key and
 `app_state.draft_model` to a chat row and dropped `app_state` (15).
 
-The frozen fixture, `reactnative/tests/fixtures/history/v15.sql`, was written by
+The frozen fixture, `reactnative/tests/unit/migrations/v15.sql`, was written by
 those steps from the version-12 fixture. Its chat
 `d040f704c42df3fe7154f42b3a647daf` is the new chat they created, holding a
 draft and a chosen model.
@@ -112,5 +112,63 @@ A chat that had been compacted comes back uncompacted with its continued
 replies as single messages, which at a small limit can be larger than a
 compaction request, leaving that chat unable to compact.
 
-`tests/migrations.test.mjs` runs it on the upgraded baseline and on a log
-the app wrote, so it stays current with the pending step.
+Version 17 deleted it; `git show 9589ac5:reactnative/src/migrations/history/v16.down.sql`
+holds it.
+
+## Version 17: a reply being written saved as failed; a draft's recording and photos in `media`
+
+`reactnative/src/migrations/history/v17.ts` changes no entry shape; `entry`
+is version 16's. It adds one table, `draft_recordings`, empty after the
+step: a chat's draft holds at most one recording, keyed by `chat_key`, its
+bytes in `media` row `media_id` (unique), with the `format`,
+`encoded_length`, `duration_millis` and `levels` (a JSON array or NULL) its
+message's `audio` will name. The app saves a recording there before sending
+it; the write of the message naming it deletes the row in the same
+transaction, so the recording is in the draft or in the log, never both and
+never neither. A send given back leaves it in the draft. The startup sweep
+keeps a `media` row a draft recording names.
+
+It rewrites `draft_photos` as references, as `draft_recordings` is: a row
+is a photo of chat `chat_key`'s draft, its bytes and thumbnail in `media`
+row `media_id` (the primary key, so the draft lists its photos in the order
+they were attached), with the `width`, `height` and `encoded_length` its
+message's photo will name; the index `draft_photos_by_chat` is on
+`(chat_key, media_id)`. The app saves a photo there when it is attached,
+both rows in one transaction, and deletes both when it is removed by hand.
+The write of a message deletes exactly the rows whose keys the message
+names, in the same transaction. The startup sweep keeps a `media` row a
+draft photo names. The step moves each existing draft photo into `media`,
+keyed after every row there (the highest id plus the photo's old id), with
+`chat_id` its `chat_key`: a draft photo whose chat is gone fails the
+upgrade, through the dangling-reference check, rather than be dropped.
+
+From this version the app saves, with a message it sends, a `failed` reply
+with empty text, ending `closed` and every other field null, and replaces it
+when the reply finishes, fails or is stopped. It saves the same after a cut
+reply while the continuation is being written. A chat opened after the app
+closed mid-reply therefore ends on that failed reply. A chat ending on a
+message is one whose reply was discarded, and opens ready: discarding a
+reply keeps its message.
+
+Version 16 read a chat ending on a message as failed, its reply never
+arrived. The step appends that failed reply to every chat whose last entry
+is a user entry, at the next position, so it opens failed as before, with
+Retry and Discard. Other chats are unchanged; the baseline fixture has none
+ending on a message.
+
+Undo: `reactnative/src/migrations/history/v17.down.sql` takes a version-17
+database back to version 16, for development only, while the version is
+pending. It drops a chat's last entry when it is such a failed reply
+directly after a user entry. It is lossy: version 16 reads a chat whose
+reply was discarded as failed, and the step gives it the failed reply back.
+A failed reply version 16's step made, empty and ending `closed` after a
+message, is dropped too; version 16 reads its chat the same way. It drops
+`draft_recordings`, losing the recordings drafts hold; their `media` rows
+stay until version 16's sweep deletes them at its next start. It moves the
+drafts' photos back from `media` into `draft_photos` with their bytes, in
+the order they were attached, their ids renumbered from 1, and deletes
+their `media` rows.
+
+`tests/unit/migrations/migrations.test.mjs` runs the step on version 16's
+baseline with logs of each shape, and the undo on them and on logs the app
+wrote, so it stays current with the pending step.

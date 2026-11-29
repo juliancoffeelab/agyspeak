@@ -1,4 +1,5 @@
 import { cleanBreak } from "./breaks.ts";
+import { invariant, present } from "../../../utils/invariant.ts";
 import {
   COMPACTION_CUT_OFF,
   CONTEXT_TOO_SMALL,
@@ -57,8 +58,8 @@ export type Writing = {
 export type Compacting = { request: number; plan: Plan; at: number };
 // A reply to continue once it is compacted: its part cut at the cut line,
 // or null when its last part is in the log (continued by hand), and the
-// passes made for it so far. They are written together once the final
-// pass arrives, or with the part ended where it was cut when none does.
+// passes made for it so far. Until the final pass arrives they are saved
+// as a reply cut off and not continued (see `saved`).
 export type Cut = {
   part: ReplyEntry | null;
   passes: CompactionEntry[];
@@ -99,13 +100,13 @@ export type Phase =
   | { kind: "compaction-failed"; fault: Fault; blocked: Refusal | null }
   // A write failed: `resume` is the phase it interrupted, and `then` the
   // effects that were waiting for it.
-  | { kind: "unsaved"; cause: unknown; resume: Phase; then: Effect[] };
+  | { kind: "unsaved"; cause: Error; resume: Phase; then: Effect[] };
 
 // Why a reply or a compaction failed: the error its request met, or what
 // it was refused for, with the facts that was decided from. It is kept in
 // memory only: a saved reply keeps its ending's code.
 export type Fault =
-  | { kind: "thrown"; reason: string; cause: unknown }
+  | { kind: "thrown"; reason: string; cause: Error }
   | { kind: "refused"; refusal: Refusal };
 // A compaction failed for a refusal: one the same compaction meets again.
 const blockedBy = (refusal: Refusal): Phase => ({
@@ -134,7 +135,7 @@ export type WriteEffect = {
   entries: Entry[];
   sent: UserEntry | null;
 };
-// A message that won't be sent, or was discarded, given back to be edited.
+// A message that won't be sent, given back to be edited.
 export type ReturnEffect = { kind: "return"; message: UserEntry };
 export type Effect =
   RequestEffect | WriteEffect | ReturnEffect | { kind: "abort"; id: number };
@@ -152,7 +153,8 @@ export type Command =
   | { kind: "discard" }
   | { kind: "save-again" };
 export type CommandKind = Command["kind"];
-export type Result =
+// What a request reports back.
+export type Report =
   // The text request `request` has written so far.
   | { kind: "chunk"; request: number; text: string }
   // How long each request took, as the runtime measured it.
@@ -169,15 +171,15 @@ export type Result =
       request: number;
       error: string;
       providerError: { message: string | null } | null;
-      cause: unknown;
+      cause: Error;
       elapsedMillis: number;
     }
   | { kind: "saved" }
-  | { kind: "save-failed"; cause: unknown }
+  | { kind: "save-failed"; cause: Error }
   // What is known about the chat's model changed, as when the catalog is
   // refreshed or an alias moves.
   | { kind: "capabilities"; model: ModelFacts };
-export type Event = Command | Result;
+export type Event = Command | Report;
 
 export type Chat = {
   log: Log;
@@ -213,30 +215,29 @@ export const ENDINGS: Record<Ending, string> = {
   "provider-error": "OpenRouter answered with an error.",
   closed: "The app closed before this reply finished.",
 };
-export const MODEL_IN_USE =
+const MODEL_IN_USE =
   "The model can’t be changed while this chat is replying or compacting.";
-export const WRITING = "A reply is being written.";
-export const MAKING_ROOM =
+const WRITING = "A reply is being written.";
+const MAKING_ROOM =
   "The conversation is being compacted to make room for a message.";
-export const COMPACTING = "The conversation is being compacted.";
-export const CONTINUING =
-  "The conversation is being compacted to continue the reply.";
-export const LAST_FAILED = "The last reply failed: retry or discard it.";
-export const NOT_COMPACTED =
+const COMPACTING = "The conversation is being compacted.";
+const CONTINUING = "The conversation is being compacted to continue the reply.";
+const LAST_FAILED = "The last reply failed: retry or discard it.";
+const NOT_COMPACTED =
   "The conversation couldn’t be compacted: compact it again or choose another model.";
 export const UNSAVED =
   "Part of this chat couldn’t be saved: save it again to go on.";
-export const NOTHING_RUNNING = "Nothing is running in this chat.";
-export const ONLY_FAILED = "Only a failed reply can be discarded.";
-export const ALL_SAVED = "Everything in this chat is saved.";
-export const NOTHING_TO_RETRY = "There’s no reply to retry.";
+const NOTHING_RUNNING = "Nothing is running in this chat.";
+const ONLY_FAILED = "Only a failed reply can be discarded.";
+const ALL_SAVED = "Everything in this chat is saved.";
+const NOTHING_TO_RETRY = "There’s no reply to retry.";
 export const NOT_CUT_OFF =
   "Only a reply cut off at its length limit can be continued.";
-export const NOTHING_TO_COMPACT = "There’s nothing to compact yet.";
-export const EMPTY_MESSAGE = "Write a message or add a photo first.";
+const NOTHING_TO_COMPACT = "There’s nothing to compact yet.";
+const EMPTY_MESSAGE = "Write a message or add a photo first.";
 
 // The commands each phase takes.
-export const COMMANDS: Record<Phase["kind"], readonly CommandKind[]> = {
+const COMMANDS: Record<Phase["kind"], readonly CommandKind[]> = {
   ready: [
     "send",
     "send-recording",
@@ -314,9 +315,13 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
     if (!continuable(log)) return NOT_CUT_OFF;
     const plan = compactionPlan(log, chat.model, { kind: "continue" });
     if (plan === null) return NO_ROOM;
-    if (plan.blocked) return plan.blocked.reason;
+    if (plan.blocked !== null) return plan.blocked.reason;
   }
-  if (kind === "compact" && phase.kind === "compaction-failed" && phase.blocked)
+  if (
+    kind === "compact" &&
+    phase.kind === "compaction-failed" &&
+    phase.blocked !== null
+  )
     return phase.blocked.reason;
   return null;
 }
@@ -324,7 +329,7 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
 // A chat opened from a saved log, which must be one this code works with.
 export function openChat(log: Log, model: ModelFacts, now: number): Chat {
   const issue = logIssue(log);
-  if (issue) throw new Error(`This chat can’t be opened: ${issue}`);
+  if (issue !== null) throw new Error(`This chat can’t be opened: ${issue}`);
   return {
     log,
     store: log,
@@ -337,11 +342,14 @@ export function openChat(log: Log, model: ModelFacts, now: number): Chat {
 }
 
 // The phase a log is in when nothing runs: failed when its last reply
-// failed or never arrived (the app closed while it was written).
+// failed, as one the app closed on while it was written did (see
+// `INTERRUPTED`), or its continuation never arrived (saved so before
+// version 17). A log ending on a message is ready: its reply was discarded,
+// and the message waits for the next one, which is sent with it (see
+// `replyRequest`).
 function settledPhase(log: Log): Phase {
   const last = log.at(-1);
   return (last?.kind === "reply" && last.status === "failed") ||
-    last?.kind === "user" ||
     (last?.kind === "compaction" && last.instruction !== null)
     ? { kind: "failed", fault: null }
     : { kind: "ready" };
@@ -365,13 +373,14 @@ function release(chat: Chat, effects: Effect[]): Outcome {
       ...chat,
       saving: { ...chat.saving, then: [...chat.saving.then, ...effects] },
     });
-  const index = effects.findIndex((effect) => effect.kind === "write");
-  if (index === -1) return { chat, effects, refused: null };
+  const write = effects.find((effect) => effect.kind === "write");
+  if (write === undefined) return { chat, effects, refused: null };
+  const index = effects.indexOf(write);
   return {
     chat: {
       ...chat,
       saving: {
-        write: effects[index] as WriteEffect,
+        write,
         then: effects.slice(index + 1),
       },
     },
@@ -397,13 +406,41 @@ function writeOf(from: Log, to: Log, keep: number): WriteEffect {
   return { kind: "write", keep, entries, sent: sent ?? null };
 }
 
+// What a reply being written leaves saved until it ends: a part that failed
+// because the app closed before it finished. A chat the app closes on then
+// opens with that reply failed; the part that ends the reply replaces it.
+// It is saved only, never in the log the chat works on.
+const INTERRUPTED: ReplyEntry = {
+  kind: "reply",
+  status: "failed",
+  text: "",
+  ending: "closed",
+  providerMessage: null,
+  model: null,
+  usage: null,
+  maxTokens: null,
+  compaction: null,
+  postedAt: null,
+  elapsedMillis: null,
+};
+// The log as it is saved in `phase`: while a reply is written, with the
+// part saying it was interrupted; while one is compacted to go on, as a
+// reply cut off that wasn't continued, which a chat the app closes on opens
+// with, to continue by hand.
+function saved(log: Log, phase: Phase): Log {
+  if (phase.kind === "writing") return [...log, INTERRUPTED];
+  if (phase.kind === "continuing")
+    return uncontinued(log, phase.cut, "cut-off");
+  return log;
+}
+
 // Moves the chat to `log` and `phase`, writing what changed first.
 function go(chat: Chat, log: Log, phase: Phase, effects: Effect[]): Outcome {
-  const keep = shared(chat.log, log);
+  const from = saved(chat.log, chat.phase);
+  const to = saved(log, phase);
+  const keep = shared(from, to);
   const write: Effect[] =
-    keep === chat.log.length && keep === log.length
-      ? []
-      : [writeOf(chat.log, log, keep)];
+    keep === from.length && keep === to.length ? [] : [writeOf(from, to, keep)];
   return release({ ...chat, log, phase }, [...write, ...effects]);
 }
 
@@ -500,7 +537,7 @@ function compaction(chat: Chat, plan: Plan, at: number) {
 function afterReply(chat: Chat, log: Log): Outcome {
   const plan = compactionPlan(log, chat.model, { kind: "reply" });
   if (plan === null) return go(chat, log, { kind: "ready" }, []);
-  if (plan.blocked) return go(chat, log, blockedBy(plan.blocked), []);
+  if (plan.blocked !== null) return go(chat, log, blockedBy(plan.blocked), []);
   const made = compaction(chat, plan, log.length);
   return go(
     made.chat,
@@ -519,7 +556,11 @@ function endReply(
 ): Outcome {
   const next = [...log, part];
   if (part.status !== "failed") return afterReply(chat, next);
-  const refusal = { reason: ENDINGS[part.ending!], facts };
+  const ending = present(
+    part.ending,
+    "A failed reply has an ending: the log's check refuses one without.",
+  );
+  const refusal = { reason: ENDINGS[ending], facts };
   return go(
     chat,
     next,
@@ -549,7 +590,9 @@ function ended(
 function uncontinued(log: Log, cut: Cut, ending: Ending): Log {
   return [
     ...log,
-    ...(cut.part ? [{ ...cut.part, status: "stopped" as const, ending }] : []),
+    ...(cut.part !== null
+      ? [{ ...cut.part, status: "stopped" as const, ending }]
+      : []),
     ...cut.passes,
   ];
 }
@@ -559,15 +602,20 @@ function uncontinued(log: Log, cut: Cut, ending: Ending): Log {
 // which is refused rather than recorded when it can't start.
 function beginContinue(chat: Chat, cut: Cut, command: boolean): Outcome {
   const { log } = chat;
-  const view = [...log, ...(cut.part ? [cut.part] : []), ...cut.passes];
+  const view = [
+    ...log,
+    ...(cut.part !== null ? [cut.part] : []),
+    ...cut.passes,
+  ];
   const plan = compactionPlan(view, chat.model, { kind: "continue" });
   if (command && plan === null) return refuse(chat, NO_ROOM);
-  if (command && plan?.blocked) return refuse(chat, plan.blocked.reason);
+  if (command && plan !== null && plan.blocked !== null)
+    return refuse(chat, plan.blocked.reason);
   if (plan === null) {
     const ended = uncontinued(log, cut, "no-room");
     return go(chat, ended, settledPhase(ended), []);
   }
-  if (plan.blocked)
+  if (plan.blocked !== null)
     return go(
       chat,
       uncontinued(log, cut, "no-compaction"),
@@ -630,7 +678,7 @@ function replyCompleted(
   // Cut at the cut line: the unfinished last block is dropped, and the
   // continuation writes it.
   const prefix = replyParts(log)
-    .map((index) => (log[index] as ReplyEntry).text)
+    .map(({ entry }) => entry.text)
     .join("");
   const joined = prefix + text;
   const kept = joined.slice(prefix.length, cleanBreak(joined, prefix.length));
@@ -749,7 +797,7 @@ function makeRoom(chat: Chat, phase: MakingRoom, own: boolean): Outcome {
       },
       null,
     );
-  if (plan.blocked)
+  if (plan.blocked !== null)
     return compactionFailed(
       chat,
       phase,
@@ -769,7 +817,7 @@ function summaryCompleted(
 ): Outcome {
   const { plan } = phase.compaction;
   const unusable = summaryRefusal(completion, plan);
-  if (unusable)
+  if (unusable !== null)
     return compactionFailed(
       chat,
       phase,
@@ -800,7 +848,7 @@ function summaryCompleted(
       return beginContinue(chat, { ...cut, passes }, false);
     return startReply(
       chat,
-      [...chat.log, ...(cut.part ? [cut.part] : []), ...passes],
+      [...chat.log, ...(cut.part !== null ? [cut.part] : []), ...passes],
       cut.spent,
       cut.continuations,
     );
@@ -810,7 +858,7 @@ function summaryCompleted(
   if (plan.pass === "final") return go(chat, log, settledPhase(log), []);
   const next = compactionPlan(log, chat.model, { kind: "asked" });
   if (next === null) return go(chat, log, settledPhase(log), []);
-  if (next.blocked) return go(chat, log, blockedBy(next.blocked), []);
+  if (next.blocked !== null) return go(chat, log, blockedBy(next.blocked), []);
   const made = compaction(chat, next, log.length);
   return go(made.chat, log, { ...phase, compaction: made.compacting }, [
     made.effect,
@@ -822,7 +870,7 @@ function cancel(chat: Chat, id: number): { chat: Chat; effects: Effect[] } {
   const waiting = chat.saving?.then.some(
     (effect) => effect.kind === "request" && effect.id === id,
   );
-  if (waiting && chat.saving)
+  if (waiting === true && chat.saving !== null)
     return {
       chat: {
         ...chat,
@@ -899,11 +947,11 @@ function admit(
   const facts = chat.model;
   const budget = budgetOf(facts);
   const small = contextRefusal(facts);
-  if (small) return refuse(chat, small.reason);
+  if (small !== null) return refuse(chat, small.reason);
   const incoming = messageEstimate({
     text: message.text,
     photos: message.photos,
-    ...(message.audio
+    ...(message.audio !== null
       ? {
           audio: {
             encodedLength: message.audio.encodedLength,
@@ -915,10 +963,13 @@ function admit(
       : {}),
   });
   if (incoming > budget.message)
-    return refuse(chat, message.audio ? RECORDING_TOO_LONG : MESSAGE_TOO_LONG);
+    return refuse(
+      chat,
+      message.audio !== null ? RECORDING_TOO_LONG : MESSAGE_TOO_LONG,
+    );
   const log = chat.log.slice(0, base);
   const issue = replyMediaRefusal([...log, message], facts);
-  if (issue) return refuse(chat, issue.reason);
+  if (issue !== null) return refuse(chat, issue.reason);
   if (chat.phase.kind === "compacting")
     return go(
       chat,
@@ -943,7 +994,7 @@ function admit(
   }
   const plan = compactionPlan(log, facts, occasion);
   if (plan === null) return refuse(chat, NO_ROOM);
-  if (plan.blocked) return refuse(chat, plan.blocked.reason);
+  if (plan.blocked !== null) return refuse(chat, plan.blocked.reason);
   const made = compaction(chat, plan, base);
   return go(
     made.chat,
@@ -978,13 +1029,17 @@ function retry(chat: Chat): Outcome {
           previous.instruction !== null
         ? log.slice(0, -1)
         : null;
-  if (continuation) {
+  if (continuation !== null) {
     const prepared = prepareReply(continuation, chat.model, 0);
     if ("issue" in prepared) return refuse(chat, prepared.issue.reason);
     return startReply(chat, continuation, 0, 0);
   }
   const user = log.findLastIndex((entry) => entry.kind === "user");
-  return admit(chat, user, log[user] as UserEntry, true);
+  const message = present(
+    log.findLast((entry) => entry.kind === "user"),
+    "A chat takes a retry only with a reply to retry, and a reply answers a message.",
+  );
+  return admit(chat, user, message, true);
 }
 
 // The compaction the chat would make if asked now.
@@ -996,14 +1051,14 @@ function compact(chat: Chat): Outcome {
   const plan = askedPlan(chat.log, chat.model);
   if (chat.phase.kind === "compaction-failed") {
     if (plan === null) return go(chat, chat.log, settledPhase(chat.log), []);
-    if (plan.blocked)
+    if (plan.blocked !== null)
       return unchanged({
         ...chat,
         phase: { ...chat.phase, blocked: plan.blocked },
       });
   } else {
     if (plan === null) return refuse(chat, NOTHING_TO_COMPACT);
-    if (plan.blocked) return refuse(chat, plan.blocked.reason);
+    if (plan.blocked !== null) return refuse(chat, plan.blocked.reason);
   }
   const made = compaction(chat, plan, chat.log.length);
   return go(
@@ -1024,7 +1079,7 @@ function withModel(chat: Chat, model: ModelFacts): Outcome {
 
 function command(chat: Chat, event: Command): Outcome {
   const refused = refusal(chat, event.kind);
-  if (refused) return refuse(chat, refused);
+  if (refused !== null) return refuse(chat, refused);
   switch (event.kind) {
     case "send": {
       const text = event.text.trim();
@@ -1070,17 +1125,21 @@ function command(chat: Chat, event: Command): Outcome {
       return withModel(chat, event.model);
     case "stop":
       return stop(chat, event.elapsedMillis);
-    // The failed exchange is dropped, its message given back.
+    // The failed reply is dropped: every part of it and the compactions
+    // made to continue it, all that follows its message. The message stays.
     case "discard": {
       const user = chat.log.findLastIndex((entry) => entry.kind === "user");
-      const log = chat.log.slice(0, user);
-      return go(chat, log, settledPhase(log), [
-        { kind: "return", message: chat.log[user] as UserEntry },
-      ]);
+      const log = chat.log.slice(0, user + 1);
+      return go(chat, log, settledPhase(log), []);
     }
     case "save-again": {
-      const phase = chat.phase as Extract<Phase, { kind: "unsaved" }>;
-      const write = writeOf(chat.store, chat.log, shared(chat.store, chat.log));
+      const { phase } = chat;
+      invariant(
+        phase.kind === "unsaved",
+        "Only an unsaved chat takes save-again: the command table refuses it in every other phase.",
+      );
+      const log = saved(chat.log, phase.resume);
+      const write = writeOf(chat.store, log, shared(chat.store, log));
       return {
         chat: {
           ...chat,
@@ -1099,7 +1158,7 @@ function command(chat: Chat, event: Command): Outcome {
 function whileUnsaved(
   chat: Chat,
   phase: Extract<Phase, { kind: "unsaved" }>,
-  event: Result,
+  event: Report,
 ): Outcome {
   const held: WriteEffect = { kind: "write", keep: 0, entries: [], sent: null };
   const inner = stepAt(
@@ -1112,7 +1171,10 @@ function whileUnsaved(
     phase: {
       ...phase,
       resume: inner.chat.phase,
-      then: inner.chat.saving!.then.filter((effect) => effect.kind !== "write"),
+      then: present(
+        inner.chat.saving,
+        "A request's report never ends a save, so the held one is still there.",
+      ).then.filter((effect) => effect.kind !== "write"),
     },
   });
 }
@@ -1173,7 +1235,9 @@ function stepAt(chat: Chat, event: Event): Outcome {
               chat,
               event.elapsedMillis,
               phase.reply.text,
-              event.providerError ? "provider-error" : "request-failed",
+              event.providerError !== null
+                ? "provider-error"
+                : "request-failed",
               event.providerError?.message ?? null,
             ),
           ],
@@ -1223,3 +1287,21 @@ function stepAt(chat: Chat, event: Event): Outcome {
       return command(chat, event);
   }
 }
+
+// For tests only.
+export const testExports = {
+  ALL_SAVED,
+  COMMANDS,
+  COMPACTING,
+  CONTINUING,
+  EMPTY_MESSAGE,
+  LAST_FAILED,
+  MAKING_ROOM,
+  MODEL_IN_USE,
+  NOT_COMPACTED,
+  NOTHING_RUNNING,
+  NOTHING_TO_COMPACT,
+  NOTHING_TO_RETRY,
+  ONLY_FAILED,
+  WRITING,
+};

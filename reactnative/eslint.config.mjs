@@ -10,8 +10,13 @@ import importX from "eslint-plugin-import-x";
 import { createTypeScriptImportResolver } from "eslint-import-resolver-typescript";
 import globals from "globals";
 import tseslint from "typescript-eslint";
+import { catchClauseRule } from "./eslint-rules/catch-clause.mjs";
 import { constantCaseRule } from "./eslint-rules/constant-case.mjs";
 import { migrationBoundaryRule } from "./eslint-rules/migration-boundary.mjs";
+import {
+  resultDisableRule,
+  unusedResultRule,
+} from "./eslint-rules/unused-result.mjs";
 
 const rootDir = dirname(fileURLToPath(import.meta.url));
 
@@ -89,6 +94,29 @@ export default defineConfig([
     rules: {
       ...duplicateHookRules,
       "@typescript-eslint/no-deprecated": "error",
+      // A type is narrowed by a check the reader can see: invariant and
+      // present (src/utils/invariant.ts), a parse at the boundary, or a
+      // tighter type, not asserted.
+      "@typescript-eslint/consistent-type-assertions": [
+        "error",
+        { assertionStyle: "never" },
+      ],
+      "@typescript-eslint/no-non-null-assertion": "error",
+      // A condition says what it tests: `x !== null`, not that `x` is
+      // truthy. Strings and numbers that can't be missing may still be
+      // tested as they are.
+      "@typescript-eslint/strict-boolean-expressions": [
+        "error",
+        {
+          allowNullableBoolean: false,
+          allowNullableString: false,
+          allowNullableNumber: false,
+          allowNullableObject: false,
+          allowNullableEnum: false,
+          allowAny: false,
+          allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing: false,
+        },
+      ],
       "@eslint-react/no-leaked-conditional-rendering": "error",
       "@react-native/platform-colors": "error",
       "@react-native/no-deep-imports": "error",
@@ -126,6 +154,13 @@ export default defineConfig([
           message:
             "`defaultValue` is passed to the native field on every render, not once, so it must not change with what is typed. Capture the starting text once.",
         },
+        // A module's `testExports` is for tests only.
+        {
+          selector:
+            "ImportSpecifier[imported.name='testExports'], ExportSpecifier[local.name='testExports'], MemberExpression[property.name='testExports']",
+          message:
+            "`testExports` is what a module exports for its tests only: export what the app needs on its own.",
+        },
       ],
       // A layer's edges have one owner, and everything shown over the routes
       // stays in the app's window. See src/ui/Screen.tsx and
@@ -149,7 +184,7 @@ export default defineConfig([
               name: "react-native",
               importNames: ["Alert"],
               message:
-                "Tell the person with notify (src/ui/notice.ts): a stock alert is a separate window and takes focus from the keyboard.",
+                "Tell the person with notify (src/ui/notice/ConfirmDialog.tsx): a stock alert is a separate window and takes focus from the keyboard.",
             },
             {
               name: "react-native-safe-area-context",
@@ -189,14 +224,37 @@ export default defineConfig([
     plugins: {
       local: {
         rules: {
+          "catch-clause": catchClauseRule,
           "constant-case": constantCaseRule,
           "migration-boundary": migrationBoundaryRule,
+          "unused-result": unusedResultRule,
+          "unused-result-disable": resultDisableRule,
         },
       },
     },
     rules: {
-      "local/constant-case": ["error", { allowExports: [], note: "" }],
+      // A module's `testExports` holds what only tests use (see the
+      // restriction on importing it above).
+      "local/constant-case": [
+        "error",
+        { allowExports: ["testExports"], note: "" },
+      ],
     },
+  },
+  {
+    // A dropped Result is a failure nobody sees. The app's code only: the
+    // type tests call what they check without handling it.
+    files: ["src/**/*.{ts,tsx}"],
+    rules: {
+      "local/unused-result": "error",
+      "local/unused-result-disable": "error",
+    },
+  },
+  {
+    // Failures are caught through src/utils, through result.ts and serial.ts.
+    files: ["src/**/*.{ts,tsx}"],
+    ignores: ["src/utils/**"],
+    rules: { "local/catch-clause": "error" },
   },
   {
     files: ["tests/**"],
@@ -211,10 +269,14 @@ export default defineConfig([
     },
   },
   {
-    // Every migration step is required to export its `version`.
+    // Every migration step is required to export its `version` and its
+    // `upgrade`.
     files: ["src/migrations/history/v*.ts"],
     rules: {
-      "local/constant-case": ["error", { allowExports: ["version"], note: "" }],
+      "local/constant-case": [
+        "error",
+        { allowExports: ["version", "upgrade"], note: "" },
+      ],
     },
   },
   {

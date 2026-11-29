@@ -109,7 +109,7 @@ export function OverlayHost({ children }: { children: ReactNode }) {
 // Shows its children over the routes for as long as it is mounted.
 export function Overlay(props: OverlayProps) {
   const host = use(HostContext);
-  if (!host) throw new Error("Overlay rendered outside its host.");
+  if (host === null) throw new Error("Overlay rendered outside its host.");
   const id = useId();
   // The host renders what this component was last given.
   useLayoutEffect(() => {

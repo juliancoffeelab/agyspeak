@@ -8,7 +8,8 @@ type ResponseSpeechPorts = {
   speech: SpeechSession;
   // The saved default, read when reading starts; a response's choice wins.
   defaultLanguage: () => SpeechLanguage | null;
-  onError: (message: string) => void;
+  // A response has nothing to read aloud.
+  refused: (reason: string) => void;
 };
 
 // Reading responses aloud: what is spoken and in which language. Playback
@@ -24,7 +25,7 @@ export function createResponseSpeech(ports: ResponseSpeechPorts) {
       if (speech.getSnapshot().playing === messageId) return speech.stop();
       const prose = markdownToSpeechText(markdown);
       if (!prose) {
-        ports.onError("There’s no spoken text in this response.");
+        ports.refused("There’s no spoken text in this response.");
         return Promise.resolve();
       }
       return speech.play(

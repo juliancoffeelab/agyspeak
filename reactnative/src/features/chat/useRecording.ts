@@ -12,7 +12,8 @@ import { getDocumentAsync } from "expo-document-picker";
 import { File } from "expo-file-system";
 
 import { useChatScope } from "./chatContext";
-import type { TurnResult } from "./runtime/draft";
+import { notify } from "../../ui/notice/ConfirmDialog";
+import { showToast } from "../../ui/notice/Toast";
 import { removeFile } from "../../device/files";
 import type { AudioInput } from "./storage/contracts";
 import {
@@ -49,7 +50,8 @@ const RECORDING_OPTIONS = {
 
 export function useRecording(
   active: boolean,
-  submit: (audio: AudioInput) => Promise<TurnResult>,
+  // Saves a clip as the draft's recording: whether it took it.
+  stage: (audio: AudioInput) => Promise<boolean>,
 ) {
   const { speech: replySpeech, audio } = useChatScope();
   const recorder = useAudioRecorder(RECORDING_OPTIONS);
@@ -83,6 +85,15 @@ export function useRecording(
         uri: () => recorder.uri,
         remove: removeFile,
         audio,
+        refused: (text) => showToast({ kind: "note", text }),
+        failed: (message, cause) =>
+          showToast({ kind: "failure", message, cause }),
+        stoppedAtLimit: () =>
+          notify({
+            title: "Recording stopped",
+            reason:
+              "The recording reached its time limit. You can send it or discard it.",
+          }),
       }),
     [recorder, replySpeech, audio],
   );
@@ -111,22 +122,26 @@ export function useRecording(
     return () => clearInterval(timer);
   }, [session, state.phase]);
 
+  // Hands the clip to the draft, whose recording it is then: whether it
+  // was taken.
   function send() {
     return session.send(async (clip, signal) => {
       const file = new File(clip.uri);
-      if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES)
-        throw new Error(
-          `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
-        );
+      if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES) {
+        notify({
+          title: "Input unavailable",
+          reason: `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
+        });
+        return false;
+      }
       const data = await file.base64();
       if (signal.aborted) return false;
-      const result = await submit({
+      return stage({
         data,
         format: clip.format,
         durationMillis: clip.durationMillis,
         levels: clip.levels,
       });
-      return result === "saved";
     });
   }
   async function attach() {
@@ -138,7 +153,7 @@ export function useRecording(
           multiple: false,
         });
         const asset = result.assets?.[0];
-        if (result.canceled || !asset) return null;
+        if (result.canceled || asset === undefined) return null;
         const format = asset.name.split(".").at(-1)?.toLowerCase() ?? "";
         const file = new File(asset.uri);
         if (
@@ -147,14 +162,16 @@ export function useRecording(
           file.size > MAX_AUDIO_BYTES
         ) {
           removeFile(asset.uri);
-          throw new Error(
-            `Choose a supported audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
-          );
+          showToast({
+            kind: "note",
+            text: `Choose a supported audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
+          });
+          return null;
         }
         return { uri: asset.uri, format };
       },
     );
-    if (selected) await send();
+    return selected ? send() : false;
   }
   return {
     state,

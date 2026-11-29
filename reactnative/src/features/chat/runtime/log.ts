@@ -1,4 +1,5 @@
 import { endsBlock, tailStart } from "./breaks.ts";
+import { invariant, present } from "../../../utils/invariant.ts";
 import { requestIssue, type InputIssues } from "./capability.ts";
 import {
   chatBudget,
@@ -19,11 +20,11 @@ import { MAX_REPLY_TOKENS } from "../../../providers/openrouter/metadata.ts";
 import type { Usage } from "../../../providers/openrouter/transport.ts";
 
 // A request carries at most this much media, the newest.
-export const MEDIA_BUDGET_BYTES = 12 * 1024 * 1024;
+const MEDIA_BUDGET_BYTES = 12 * 1024 * 1024;
 // What an older photo or recording past the budget is replaced by, in the
 // text of its message.
-export const PHOTO_LEFT_OUT = "[A photo was here. It is no longer included.]";
-export const RECORDING_LEFT_OUT =
+const PHOTO_LEFT_OUT = "[A photo was here. It is no longer included.]";
+const RECORDING_LEFT_OUT =
   "[A voice recording was here. It is no longer included.]";
 // The bytes a photo or recording takes, from the length of its base64 text.
 export function mediaBytes(media: { encodedLength: number }): number {
@@ -143,9 +144,18 @@ export type CompactionEntry = {
 export type Entry = UserEntry | ReplyEntry | CompactionEntry;
 export type Log = readonly Entry[];
 
-// A request message as the provider takes it, its media by reference.
+// A request message as the provider takes it: its text, then its media in
+// order, by reference.
+export type MediaRef =
+  { kind: "audio"; audio: AudioRef } | { kind: "photo"; photo: PhotoRef };
 export type RequestMessage = {
   role: "system" | "user" | "assistant";
+  text: string;
+  media: MediaRef[];
+};
+// What one item of a request says, before messages are joined.
+type ItemMessage = {
+  role: RequestMessage["role"];
   text: string;
   audio?: AudioRef;
   photos?: PhotoRef[];
@@ -169,11 +179,10 @@ export function logIssue(log: Log): string | null {
     const entry = log[index];
     const next = log[index + 1];
     if (entry.kind === "user") {
-      if (!entry.text && !entry.audio && entry.photos.length === 0)
+      if (!entry.text && entry.audio === null && entry.photos.length === 0)
         return `Entry ${index} says nothing.`;
-      // A message may go unanswered only where a failed reply to it was
-      // dropped before this format (see the v16 migration).
-      if (next?.kind === "compaction") return `Entry ${index} isn't answered.`;
+      // A message may go unanswered: its failed reply discarded, or dropped
+      // before this format (see the v16 migration).
       continue;
     }
     if (entry.kind === "reply") {
@@ -196,7 +205,7 @@ export function logIssue(log: Log): string | null {
       const end = passes.findIndex(
         (e) => e.kind !== "compaction" || e.pass === "final",
       );
-      const continued = passes[end] as Entry | undefined;
+      const continued = at(passes, end);
       if (
         entry.status === "cut" &&
         (continued?.kind !== "compaction" || continued.instruction === null)
@@ -209,7 +218,7 @@ export function logIssue(log: Log): string | null {
       const answered = log
         .slice(0, index)
         .findLast((e) => e.kind !== "compaction");
-      const previous = log[index - 1] as Entry | undefined;
+      const previous = at(log, index - 1);
       if (
         answered?.kind !== "user" &&
         !(previous?.kind === "compaction" && previous.instruction !== null)
@@ -220,7 +229,7 @@ export function logIssue(log: Log): string | null {
     for (const group of entry.kept) {
       if (group.length === 0) return `Entry ${index} keeps an empty message.`;
       for (const range of group) {
-        const kept = log[range.entry] as Entry | undefined;
+        const kept = at(log, range.entry);
         if (
           range.entry >= index ||
           kept === undefined ||
@@ -250,7 +259,8 @@ export function logIssue(log: Log): string | null {
     }
   }
   // A log may end with a message or a continuation's compaction that has no
-  // reply yet: one is being written, or the app closed while it was.
+  // reply yet: one is being written, a message's was discarded, or the app
+  // closed while one was written, saved so before version 17.
   return null;
 }
 
@@ -259,43 +269,52 @@ type Source =
   | { kind: "summary"; summary: Summary }
   | { kind: "instruction" }
   | { kind: "kept"; ranges: Range[] }
-  | { kind: "entry"; index: number };
+  | { kind: "entry"; index: number; entry: UserEntry | ReplyEntry };
 type Item = {
   source: Source;
   // Whether the summary in the request already covers it.
   summarised: boolean;
-  message: RequestMessage;
+  message: ItemMessage;
 };
+
+// The item at `index`, or undefined past either end.
+function at<T>(items: readonly T[], index: number): T | undefined {
+  return Object.hasOwn(items, index) ? items[index] : undefined;
+}
 
 function lastCompaction(log: Log): number | null {
   const index = log.findLastIndex((entry) => entry.kind === "compaction");
   return index === -1 ? null : index;
 }
 
-function userMessage(entry: UserEntry): RequestMessage {
+function userMessage(entry: UserEntry): ItemMessage {
   return {
     role: "user",
     text: entry.text,
-    ...(entry.audio ? { audio: entry.audio } : {}),
+    ...(entry.audio !== null ? { audio: entry.audio } : {}),
     ...(entry.photos.length ? { photos: entry.photos } : {}),
   };
 }
 
-function keptMessage(log: Log, ranges: Range[]): RequestMessage {
+function keptMessage(log: Log, ranges: Range[]): ItemMessage {
   const first = log[ranges[0].entry];
   if (first.kind === "user") return userMessage(first);
   return {
     role: "assistant",
     text: ranges
       .map((range) => {
-        const entry = log[range.entry] as ReplyEntry;
+        const entry = log[range.entry];
+        invariant(
+          entry.kind === "reply",
+          "A group that doesn't start with a message holds only replies: the log's check keeps a message whole and alone.",
+        );
         return entry.text.slice(range.from, range.to);
       })
       .join(""),
   };
 }
 
-function entryMessage(entry: UserEntry | ReplyEntry): RequestMessage {
+function entryMessage(entry: UserEntry | ReplyEntry): ItemMessage {
   return entry.kind === "user"
     ? userMessage(entry)
     : { role: "assistant", text: entry.text };
@@ -306,7 +325,11 @@ function layout(log: Log): { at: number | null; items: Item[] } {
   const at = lastCompaction(log);
   const items: Item[] = [];
   if (at !== null) {
-    const entry = log[at] as CompactionEntry;
+    const entry = log[at];
+    invariant(
+      entry.kind === "compaction",
+      "The last compaction's index is that of a compaction.",
+    );
     items.push({
       source: { kind: "summary", summary: entry.summary },
       summarised: true,
@@ -332,7 +355,7 @@ function layout(log: Log): { at: number | null; items: Item[] } {
     const entry = log[index];
     if (entry.kind === "compaction") continue;
     items.push({
-      source: { kind: "entry", index },
+      source: { kind: "entry", index, entry },
       summarised: false,
       message: entryMessage(entry),
     });
@@ -343,7 +366,7 @@ function layout(log: Log): { at: number | null; items: Item[] } {
 // The messages as a request carries them: the newest media within the
 // budget, and every older photo or recording replaced by a placeholder after
 // its message's text.
-function withinMediaBudget(messages: RequestMessage[]): RequestMessage[] {
+function withinMediaBudget(messages: ItemMessage[]): ItemMessage[] {
   let remaining = MEDIA_BUDGET_BYTES;
   const fits = (media: { encodedLength: number }) => {
     const bytes = mediaBytes(media);
@@ -351,11 +374,11 @@ function withinMediaBudget(messages: RequestMessage[]): RequestMessage[] {
     else remaining -= bytes;
     return remaining >= 0;
   };
-  const carried: RequestMessage[] = [];
+  const carried: ItemMessage[] = [];
   for (const message of [...messages].reverse()) {
     const left: string[] = [];
     const audio = message.audio !== undefined && fits(message.audio);
-    if (message.audio && !audio) left.push(RECORDING_LEFT_OUT);
+    if (message.audio !== undefined && !audio) left.push(RECORDING_LEFT_OUT);
     const photos: PhotoRef[] = [];
     for (const photo of [...(message.photos ?? [])].reverse())
       if (fits(photo)) photos.unshift(photo);
@@ -364,7 +387,7 @@ function withinMediaBudget(messages: RequestMessage[]): RequestMessage[] {
       carried.unshift(message);
       continue;
     }
-    const shown: RequestMessage = {
+    const shown: ItemMessage = {
       role: message.role,
       text: [message.text, left.join("\n")].filter(Boolean).join("\n\n"),
     };
@@ -375,17 +398,66 @@ function withinMediaBudget(messages: RequestMessage[]): RequestMessage[] {
   return carried;
 }
 
+// The request's messages from its `items` as `carried` within the media
+// budget. A message from the person right after another, with nothing from
+// the assistant between them, is sent as one message with it: their texts,
+// placeholders included, joined by a blank line (an empty text adds
+// nothing), then their recordings and photos in order. The app's
+// instruction to continue a reply is a user message too but stays apart, so
+// a reply request ends on it as sent; one to summarise follows as
+// `withInstruction` puts it.
+// The log isn't changed: sizes, kept ranges and refusals stay by item.
+function requestOf(items: Item[], carried: ItemMessage[]): RequestMessage[] {
+  const request: RequestMessage[] = [];
+  let open = false;
+  carried.forEach((message, index) => {
+    const sent = itemRequest(message);
+    const said =
+      message.role === "user" && items[index].source.kind !== "instruction";
+    const last = request.at(-1);
+    if (said && open && last !== undefined) {
+      last.text = [last.text, sent.text].filter(Boolean).join("\n\n");
+      last.media.push(...sent.media);
+    } else request.push(sent);
+    open = said;
+  });
+  return request;
+}
+
+// One item's message as a request message of its own.
+function itemRequest(message: ItemMessage): RequestMessage {
+  return {
+    role: message.role,
+    text: message.text,
+    media: [
+      ...(message.audio !== undefined
+        ? [{ kind: "audio" as const, audio: message.audio }]
+        : []),
+      ...(message.photos ?? []).map((photo) => ({
+        kind: "photo" as const,
+        photo,
+      })),
+    ],
+  };
+}
+
+// The items' messages as a request to the provider carries them.
+function carriedItems(items: Item[]): ItemMessage[] {
+  return withinMediaBudget(items.map((item) => item.message));
+}
+
 // The request a reply in this chat is sent now.
 export function replyRequest(log: Log): RequestMessage[] {
-  return withinMediaBudget(layout(log).items.map((item) => item.message));
+  const { items } = layout(log);
+  return requestOf(items, carriedItems(items));
 }
 
 const sum = (values: number[]) => values.reduce((all, value) => all + value, 0);
 
-function estimate(message: RequestMessage): number {
+function estimate(message: ItemMessage): number {
   return messageEstimate({
     text: message.text,
-    ...(message.audio
+    ...(message.audio !== undefined
       ? {
           audio: {
             encodedLength: message.audio.encodedLength,
@@ -395,7 +467,7 @@ function estimate(message: RequestMessage): number {
           },
         }
       : {}),
-    ...(message.photos ? { photos: message.photos } : {}),
+    ...(message.photos !== undefined ? { photos: message.photos } : {}),
   });
 }
 
@@ -405,12 +477,12 @@ function estimate(message: RequestMessage): number {
 type Sized = {
   at: number | null;
   items: Item[];
-  messages: RequestMessage[];
+  messages: ItemMessage[];
   sizes: number[];
 };
 function sized(log: Log, answering: string): Sized {
   const { at, items } = layout(log);
-  const messages = withinMediaBudget(items.map((item) => item.message));
+  const messages = carriedItems(items);
   const sizes = items.map((item, index) => {
     const message = messages[index];
     const { source } = item;
@@ -451,46 +523,28 @@ function sized(log: Log, answering: string): Sized {
 // wasn't in the request reported, and may hold more than the media did (a
 // tiny photo, a short recording), so each such message's text is counted
 // again in full, as nothing of what was reported is known to be it.
-function measure(
-  { at, items, messages, sizes }: Sized,
-  log: Log,
-  answering: string,
-) {
+function measure({ at, items, messages, sizes }: Sized, answering: string) {
   const estimated = FRAMING_TOKENS + sum(sizes);
-  const latest = items.findLastIndex(({ source }) => {
-    if (source.kind !== "entry") return false;
-    const entry = log[source.index];
-    return (
-      entry.kind === "reply" &&
-      entry.usage?.promptTokens != null &&
-      entry.usage.completionTokens != null &&
-      entry.compaction === at &&
-      entry.model === answering
+  for (let latest = items.length - 1; latest >= 0; latest--) {
+    const reported = reportedTokens(items[latest].source, at, answering);
+    if (reported === null) continue;
+    const carried = carriedItems(items.slice(0, latest));
+    const placeholders = sum(
+      carried.map((sent, index) =>
+        sent.text === messages[index].text
+          ? 0
+          : textTokens(messages[index].text),
+      ),
     );
-  });
-  if (latest === -1) return estimated;
-  const source = items[latest].source as { kind: "entry"; index: number };
-  const reply = log[source.index] as ReplyEntry;
-  const usage = reply.usage!;
-  const reported = withinMediaBudget(
-    items.slice(0, latest).map((item) => item.message),
-  );
-  const placeholders = sum(
-    reported.map((sent, index) =>
-      sent.text === messages[index].text ? 0 : textTokens(messages[index].text),
-    ),
-  );
-  const measured =
-    usage.promptTokens! +
-    (reply.status === "failed" ? 0 : usage.completionTokens!) +
-    placeholders +
-    FRAMING_TOKENS +
-    sum(sizes.slice(latest + 1));
-  return Math.min(estimated, measured);
+    const measured =
+      reported + placeholders + FRAMING_TOKENS + sum(sizes.slice(latest + 1));
+    return Math.min(estimated, measured);
+  }
+  return estimated;
 }
 
 export function requestSize(log: Log, facts: ModelFacts): number {
-  return measure(sized(log, facts.answering), log, facts.answering);
+  return measure(sized(log, facts.answering), facts.answering);
 }
 
 export function budgetOf(facts: ModelFacts): Budget {
@@ -536,23 +590,44 @@ export function roomRefusal(
   };
 }
 
+// The tokens a reply from `source` reported its request and its own text
+// held, when it answered after compaction `at` with model `answering` and
+// reported both; a failed reply's own text isn't in the log. Else null.
+function reportedTokens(
+  source: Source,
+  at: number | null,
+  answering: string,
+): number | null {
+  if (source.kind !== "entry" || source.entry.kind !== "reply") return null;
+  const reply = source.entry;
+  const prompt = reply.usage?.promptTokens ?? null;
+  const completion = reply.usage?.completionTokens ?? null;
+  if (prompt === null || completion === null) return null;
+  if (reply.compaction !== at || reply.model !== answering) return null;
+  return prompt + (reply.status === "failed" ? 0 : completion);
+}
+
 // The entry a request's item comes from: a summary or an instruction comes
 // from the compaction the request begins with.
 function entryOf(at: number | null, { source }: Item): number {
   if (source.kind === "entry") return source.index;
   if (source.kind === "kept") return source.ranges[0].entry;
-  return at!;
+  return present(
+    at,
+    "A summary or an instruction comes from the compaction the request begins with.",
+  );
 }
 
-// Why the model can't take what `request`, whose messages start with the
-// items', carries, and which entry carries it, or null.
+// Why the model can't take what `carried`, the items' messages as a
+// request carries them (before they are joined), holds, and which entry
+// holds it, or null.
 function mediaRefusal(
   at: number | null,
   items: Item[],
-  request: RequestMessage[],
+  carried: ItemMessage[],
   facts: ModelFacts,
 ): Refusal | null {
-  const issue = requestIssue(request, facts.issues);
+  const issue = requestIssue(carried.map(itemRequest), facts.issues);
   if (issue === null) return null;
   return {
     reason: issue.reason,
@@ -567,7 +642,7 @@ function mediaRefusal(
 // Why the model can't take what the log's reply request carries, or null.
 export function replyMediaRefusal(log: Log, facts: ModelFacts): Refusal | null {
   const { at, items } = layout(log);
-  return mediaRefusal(at, items, replyRequest(log), facts);
+  return mediaRefusal(at, items, carriedItems(items), facts);
 }
 
 // Media not yet summarised: what follows the last compaction, and what a
@@ -589,7 +664,7 @@ function unsummarisedMedia(log: Log, items: Item[]): number {
 function entryMedia(entry: Entry): number {
   if (entry.kind !== "user") return 0;
   return (
-    (entry.audio ? mediaBytes(entry.audio) : 0) +
+    (entry.audio !== null ? mediaBytes(entry.audio) : 0) +
     sum(entry.photos.map((photo) => mediaBytes(photo)))
   );
 }
@@ -610,7 +685,7 @@ export function compactionDue(
 ): boolean {
   const budget = budgetOf(facts);
   const view = sized(log, facts.answering);
-  const size = measure(view, log, facts.answering);
+  const size = measure(view, facts.answering);
   if (occasion.kind === "reply")
     return (
       size > budget.compactAt ||
@@ -636,19 +711,19 @@ export type Plan = {
   blocked: Refusal | null;
 };
 
-function itemRanges(log: Log, item: Item): Range[] {
+function itemRanges(item: Item): Range[] {
   if (item.source.kind === "kept") return item.source.ranges;
   if (item.source.kind !== "entry") return [];
-  const index = item.source.index;
-  return [{ entry: index, from: 0, to: (log[index] as UserEntry).text.length }];
+  const { index, entry } = item.source;
+  return [{ entry: index, from: 0, to: entry.text.length }];
 }
 
 // Ranges of the reply's parts from character `start` of the parts joined.
-function partRanges(log: Log, parts: number[], start: number): Range[] {
+function partRanges(parts: ReplyPart[], start: number): Range[] {
   const ranges: Range[] = [];
   let offset = 0;
-  for (const index of parts) {
-    const text = (log[index] as ReplyEntry).text;
+  for (const { index, entry } of parts) {
+    const { text } = entry;
     const from = Math.max(start - offset, 0);
     if (from < text.length)
       ranges.push({ entry: index, from, to: text.length });
@@ -657,12 +732,17 @@ function partRanges(log: Log, parts: number[], start: number): Range[] {
   return ranges;
 }
 
+// A part of a reply, with where it is in the log.
+export type ReplyPart = { index: number; entry: ReplyEntry };
+
 // The parts of the log's last reply.
-export function replyParts(log: Log): number[] {
+export function replyParts(log: Log): ReplyPart[] {
   const user = log.findLastIndex((entry) => entry.kind === "user");
-  const parts: number[] = [];
-  for (let index = user + 1; index < log.length; index++)
-    if (log[index].kind === "reply") parts.push(index);
+  const parts: ReplyPart[] = [];
+  for (let index = user + 1; index < log.length; index++) {
+    const entry = log[index];
+    if (entry.kind === "reply") parts.push({ index, entry });
+  }
   return parts;
 }
 
@@ -702,7 +782,7 @@ export function compactionPlan(
   let count = unsummarised;
   let requestTokens = Math.min(
     through(count),
-    measure(view, log, facts.answering) + instructionTokens,
+    measure(view, facts.answering) + instructionTokens,
   );
   if (requestTokens > room && unsummarised > 0) {
     count = 1;
@@ -714,17 +794,14 @@ export function compactionPlan(
     budget.summaryOutput,
     budget.limit - requestTokens,
   );
-  const request = [
-    ...messages.slice(0, start + count),
-    {
-      role: "user" as const,
-      text: compactionInstruction(maxTokens, earlier),
-    },
-  ];
+  const request = withInstruction(
+    requestOf(items, messages.slice(0, start + count)),
+    compactionInstruction(maxTokens, earlier),
+  );
   let kept: Range[][] = [];
   let instruction: string | null = null;
   if (!final) {
-    kept = items.slice(start + count).map((item) => itemRanges(log, item));
+    kept = items.slice(start + count).map((item) => itemRanges(item));
   } else {
     const user = items.findLastIndex(
       ({ source }) =>
@@ -748,17 +825,15 @@ export function compactionPlan(
         media <= COMPACT_AT_MEDIA_BYTES &&
         budget.summary + sum(sizes.slice(user)) <= within
       )
-        kept = exchange.map((item) => itemRanges(log, item));
+        kept = exchange.map((item) => itemRanges(item));
     }
     if (occasion.kind === "continue") {
       const parts = replyParts(log);
-      const joined = parts
-        .map((index) => (log[index] as ReplyEntry).text)
-        .join("");
+      const joined = parts.map(({ entry }) => entry.text).join("");
       const whole = kept.length > 0;
       if (!whole) {
         const tail = tailStart(joined, (end) => textTokens(end) <= budget.tail);
-        const ranges = partRanges(log, parts, tail);
+        const ranges = partRanges(parts, tail);
         kept = ranges.length ? [ranges] : [];
       }
       instruction = continueInstruction({
@@ -777,8 +852,34 @@ export function compactionPlan(
       contextRefusal(facts) ??
       (requestTokens > room
         ? tooLarge(view, start + count, requestTokens, room, facts)
-        : mediaRefusal(view.at, items, request, facts)),
+        : mediaRefusal(
+            view.at,
+            items,
+            messages.slice(0, start + count),
+            facts,
+          )),
   };
+}
+
+// The summarised messages, then the instruction to summarise them: joined
+// onto the last after a blank line when that is the person's (or the app's
+// instruction to continue), so no two messages in a row share a role; its
+// media stays as it was. Its own message is counted for it either way, at
+// least what joining it adds.
+function withInstruction(
+  messages: RequestMessage[],
+  instruction: string,
+): RequestMessage[] {
+  const last = messages.at(-1);
+  if (last?.role !== "user")
+    return [...messages, { role: "user", text: instruction, media: [] }];
+  return [
+    ...messages.slice(0, -1),
+    {
+      ...last,
+      text: [last.text, instruction].filter(Boolean).join("\n\n"),
+    },
+  ];
 }
 
 // Why a compaction request of `requestTokens` through the first `count`
@@ -826,9 +927,9 @@ export function prepareReply(
 ): Prepared | { issue: Refusal; ending: Ending } {
   const budget = budgetOf(facts);
   const small = contextRefusal(facts);
-  if (small) return { issue: small, ending: "too-small" };
+  if (small !== null) return { issue: small, ending: "too-small" };
   const media = replyMediaRefusal(log, facts);
-  if (media) return { issue: media, ending: "unsupported-input" };
+  if (media !== null) return { issue: media, ending: "unsupported-input" };
   const messages = replyRequest(log);
   const room = budget.cut - requestSize(log, facts);
   if (room < budget.room)
@@ -842,3 +943,10 @@ export function prepareReply(
     compaction: lastCompaction(log),
   };
 }
+
+// For tests only.
+export const testExports = {
+  MEDIA_BUDGET_BYTES,
+  PHOTO_LEFT_OUT,
+  RECORDING_LEFT_OUT,
+};

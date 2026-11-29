@@ -5,13 +5,14 @@ import {
   type AppResources,
   type CoreResources,
 } from "./resources";
+import { captureAsync } from "../utils/result";
 
 // Settings opens with `core`; the chat needs every resource. A failure keeps
 // the original error, with its stack and causes, for display.
 export type Startup =
   | { status: "opening"; core: CoreResources | null }
   | { status: "ready"; core: CoreResources; resources: AppResources }
-  | { status: "failed"; error: unknown };
+  | { status: "failed"; error: Error };
 
 const OPENING_STARTUP: Startup = { status: "opening", core: null };
 
@@ -31,36 +32,37 @@ export function useResources(queryClient: QueryClient) {
         if (mounted) setStartup({ status: "opening", core });
       }),
     );
-    opened.then(
-      ({ resources }) => {
-        if (mounted)
-          setStartup({
-            status: "ready",
-            core: {
-              connection: resources.connection,
-              preferences: resources.preferences,
-            },
-            resources,
-          });
-      },
-      (error: unknown) => {
-        console.error("Could not open app data", error);
-        if (mounted) setStartup({ status: "failed", error });
-      },
-    );
+    void captureAsync([Error], () => opened).then((result) => {
+      if (!result.ok) {
+        console.error("Could not open app data", result.error);
+        if (mounted) setStartup({ status: "failed", error: result.error });
+        return;
+      }
+      const { resources } = result.value;
+      if (mounted)
+        setStartup({
+          status: "ready",
+          core: {
+            connection: resources.connection,
+            preferences: resources.preferences,
+          },
+          resources,
+        });
+    });
     return () => {
       mounted = false;
       // The disposed resources never show again, including when the effect
       // restarts under Fast Refresh.
       setStartup(OPENING_STARTUP);
-      settled = opened
-        .then(
-          (scope) => scope.dispose(),
-          () => undefined,
-        )
-        .catch((cause: unknown) => {
-          console.error("Could not close app resources", cause);
-        });
+      settled = captureAsync([Error], () => opened).then(async (scope) => {
+        // A failed opening has nothing to close, and is told above.
+        if (!scope.ok) return;
+        const disposed = await captureAsync([Error], () =>
+          scope.value.dispose(),
+        );
+        if (!disposed.ok)
+          console.error("Could not close app resources", disposed.error);
+      });
     };
   }, [queryClient, attempt]);
   const retry = useCallback(() => setAttempt((value) => value + 1), []);

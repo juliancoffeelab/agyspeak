@@ -1,10 +1,11 @@
 import { tailStart } from "./breaks.ts";
+import { captureAsync } from "../../../utils/result.ts";
 
 // The budget. A chat's limit is the most tokens one of its requests may
 // hold with what it writes: the smaller of this cap and the model's context
 // window. Every share below is a percentage of it, and every request is
 // sized from above (see the estimates below), so they hold of what is sent.
-export const CONTEXT_CAP = 128_000;
+const CONTEXT_CAP = 128_000;
 // The smallest limit a chat works within: below it, the room above the cut
 // line can't hold the compaction instruction beside the summary (checked
 // below, where the module loads).
@@ -57,18 +58,19 @@ export class TokenizerLoadError extends Error {
 let countTokens: ((text: string) => number) | null = null;
 let loading: Promise<void> | null = null;
 export function loadTokenizer(): Promise<void> {
-  loading ??= import("gpt-tokenizer/encoding/o200k_base").then(
-    (tokenizer) => {
-      // Text that spells a special token is counted as plain text.
-      const plain = { disallowedSpecial: new Set<string>() };
-      countTokens = (text) => tokenizer.countTokens(text, plain);
-      checkFloor();
-    },
-    (cause: unknown) => {
+  loading ??= captureAsync(
+    [Error],
+    () => import("gpt-tokenizer/encoding/o200k_base"),
+  ).then((tokenizer) => {
+    if (!tokenizer.ok) {
       loading = null;
-      throw new TokenizerLoadError(cause);
-    },
-  );
+      throw new TokenizerLoadError(tokenizer.error);
+    }
+    // Text that spells a special token is counted as plain text.
+    const plain = { disallowedSpecial: new Set<string>() };
+    countTokens = (text) => tokenizer.value.countTokens(text, plain);
+    checkFloor();
+  });
   return loading;
 }
 export function textTokens(text: string): number {
@@ -176,7 +178,7 @@ export function messageEstimate(message: Sized): number {
       FRAMING_TOKENS +
       Math.ceil((photo.width * photo.height) / PHOTO_PIXELS_PER_TOKEN);
   const audio = message.audio;
-  if (audio) {
+  if (audio !== undefined) {
     const seconds =
       audio.durationMillis !== undefined
         ? audio.durationMillis / 1000
@@ -267,7 +269,7 @@ const CONTINUE_TAIL_TOKENS = 300;
 // The end of a cut reply `text` its continuation is shown: within the
 // tail's tokens, from a clean break where one is. The summary covers the
 // rest.
-export function replyTail(text: string): string {
+function replyTail(text: string): string {
   return text.slice(
     tailStart(text, (tail) => textTokens(tail) <= CONTINUE_TAIL_TOKENS),
   );
@@ -303,3 +305,6 @@ function checkFloor() {
   )
     throw new Error("A continuation's end doesn't fit at the floor.");
 }
+
+// For tests only.
+export const testExports = { CONTEXT_CAP, replyTail };

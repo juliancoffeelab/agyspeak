@@ -40,11 +40,10 @@ import {
 import type { StreamingText } from "./runtime/StreamingText";
 import type { PhotoReference } from "./storage/contracts";
 import { useDockedList } from "../../ui/Screen";
-import { notify } from "../../ui/notice";
 import { useColors } from "../../ui/theme";
 import { screenStyles } from "../../ui/screenStyles";
-import { ConfirmDialog } from "../../ui/ConfirmDialog";
-import { Failure } from "../../ui/Failure";
+import { ConfirmDialog, notify } from "../../ui/notice/ConfirmDialog";
+import { Failure, type Behind } from "../../ui/notice/Failure";
 
 // One row of the conversation: an entry of the log, or what the chat's
 // phase adds after it (the message waiting for room, the reply being
@@ -68,7 +67,7 @@ type Row =
     }
   | { kind: "marker"; key: string; mark: CompactionMark }
   | { kind: "failed"; key: string; fault: Fault | null }
-  | { kind: "unsaved"; key: string; cause: unknown };
+  | { kind: "unsaved"; key: string; cause: Error };
 
 // A part being written, as it shows before its entry is made.
 const WRITING_PART: ReplyEntry = {
@@ -85,10 +84,16 @@ const WRITING_PART: ReplyEntry = {
   elapsedMillis: null,
 };
 
-const sum = (values: (number | null)[]) =>
-  values.some((value) => value !== null)
-    ? values.reduce<number>((all, value) => all + (value ?? 0), 0)
-    : null;
+// A reply's total over its parts: unknown when any part's is, or there are
+// none.
+const sum = (values: (number | null)[]) => {
+  let total = 0;
+  for (const value of values) {
+    if (value === null) return null;
+    total += value;
+  }
+  return values.length > 0 ? total : null;
+};
 
 // The rows of `chat`: its log, then what its phase adds.
 function conversationRows(
@@ -109,7 +114,7 @@ function conversationRows(
   let group: Extract<Row, { kind: "reply" }>[] = [];
   const close = (latest: boolean) => {
     const last = group.at(-1);
-    if (last && !last.writing) {
+    if (last !== undefined && !last.writing) {
       const text = parts.map((part) => part.text).join("");
       last.whole = {
         entry: {
@@ -185,7 +190,7 @@ function conversationRows(
     } else rows.push(running);
   } else if (phase.kind === "writing") reply(log.length, WRITING_PART, true);
   else if (phase.kind === "continuing") {
-    if (phase.cut.part) reply(log.length, phase.cut.part, false);
+    if (phase.cut.part !== null) reply(log.length, phase.cut.part, false);
     rows.push(running);
   } else if (phase.kind === "compacting") rows.push(running);
   else if (phase.kind === "compaction-failed")
@@ -195,9 +200,10 @@ function conversationRows(
       mark: {
         status: "failed",
         message: phase.blocked?.reason ?? COMPACTION_FAILED,
-        error: phase.blocked
-          ? refusalError(phase.blocked)
-          : faultError(phase.fault),
+        behind:
+          phase.blocked !== null
+            ? refusedBehind(phase.blocked)
+            : faultBehind(phase.fault),
         // The same request would fail the same way.
         onCompact: phase.blocked === null ? compact : null,
       },
@@ -210,24 +216,16 @@ function conversationRows(
   return rows;
 }
 
-// A fault as a failure's details: the error thrown, or the refusal's.
-const faultError = (fault: Fault): unknown =>
-  fault.kind === "thrown" ? fault.cause : refusalError(fault.refusal);
-
-// A refusal as a failure's details: its reason, then each fact it was
-// decided from on a line of its own. Nothing was thrown, so it has no stack.
-function refusalError(refusal: Refusal): Error {
-  const error = new Error(
-    [
-      refusal.reason,
-      ...Object.entries(refusal.facts).map(
-        ([name, value]) => `${name}: ${value}`,
-      ),
-    ].join("\n"),
-  );
-  error.stack = undefined;
-  return error;
-}
+// What is behind a fault: the error thrown, or the refusal.
+const faultBehind = (fault: Fault): Behind =>
+  fault.kind === "thrown"
+    ? { kind: "thrown", cause: fault.cause }
+    : refusedBehind(fault.refusal);
+const refusedBehind = (refusal: Refusal): Behind => ({
+  kind: "refused",
+  reason: refusal.reason,
+  facts: refusal.facts,
+});
 
 // The log's entries, rows of what the chat's phase adds, and what can be
 // done with its latest reply, for the open chat.
@@ -281,7 +279,7 @@ export function Conversation({
   // now: told when it is pressed.
   function run(kind: keyof typeof TITLES) {
     const refused = commands.command({ kind });
-    if (refused) notify(TITLES[kind], refused);
+    if (refused !== null) notify({ title: TITLES[kind], reason: refused });
   }
   function action(
     kind: "retry" | "continue" | "discard",
@@ -292,7 +290,10 @@ export function Conversation({
       kind,
       issue,
       disabled: busy || recording,
-      onPress: () => (issue ? notify(TITLES[kind], issue) : onPress()),
+      onPress: () =>
+        issue !== null
+          ? notify({ title: TITLES[kind], reason: issue })
+          : onPress(),
     };
   }
   // The finished reply awaiting confirmation that a new one may replace it.
@@ -375,11 +376,10 @@ export function Conversation({
             return (
               <Failure
                 message={UNSAVED}
-                hint={null}
-                error={item.cause}
-                onRetry={() => run("save-again")}
-                onDismiss={null}
-              />
+                behind={{ kind: "thrown", cause: item.cause }}
+              >
+                <Failure.Retry onPress={() => run("save-again")} />
+              </Failure>
             );
           if (item.kind === "failed" && item.fault !== null) {
             const retry = action("retry", () => run("retry"));
@@ -390,11 +390,11 @@ export function Conversation({
             return (
               <Failure
                 message={faultReason(item.fault)}
-                hint={null}
-                error={faultError(item.fault)}
-                onRetry={press(retry)}
-                onDismiss={press(discard)}
-              />
+                behind={faultBehind(item.fault)}
+              >
+                <Failure.Retry onPress={press(retry)} />
+                <Failure.Discard onPress={press(discard)} />
+              </Failure>
             );
           }
           if (item.kind === "failed")
@@ -414,7 +414,7 @@ export function Conversation({
                       onPress={shown.onPress}
                       style={[
                         styles.retryReply,
-                        { opacity: shown.issue ? 0.35 : 1 },
+                        { opacity: shown.issue !== null ? 0.35 : 1 },
                       ]}
                     >
                       <Text style={[styles.actionText, { color: colors.text }]}>
@@ -442,7 +442,6 @@ export function Conversation({
                       accessibilityLabel={`Open photo ${index + 1}`}
                       onPress={() =>
                         onOpenPhoto({
-                          draft: false,
                           key: photo.key,
                           width: photo.width,
                           height: photo.height,
@@ -462,7 +461,7 @@ export function Conversation({
                       />
                     </Pressable>
                   ))}
-                  {entry.audio ? (
+                  {entry.audio !== null ? (
                     <AudioMessage
                       audio={{
                         format: entry.audio.format,
@@ -487,7 +486,10 @@ export function Conversation({
                   message={{
                     key: `${chatId}:${item.key}`,
                     role: "user",
-                    text: entry.audio || !entry.text.trim() ? null : entry.text,
+                    text:
+                      entry.audio !== null || !entry.text.trim()
+                        ? null
+                        : entry.text,
                     postedAt: entry.postedAt,
                     elapsedMillis: null,
                     usage: null,
@@ -517,7 +519,7 @@ export function Conversation({
                     {note}
                   </Text>
                 )}
-                {(whole || item.writing) && (
+                {(whole !== null || item.writing) && (
                   <MessageActions
                     message={
                       whole?.entry ?? {
@@ -529,9 +531,11 @@ export function Conversation({
                         usage: null,
                       }
                     }
-                    gauge={whole?.latest ? gauge : null}
+                    gauge={whole?.latest === true ? gauge : null}
                     writing={item.writing}
-                    actions={whole?.latest ? latestActions(entry) : NO_ACTIONS}
+                    actions={
+                      whole?.latest === true ? latestActions(entry) : NO_ACTIONS
+                    }
                   />
                 )}
               </View>
@@ -567,8 +571,8 @@ function ReplyText({
 }) {
   const colors = useColors();
   const streamed = useSyncExternalStore(
-    stream ? stream.subscribe : noStream,
-    () => (stream ? stream.getSnapshot() : null),
+    stream !== null ? stream.subscribe : noStream,
+    () => (stream !== null ? stream.getSnapshot() : null),
   );
   const shown = streamed ?? text;
   if (!shown && stream !== null)

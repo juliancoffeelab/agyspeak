@@ -21,6 +21,7 @@ import {
 } from "../features/chat/runtime/responseSpeech";
 import type { SpeechSession } from "../device/speech/SpeechSession";
 import { speechVoicesQuery } from "../device/speech/voices";
+import { captureAsync, discard, orThrow } from "../utils/result";
 import {
   createOpenRouterConnection,
   type OpenRouterConnection,
@@ -46,7 +47,8 @@ import { catalogStorage } from "../providers/openrouter/catalogFile";
 import { completeReply } from "../providers/openrouter/transport";
 import { openHistory } from "../storage/historyMigration";
 import { systemLanguage } from "../device/locale";
-import { notify } from "../ui/notice";
+import { notify } from "../ui/notice/ConfirmDialog";
+import { showToast } from "../ui/notice/Toast";
 
 export type AppResources = {
   connection: OpenRouterConnection;
@@ -100,23 +102,33 @@ export async function openResources(
     onCore({ connection, preferences });
     // Warm predictable metadata in the background through the queries its
     // consumers use; they show any failure and retry it.
-    queryClient
-      .query(modelCatalogQuery(catalogStorage, fetch))
-      .catch(() => undefined);
+    void captureAsync([Error], () =>
+      queryClient.query(modelCatalogQuery(catalogStorage, fetch)),
+    ).then((warmed) =>
+      discard(
+        warmed,
+        "The model pickers show the catalog's failure and retry it.",
+      ),
+    );
     void connection.read().then(() => {
       const credential = connection.capture();
-      if (credential)
-        queryClient
-          .query(routerUsageQuery(credential, fetch))
-          .catch(() => undefined);
+      if (credential !== null)
+        void captureAsync([Error], () =>
+          queryClient.query(routerUsageQuery(credential, fetch)),
+        ).then((warmed) =>
+          discard(
+            warmed,
+            "The spending section shows a usage failure and refreshes it.",
+          ),
+        );
     });
     // The tokenizer loads beside the chat's storage, which sizing waits for.
-    const tokenizer = loadTokenizer();
-    // Awaited below; a storage failure first leaves it handled.
-    tokenizer.catch(() => undefined);
+    // Its outcome is read once storage is ready; a storage failure first
+    // leaves it unread.
+    const tokenizer = captureAsync([Error], () => loadTokenizer());
     const store = new ChatRepository(db, randomUUID);
     await store.initialize();
-    await tokenizer;
+    orThrow(await tokenizer);
     const catalog = () =>
       queryClient.getQueryData<RouterModel[]>(MODEL_CATALOG_KEY);
     const controller = new ChatWorkspace({
@@ -133,6 +145,11 @@ export async function openResources(
         audioIssue: (model) => audioInputIssue(model, catalog()),
         imageIssue: (model) => imageInputIssue(model, catalog()),
       },
+      tell: (told) => {
+        if (told.kind === "notice")
+          notify({ title: told.title, reason: told.reason });
+        else showToast(told);
+      },
       now: Date.now,
     });
     // The saved chats are listed after the new chat opens; History shows
@@ -147,14 +164,22 @@ export async function openResources(
           queryKey: speechVoicesQuery.queryKey,
           refetchType: "none",
         }),
-      onError: (message) => notify("Read aloud", message),
+      refused: (text) => showToast({ kind: "note", text }),
+      failed: (message, cause) =>
+        showToast({ kind: "failure", message, cause }),
     });
     const responseSpeech = createResponseSpeech({
       speech,
       defaultLanguage: () => preferences.state.getState().speechLanguage,
-      onError: (message) => notify("Read aloud", message),
+      refused: (text) => showToast({ kind: "note", text }),
     });
-    queryClient.query(speechVoicesQuery).catch(() => undefined);
+    void captureAsync([Error], () => queryClient.query(speechVoicesQuery)).then(
+      (warmed) =>
+        discard(
+          warmed,
+          "The language picker shows a voices failure and retries it.",
+        ),
+    );
     const resources: AppResources = {
       connection,
       preferences,

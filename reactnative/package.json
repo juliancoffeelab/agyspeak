@@ -58,6 +58,7 @@
     "fast-check": "^4.10.2",
     "globals": "^17.14.0",
     "prettier": "^3.9.10",
+    "toqr": "0.1.1",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.72.1"
   },
@@ -74,8 +75,8 @@
     "lint:fix": "eslint . --fix --max-warnings 0",
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test",
     "typecheck": "tsc --noEmit && node scripts/check-migrations.mjs",
-    "test": "node --test tests/*.test.mjs",
-    "key:qr": "uv run scripts/key-qr.py",
+    "test": "node --test 'tests/**/*.test.mjs'",
+    "key:qr": "node scripts/key-qr.mjs",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

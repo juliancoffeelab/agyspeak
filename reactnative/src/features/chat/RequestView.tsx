@@ -23,11 +23,12 @@ import {
   type ShownPart,
 } from "./runtime/requestView";
 import type { ProviderMessage } from "../../providers/openrouter/transport";
-import { Failure } from "../../ui/Failure";
-import { notify } from "../../ui/notice";
+import { Failure } from "../../ui/notice/Failure";
+import { showToast } from "../../ui/notice/Toast";
 import { Overlay } from "../../ui/Overlay";
 import { Screen } from "../../ui/Screen";
 import { useColors } from "../../ui/theme";
+import { captureAsync } from "../../utils/result";
 
 // Messages exactly as a request sends them (see `shownRequest`), message by
 // message with its role, its text verbatim and its media by size. They are
@@ -70,10 +71,17 @@ export function RequestView({
             disabled={messages === null}
             onPress={() => {
               if (messages === null) return;
-              void Clipboard.setStringAsync(requestTranscript(messages)).then(
-                () => setCopied(true),
-                () => notify("Couldn’t copy the messages.", null),
-              );
+              void captureAsync([Error], () =>
+                Clipboard.setStringAsync(requestTranscript(messages)),
+              ).then((written) => {
+                if (written.ok) setCopied(true);
+                else
+                  showToast({
+                    kind: "failure",
+                    message: "Couldn’t copy the messages.",
+                    cause: written.error,
+                  });
+              });
             }}
             style={[styles.icon, { opacity: messages === null ? 0.35 : 1 }]}
           >
@@ -88,11 +96,10 @@ export function RequestView({
           <View style={styles.list}>
             <Failure
               message="Couldn’t read these messages."
-              hint={null}
-              error={request.error}
-              onRetry={() => void request.refetch()}
-              onDismiss={null}
-            />
+              behind={{ kind: "thrown", cause: request.error }}
+            >
+              <Failure.Retry onPress={() => void request.refetch()} />
+            </Failure>
           </View>
         ) : messages === null ? (
           <View style={styles.center}>

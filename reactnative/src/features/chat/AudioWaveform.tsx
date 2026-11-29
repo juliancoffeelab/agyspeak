@@ -87,28 +87,34 @@ export function LiveAudioWaveform({
   );
 }
 
-export function audioTime(milliseconds: number) {
+function audioTime(milliseconds: number) {
   const seconds = Math.floor(milliseconds / 1000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+// How long a recording is, or its format when that is unknown.
+export function audioLength(durationMillis: number | null, format: string) {
+  return durationMillis !== null
+    ? audioTime(durationMillis)
+    : format.toUpperCase();
+}
+
 export function AudioMessage({ audio }: { audio: AudioMetadata }) {
   const colors = useColors();
+  const duration = audio.durationMillis ?? null;
   return (
     <View
       style={styles.message}
       accessible
-      accessibilityLabel={`Voice message${audio.durationMillis ? `, ${audioTime(audio.durationMillis)}` : ""}`}
+      accessibilityLabel={`Voice message${duration !== null ? `, ${audioTime(duration)}` : ""}`}
     >
       <View style={styles.caption}>
         <Text style={{ color: colors.text, fontSize: 16 }}>Voice message</Text>
         <Text style={{ color: colors.muted }}>
-          {audio.durationMillis
-            ? audioTime(audio.durationMillis)
-            : audio.format.toUpperCase()}
+          {audioLength(duration, audio.format)}
         </Text>
       </View>
-      {audio.levels?.length ? (
+      {audio.levels !== undefined && audio.levels.length > 0 ? (
         <AudioWaveform levels={audio.levels} color={colors.text} />
       ) : (
         <View style={[styles.track, { backgroundColor: colors.muted }]} />

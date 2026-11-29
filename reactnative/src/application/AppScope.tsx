@@ -2,7 +2,7 @@ import { createContext, use, useMemo, type ReactNode } from "react";
 import type { Startup } from "./useResources";
 import { ChatScopeProvider } from "../features/chat/chatContext";
 import { SettingsScopeProvider } from "../features/settings/settingsContext";
-import { Failure } from "../ui/Failure";
+import { Failure } from "../ui/notice/Failure";
 import { TokenizerLoadError } from "../features/chat/runtime/compaction";
 
 const StartupContext = createContext<{
@@ -25,23 +25,28 @@ export function AppScope({
   const core = startup.status === "failed" ? null : startup.core;
   const chat = useMemo(
     () =>
-      resources && {
-        chat: resources.chat,
-        connection: {
-          state: resources.connection.state,
-          reload: () => resources.connection.reload(),
-        },
-        preferences: resources.preferences.state,
-        audio: resources.audio,
-        speech: resources.speech,
-        responseSpeech: resources.responseSpeech,
-      },
+      resources === null
+        ? null
+        : {
+            chat: resources.chat,
+            connection: {
+              state: resources.connection.state,
+              reload: () => resources.connection.reload(),
+            },
+            preferences: resources.preferences.state,
+            audio: resources.audio,
+            speech: resources.speech,
+            responseSpeech: resources.responseSpeech,
+          },
     [resources],
   );
   const connection = core?.connection;
   const preferences = core?.preferences;
   const settings = useMemo(
-    () => connection && preferences && { connection, preferences },
+    () =>
+      connection === undefined || preferences === undefined
+        ? undefined
+        : { connection, preferences },
     [connection, preferences],
   );
   const status = useMemo(() => ({ startup, retry }), [startup, retry]);
@@ -60,7 +65,8 @@ export function AppScope({
 // while opening, or the failure with its details and a clean retry.
 export function StartupStatus() {
   const scope = use(StartupContext);
-  if (!scope) throw new Error("Destination rendered outside the app scope.");
+  if (scope === null)
+    throw new Error("Destination rendered outside the app scope.");
   const { startup, retry } = scope;
   if (startup.status !== "failed") return null;
   return <StartupFailure error={startup.error} onRetry={retry} />;
@@ -70,7 +76,7 @@ function StartupFailure({
   error,
   onRetry,
 }: {
-  error: unknown;
+  error: Error;
   onRetry: () => void;
 }) {
   // A part of the app that didn't load says so; it isn't the user's data.
@@ -80,14 +86,14 @@ function StartupFailure({
       message={
         code ? "Couldn’t load part of the app." : "Couldn’t open your data."
       }
-      hint={
-        code
+      behind={{ kind: "thrown", cause: error }}
+    >
+      <Failure.Hint>
+        {code
           ? "The part that measures messages didn’t load. Your data is untouched."
-          : "Saved settings or chat history couldn’t be opened. Your data is kept."
-      }
-      error={error}
-      onRetry={onRetry}
-      onDismiss={null}
-    />
+          : "Saved settings or chat history couldn’t be opened. Your data is kept."}
+      </Failure.Hint>
+      <Failure.Retry onPress={onRetry} />
+    </Failure>
   );
 }

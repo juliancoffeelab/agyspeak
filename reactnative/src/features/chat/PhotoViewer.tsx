@@ -10,7 +10,7 @@ import {
   type GestureResponderEvent,
 } from "react-native";
 import X from "lucide-react-native/icons/x";
-import { Failure } from "../../ui/Failure";
+import { Failure } from "../../ui/notice/Failure";
 import { StatusBar } from "expo-status-bar";
 import { Overlay } from "../../ui/Overlay";
 import { Screen } from "../../ui/Screen";
@@ -28,11 +28,7 @@ export function PhotoViewer({
   onClose: () => void;
 }) {
   const photo = useQuery({
-    queryKey: [
-      "photo",
-      reference.draft ? reference.id : reference.key,
-      reference.draft,
-    ],
+    queryKey: ["photo", reference.key],
     queryFn: () => load(reference),
     staleTime: Infinity,
     gcTime: 0,
@@ -52,7 +48,7 @@ export function PhotoViewer({
             <X size={24} color="white" />
           </Pressable>
         </View>
-        {photo.data ? (
+        {photo.data !== undefined ? (
           <ZoomablePhoto photo={photo.data} onClose={onClose} />
         ) : (
           <View style={styles.center}>
@@ -63,11 +59,10 @@ export function PhotoViewer({
                 <FixedColorsContext value={PALETTES.dark}>
                   <Failure
                     message="Couldn’t load this photo."
-                    hint={null}
-                    error={photo.error}
-                    onRetry={() => void photo.refetch()}
-                    onDismiss={null}
-                  />
+                    behind={{ kind: "thrown", cause: photo.error }}
+                  >
+                    <Failure.Retry onPress={() => void photo.refetch()} />
+                  </Failure>
                 </FixedColorsContext>
               </View>
             )}
@@ -104,8 +99,14 @@ class PhotoGestures {
   readonly responder: ReturnType<typeof PanResponder.create>;
   private viewport = { width: 1, height: 1 };
   private transform = { scale: 1, x: 0, y: 0 };
-  private gesture = {
-    touches: [] as Point[],
+  private gesture: {
+    touches: Point[];
+    start: { scale: number; x: number; y: number };
+    time: number;
+    moved: boolean;
+    lastTap: number;
+  } = {
+    touches: [],
     start: { scale: 1, x: 0, y: 0 },
     time: 0,
     moved: false,
@@ -153,8 +154,8 @@ class PhotoGestures {
       this.pan.setValue({ x: next.x, y: next.y });
     };
     const begin = (event: GestureResponderEvent) => {
-      const touch = event.nativeEvent.touches[0];
-      if (touch)
+      const touch = event.nativeEvent.touches.at(0);
+      if (touch !== undefined)
         this.origin = {
           x: touch.pageX - touch.locationX,
           y: touch.pageY - touch.locationY,

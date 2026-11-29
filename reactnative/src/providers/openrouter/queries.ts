@@ -6,6 +6,7 @@ import {
   RouterAuthenticationError,
 } from "./metadata.ts";
 import type { RouterModel, RouterUsage } from "./metadata";
+import { captureAsync, discard } from "../../utils/result.ts";
 
 type CatalogStorage = {
   read: () => Promise<RouterModel[]>;
@@ -23,18 +24,18 @@ export function modelCatalogQuery(
     gcTime: Infinity,
     retry: false,
     queryFn: async ({ signal, client }) => {
-      if (!client.getQueryData(MODEL_CATALOG_KEY)) {
-        try {
-          return await storage.read();
-        } catch {
-          /* Download the catalog when its saved file is absent or invalid. */
-        }
+      if (client.getQueryData<RouterModel[]>(MODEL_CATALOG_KEY) === undefined) {
+        // Download the catalog when its saved file is absent or invalid.
+        const saved = await captureAsync([Error], () => storage.read());
+        if (saved.ok) return saved.value;
       }
       const models = parseModels(
         await routerGet("models", signal, null, fetcher),
       );
-      // Keep the usable in-memory result even if the device cannot write its cache.
-      await storage.write(models).catch(() => undefined);
+      discard(
+        await captureAsync([Error], () => storage.write(models)),
+        "The catalog is kept in memory, and one not saved is downloaded again next launch.",
+      );
       return models;
     },
   });
@@ -67,22 +68,23 @@ export function routerUsageQuery(
   fetcher: typeof fetch,
 ) {
   return queryOptions({
-    queryKey: credential
-      ? [...usageKey(credential.lifetime), credential.revision]
-      : [...USAGE_KEY, null],
+    queryKey:
+      credential !== null
+        ? [...usageKey(credential.lifetime), credential.revision]
+        : [...USAGE_KEY, null],
     enabled: credential !== null,
     staleTime: 30_000,
     gcTime: 5 * 60_000,
     retry: false,
     queryFn: async ({ signal }) => {
-      if (!credential) throw new Error("OpenRouter is not connected.");
+      if (credential === null) throw new Error("OpenRouter is not connected.");
       const [key, credits] = await Promise.all([
         routerGet("key", signal, credential.apiKey, fetcher),
-        routerGet("credits", signal, credential.apiKey, fetcher).catch(
-          () => null,
+        captureAsync([Error], () =>
+          routerGet("credits", signal, credential.apiKey, fetcher),
         ),
       ]);
-      return parseUsage(key, credits);
+      return parseUsage(key, credits.ok ? credits.value : null);
     },
   });
 }
@@ -97,9 +99,9 @@ export function usagePresentation(
     ? "empty"
     : rejected
       ? "invalid"
-      : data
+      : data !== undefined
         ? "ready"
-        : error
+        : error !== null
           ? "error"
           : "loading";
   return {
@@ -107,7 +109,7 @@ export function usagePresentation(
     usage: state === "invalid" || state === "empty" ? null : (data ?? null),
     error: rejected
       ? "OpenRouter rejected this key."
-      : error
+      : error !== null
         ? "Couldn’t refresh spending. Check your key or retry."
         : null,
   };

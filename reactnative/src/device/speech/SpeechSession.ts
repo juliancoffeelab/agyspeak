@@ -1,4 +1,6 @@
 import type { AudioArbiter } from "../audio.ts";
+import { captureAsync, orThrow } from "../../utils/result.ts";
+import { serial } from "../../utils/serial.ts";
 import type { SpeechLanguage, SpeechSelection } from "./language";
 
 export type SpeechOutcome = "finished" | "stopped";
@@ -8,7 +10,10 @@ type SpeechPort = {
   prepare: (language: SpeechLanguage | null) => Promise<SpeechSelection>;
   stop: () => Promise<void>;
   speak: (prose: string, selection: SpeechSelection) => Promise<SpeechOutcome>;
-  onError: (message: string) => void;
+  // Reading aloud was refused, as when no voice speaks the language.
+  refused: (reason: string) => void;
+  // Reading aloud or stopping it failed, with the error behind it.
+  failed: (message: string, cause: Error) => void;
   // Recording holds the audio arbiter; speech never starts while it does.
   audio: AudioArbiter;
 };
@@ -26,7 +31,7 @@ export class SpeechSession {
   private generation = 0;
   private pendingStops = 0;
   private stopFailed = false;
-  private stopping: Promise<void> = Promise.resolve();
+  private readonly stops = serial();
   constructor(port: SpeechPort) {
     this.port = port;
     this.state.recording = port.audio.holds();
@@ -47,23 +52,17 @@ export class SpeechSession {
     this.state = { ...this.state, ...update };
     this.listeners.forEach((listener) => listener());
   }
+  // Stops the device one stop at a time; `pendingStops` counts those not
+  // yet settled, and `stopFailed` whether the last one failed.
   private silence() {
     this.pendingStops++;
-    const stop = this.stopping
-      .then(async () => {
-        try {
-          await this.port.stop();
-          this.stopFailed = false;
-        } catch (cause) {
-          this.stopFailed = true;
-          throw cause;
-        }
-      })
-      .finally(() => {
+    return this.stops
+      .run(() => this.port.stop())
+      .then((stopped) => {
+        this.stopFailed = !stopped.ok;
         this.pendingStops--;
+        return stopped;
       });
-    this.stopping = stop.catch(() => {});
-    return stop;
   }
   async stop(): Promise<boolean> {
     if (
@@ -74,14 +73,11 @@ export class SpeechSession {
       return true;
     const generation = ++this.generation;
     this.publish({ playing: null });
-    try {
-      await this.silence();
-      return true;
-    } catch {
-      if (generation === this.generation)
-        this.port.onError("Couldn’t stop speech. Try again.");
-      return false;
-    }
+    const stopped = await this.silence();
+    if (stopped.ok) return true;
+    if (generation === this.generation)
+      this.port.failed("Couldn’t stop speech. Try again.", stopped.error);
+    return false;
   }
   // Replaces whatever is playing. Nothing starts while recording.
   async play(key: string, prose: string, language: SpeechLanguage | null) {
@@ -94,21 +90,22 @@ export class SpeechSession {
         this.publish({ playing: null });
       }
     };
-    try {
-      await this.silence();
+    const played = await captureAsync([Error], async () => {
+      orThrow(await this.silence());
       if (generation !== this.generation || this.state.recording) return;
       const selection = await this.port.prepare(language);
       if (generation !== this.generation || this.state.recording) return;
       await this.port.speak(prose, selection);
       finish();
-    } catch (cause) {
-      if (generation !== this.generation) return;
-      finish();
-      this.port.onError(
-        cause instanceof SpeechUnavailableError
-          ? cause.message
-          : "Couldn’t read aloud. Check that a text-to-speech voice is installed on your device.",
+    });
+    if (played.ok || generation !== this.generation) return;
+    finish();
+    if (played.error instanceof SpeechUnavailableError)
+      this.port.refused(played.error.message);
+    else
+      this.port.failed(
+        "Couldn’t read aloud. Check that a text-to-speech voice is installed on your device.",
+        played.error,
       );
-    }
   }
 }

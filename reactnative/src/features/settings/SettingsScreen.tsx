@@ -38,7 +38,7 @@ export function SettingsScreen({ status }: { status: ReactNode }) {
             contentContainerStyle={styles.body}
             keyboardShouldPersistTaps="handled"
           >
-            {scope ? (
+            {scope !== null ? (
               <>
                 <DefaultModelSetting preferences={scope.preferences} />
                 <SpeechLanguageSetting preferences={scope.preferences} />

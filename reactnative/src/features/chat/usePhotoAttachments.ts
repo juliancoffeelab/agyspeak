@@ -10,8 +10,37 @@ import {
 } from "../../providers/openrouter/transport";
 import type { CameraCapturedPicture } from "expo-camera";
 import type { PhotoInput } from "./storage/contracts";
-import type { PersistentDraft } from "./runtime/PersistentDraft";
+import type { EditFailure, PersistentDraft } from "./runtime/PersistentDraft";
 import { removeFile } from "../../device/files";
+import { err, ok, type Result } from "../../utils/result";
+import { showToast } from "../../ui/notice/Toast";
+
+// A draft edit's outcome, told: a storage failure as `failure`, with its
+// error. Whether the edit was made.
+export function edited(
+  result: Result<void, EditFailure>,
+  failure: string,
+): boolean {
+  if (result.ok) return true;
+  const refused = result.error;
+  switch (refused.kind) {
+    case "storage":
+      showToast({ kind: "failure", message: failure, cause: refused.cause });
+      return false;
+    case "sending":
+      // The composer is locked while a message is sent: not reached from it.
+      return false;
+    default:
+      return refused satisfies never;
+  }
+}
+
+const AWAY = "Return to the chat to attach your photo.";
+const ATTACH_FAILED = "Couldn’t attach the photos.";
+
+function note(text: string) {
+  showToast({ kind: "note", text });
+}
 
 export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
   const photos = useSyncExternalStore(draft.subscribe, draft.getPhotos);
@@ -41,9 +70,10 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
     ownedRef.current.delete(uri);
     removeFile(uri);
   }
+  // The photo as the draft takes it, or why it can't be attached.
   async function normalize(
     asset: Pick<ImagePicker.ImagePickerAsset, "uri" | "width" | "height">,
-  ): Promise<PhotoInput> {
+  ): Promise<Result<PhotoInput, string>> {
     const context = ImageManipulator.manipulate(asset.uri, {
       maxWidth: 2048,
       maxHeight: 2048,
@@ -63,7 +93,7 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
       uri = full.uri;
       ownedRef.current.add(uri);
       if (new File(uri).size > MAX_PHOTO_BYTES)
-        throw new Error(
+        return err(
           `Choose a smaller photo (under ${megabytes(MAX_PHOTO_BYTES)}).`,
         );
       const thumbContext = ImageManipulator.manipulate(image);
@@ -78,40 +108,42 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
           base64: true,
         });
         removeFile(thumbnail.uri);
-        if (!thumbnail.base64)
+        if (thumbnail.base64 === undefined || thumbnail.base64 === "")
           throw new Error("Couldn’t create a photo preview.");
-        return {
+        return ok({
           data: await new File(uri).base64(),
           width: full.width,
           height: full.height,
           thumbnail: thumbnail.base64,
-        };
+        });
       } finally {
         thumbImage.release();
         thumbContext.release();
       }
     } finally {
-      if (uri) release(uri);
+      if (uri !== undefined) release(uri);
       image.release();
       context.release();
     }
   }
   async function pick(source: "camera" | "photos") {
     if (lockedRef.current || !activeRef.current) return;
-    if (photos.length >= MAX_PHOTOS)
-      throw new Error(
-        `You can attach up to ${MAX_PHOTOS} photos. Remove one first.`,
-      );
+    if (photos.length >= MAX_PHOTOS) {
+      note(`You can attach up to ${MAX_PHOTOS} photos. Remove one first.`);
+      return;
+    }
     lockedRef.current = true;
     setPicking(true);
     const added: PhotoInput[] = [];
     try {
       if (source === "camera") {
         const permission = await ImagePicker.requestCameraPermissionsAsync();
-        if (!permission.granted)
-          throw new Error(
+        if (!permission.granted) {
+          note(
             "Allow camera access to take a photo. You can change this in your device settings.",
           );
+          return;
+        }
         if (!activeRef.current) return;
         setCameraOpen(true);
         return;
@@ -124,30 +156,45 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
       });
       if (result.canceled || !activeRef.current) return;
       for (const asset of result.assets.slice(0, MAX_PHOTOS - photos.length)) {
-        added.push(await normalize(asset));
+        const photo = await normalize(asset);
         if (!activeRef.current) return;
+        if (!photo.ok) {
+          note(photo.error);
+          return;
+        }
+        added.push(photo.value);
       }
       if (
         photos.reduce((sum, photo) => sum + photo.encodedLength, 0) +
           added.reduce((sum, photo) => sum + photo.data.length, 0) >
         encodedLength(MAX_PHOTO_BYTES)
-      )
-        throw new Error(
-          `Keep photos under ${megabytes(MAX_PHOTO_BYTES)} per message.`,
-        );
-      if (activeRef.current && !draft.suspended) await draft.addPhotos(added);
+      ) {
+        note(`Keep photos under ${megabytes(MAX_PHOTO_BYTES)} per message.`);
+        return;
+      }
+      if (activeRef.current && !draft.suspended)
+        edited(await draft.addPhotos(added), ATTACH_FAILED);
     } finally {
       lockedRef.current = false;
       if (mountedRef.current) setPicking(false);
     }
   }
+  // Whether the photo taken was attached; why not is told.
   async function attachCamera(photo: CameraCapturedPicture) {
-    if (!activeRef.current || draft.suspended)
-      throw new Error("Return to the chat to attach your photo.");
+    if (!activeRef.current || draft.suspended) {
+      note(AWAY);
+      return false;
+    }
     const input = await normalize(photo);
-    if (!activeRef.current || draft.suspended)
-      throw new Error("Return to the chat to attach your photo.");
-    await draft.addPhotos([input]);
+    if (!activeRef.current || draft.suspended) {
+      note(AWAY);
+      return false;
+    }
+    if (!input.ok) {
+      note(input.error);
+      return false;
+    }
+    return edited(await draft.addPhotos([input.value]), ATTACH_FAILED);
   }
   return {
     cameraOpen,
@@ -156,8 +203,8 @@ export function usePhotoAttachments(active: boolean, draft: PersistentDraft) {
     photos,
     picking,
     pick,
-    remove: (id: number) => draft.removePhoto(id),
-    read: () => draft.readPhotos(),
-    isActive: () => activeRef.current,
+    remove: async (key: string) => {
+      edited(await draft.removePhoto(key), "Couldn’t remove the photo.");
+    },
   };
 }

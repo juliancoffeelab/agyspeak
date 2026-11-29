@@ -8,29 +8,32 @@ const LOOK_BACK_FRACTION = 1 / 5;
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 const HEADING = /^ {0,3}#{1,6}(\s|$)/;
 
+// A fence's opening line, and the run of backticks or tildes it opens with.
+type Fence = { line: string; marker: string };
+
 type Lines = {
   // Each line's text and where it starts in the text.
   lines: string[];
   starts: number[];
-  // The fence line open at each line's start, or null outside a fence.
-  open: (string | null)[];
+  // The fence open at each line's start, or null outside a fence.
+  open: (Fence | null)[];
 };
 
 function lines(text: string): Lines {
   const lines = text.split("\n");
   const starts: number[] = [];
-  const open: (string | null)[] = [];
+  const open: (Fence | null)[] = [];
   let at = 0;
-  let fence: string | null = null;
+  let fence: Fence | null = null;
   for (const line of lines) {
     starts.push(at);
     open.push(fence);
     at += line.length + 1;
     const marker = FENCE.exec(line)?.[1];
     if (marker === undefined) continue;
-    if (fence === null) fence = line;
+    if (fence === null) fence = { line, marker };
     else {
-      const opener = FENCE.exec(fence)![1];
+      const opener = fence.marker;
       if (
         marker[0] === opener[0] &&
         marker.length >= opener.length &&
@@ -61,11 +64,10 @@ export function cleanBreak(text: string, from: number): number {
     while (before > 0 && blank(all[before])) before--;
     const heading = open[before] === null && HEADING.test(all[before]);
     if (!heading) lineEnd ??= at;
-    if (open[index] !== null || !blank(all[index - 1])) continue;
-    if (!heading) return at;
-    // A heading stays with its block: the cut moves before it.
-    if (before > 0 && starts[before] >= earliest && blank(all[before - 1]))
-      return starts[before];
+    // A heading stays with its block, and a run of headings with the block
+    // they head: the cut is before the run, a break the look-back reaches
+    // further on.
+    if (open[index] === null && blank(all[index - 1]) && !heading) return at;
   }
   return lineEnd ?? text.length;
 }
@@ -135,10 +137,10 @@ export function splitAt(text: string, cuts: number[]): string[] {
     const start = bounds[index];
     let part = text.slice(start, end);
     const opening = fences[index];
-    if (opening !== null) part = `${opening}\n${part}`;
+    if (opening !== null) part = `${opening.line}\n${part}`;
     const closing = index < cuts.length ? fences[index + 1] : null;
     if (closing !== null)
-      part = `${part}${part.endsWith("\n") ? "" : "\n"}${FENCE.exec(closing)![1]}`;
+      part = `${part}${part.endsWith("\n") ? "" : "\n"}${closing.marker}`;
     return part;
   });
 }

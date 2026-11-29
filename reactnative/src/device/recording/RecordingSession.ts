@@ -1,4 +1,7 @@
 import type { AudioArbiter, AudioClaim } from "../audio.ts";
+import { present } from "../../utils/invariant.ts";
+import { capture, captureAsync, discard } from "../../utils/result.ts";
+import { serial } from "../../utils/serial.ts";
 
 export type RecordingClip = {
   uri: string;
@@ -9,9 +12,9 @@ export type RecordingClip = {
 export type RecordingState = {
   phase: "idle" | "preparing" | "recording" | "ready" | "sending";
   clip: RecordingClip | null;
-  durationMillis: number;
+  // Null when unknown, as a picked file's is.
+  durationMillis: number | null;
   levels: number[];
-  error: string | null;
 };
 export type RecordingPort = {
   permission: () => Promise<boolean>;
@@ -28,6 +31,11 @@ export type RecordingPort = {
   remove: (uri: string) => void;
   // Shared by every session, including ones being replaced.
   audio: AudioArbiter;
+  // What the session tells the person: a refusal, a failure with the error
+  // behind it, and the recorder stopping by itself, at its time limit.
+  refused: (reason: string) => void;
+  failed: (message: string, cause: Error) => void;
+  stoppedAtLimit: () => void;
 };
 type Submit = (clip: RecordingClip, signal: AbortSignal) => Promise<boolean>;
 const empty = (): RecordingState => ({
@@ -35,8 +43,13 @@ const empty = (): RecordingState => ({
   clip: null,
   durationMillis: 0,
   levels: [],
-  error: null,
 });
+
+// How long the recording being made is so far.
+const recorded = (state: RecordingState) =>
+  present(state.durationMillis, "A recording starts from empty, at 0.");
+
+const STOP_FAILED = "Couldn’t stop recording.";
 
 // Own native operations and invalidate awaited work when the screen goes away.
 // The session holds the audio claim while preparing or recording. It leaves
@@ -47,9 +60,12 @@ export class RecordingSession {
   private readonly listeners = new Set<() => void>();
   private active = true;
   private generation = 0;
-  private work: Promise<unknown> = Promise.resolve();
+  private readonly work = serial();
   private sending: AbortController | null = null;
   private claim: AudioClaim | null = null;
+  // The recording is being ended, so a recorder found stopped didn't stop
+  // by itself.
+  private ending = false;
   private readonly port: RecordingPort;
   constructor(port: RecordingPort) {
     this.port = port;
@@ -66,26 +82,22 @@ export class RecordingSession {
     this.state = { ...this.state, ...update };
     const capturing =
       this.state.phase === "preparing" || this.state.phase === "recording";
-    if (capturing && !this.claim) this.claim = this.port.audio.claim();
-    else if (!capturing && this.claim) {
+    if (capturing && this.claim === null) this.claim = this.port.audio.claim();
+    else if (!capturing && this.claim !== null) {
       this.port.audio.release(this.claim);
       this.claim = null;
     }
     this.listeners.forEach((listener) => listener());
   }
-  private queue(action: () => Promise<boolean>) {
-    const task = this.work.then(action).catch((cause) => {
-      this.publish({
-        phase: this.state.clip ? "ready" : "idle",
-        error:
-          cause instanceof Error
-            ? cause.message
-            : "Recording failed. Please try again.",
-      });
+  // Runs `action` after the work before it, whatever that threw; what it
+  // throws is told as `failure`.
+  private queue(failure: string, action: () => Promise<boolean>) {
+    return this.work.run(action).then((done) => {
+      if (done.ok) return done.value;
+      this.publish({ phase: this.state.clip !== null ? "ready" : "idle" });
+      this.port.failed(failure, done.error);
       return false;
     });
-    this.work = task;
-    return task;
   }
   private current(ticket: number) {
     return this.active && ticket === this.generation;
@@ -96,7 +108,7 @@ export class RecordingSession {
     if (!active) {
       this.generation++;
       this.sending?.abort();
-      void this.queue(async () => {
+      void this.queue(STOP_FAILED, async () => {
         await this.finishCapture();
         return true;
       });
@@ -105,13 +117,16 @@ export class RecordingSession {
 
   start(seconds: number) {
     const ticket = this.generation;
-    return this.queue(async () => {
+    return this.queue("Couldn’t start recording.", async () => {
       if (!this.current(ticket) || this.state.phase !== "idle") return false;
       this.publish({ ...empty(), phase: "preparing" });
-      if (!(await this.port.permission()))
-        throw new Error(
+      if (!(await this.port.permission())) {
+        this.publish(empty());
+        this.port.refused(
           "Allow microphone access in Android settings to record a voice message.",
         );
+        return false;
+      }
       if (!this.current(ticket)) {
         this.publish(empty());
         return false;
@@ -127,18 +142,18 @@ export class RecordingSession {
         if (!this.current(ticket)) return false;
         this.port.record(seconds);
         started = true;
+        this.ending = false;
         this.publish({ phase: "recording" });
         return true;
       } finally {
         if (!started) {
           // Preparation may finish after navigation or unmount. Never start it.
-          try {
-            await this.port.stop();
-          } catch {
-            /* Native lifetime may already have ended. */
-          }
+          discard(
+            await captureAsync([Error], () => this.port.stop()),
+            "Native lifetime may already have ended.",
+          );
           const uri = this.port.uri();
-          if (uri) this.port.remove(uri);
+          if (uri !== null && uri !== "") this.port.remove(uri);
           this.publish(empty());
         }
       }
@@ -147,39 +162,43 @@ export class RecordingSession {
 
   sample() {
     if (this.state.phase !== "recording") return;
-    try {
+    const sampled = capture([Error], () => {
       const status = this.port.status();
       this.publish({
-        durationMillis: Math.max(
-          this.state.durationMillis,
-          status.durationMillis,
-        ),
+        durationMillis: Math.max(recorded(this.state), status.durationMillis),
         levels:
           status.metering === undefined
             ? this.state.levels
             : [...this.state.levels, Math.pow(10, status.metering / 40)],
       });
-      if (!status.isRecording)
-        void this.queue(async () => {
+      if (!status.isRecording && !this.ending) {
+        this.ending = true;
+        // Stopped while the screen is away, it was the app that stopped it.
+        if (this.active) this.port.stoppedAtLimit();
+        void this.queue(STOP_FAILED, async () => {
           await this.finishCapture();
           return true;
         });
-    } catch {
+      }
+    });
+    if (!sampled.ok) {
       this.setActive(false);
-      this.publish({ error: "Recording was interrupted. Please try again." });
+      this.port.failed("Recording was interrupted.", sampled.error);
     }
   }
 
   private async finishCapture() {
     if (this.state.phase !== "recording") return;
+    this.ending = true;
     const status = this.port.status();
     const durationMillis = Math.max(
-      this.state.durationMillis,
+      recorded(this.state),
       status.durationMillis,
     );
     if (status.isRecording) await this.port.stop();
     const uri = this.port.uri();
-    if (!uri) throw new Error("No recording was saved. Please try again.");
+    if (uri === null || uri === "")
+      throw new Error("No recording was saved. Please try again.");
     this.publish({
       phase: "ready",
       durationMillis,
@@ -189,11 +208,11 @@ export class RecordingSession {
 
   pick(select: () => Promise<RecordingClip | null>) {
     const ticket = this.generation;
-    return this.queue(async () => {
+    return this.queue("Couldn’t attach the audio file.", async () => {
       if (!this.current(ticket) || this.state.phase !== "idle") return false;
-      this.publish({ phase: "preparing", error: null });
+      this.publish({ phase: "preparing" });
       const clip = await select();
-      if (!clip) {
+      if (clip === null) {
         this.publish(empty());
         return false;
       }
@@ -205,7 +224,7 @@ export class RecordingSession {
       this.publish({
         phase: "ready",
         clip,
-        durationMillis: clip.durationMillis ?? 0,
+        durationMillis: clip.durationMillis ?? null,
         levels: clip.levels ?? [],
       });
       return true;
@@ -214,23 +233,22 @@ export class RecordingSession {
 
   send(submit: Submit) {
     const ticket = this.generation;
-    return this.queue(async () => {
+    return this.queue("Couldn’t save the recording.", async () => {
       if (!this.current(ticket)) return false;
       await this.finishCapture();
       const clip = this.state.clip;
-      if (!clip || !this.current(ticket)) return false;
+      if (clip === null || !this.current(ticket)) return false;
       const abort = new AbortController();
       this.sending = abort;
-      this.publish({ phase: "sending", error: null });
+      this.publish({ phase: "sending" });
       try {
         const accepted = await submit(clip, abort.signal);
         if (accepted) {
           this.publish(empty());
-          try {
-            this.port.remove(clip.uri);
-          } catch {
-            /* Accepted turns own their durable audio. */
-          }
+          discard(
+            capture([Error], () => this.port.remove(clip.uri)),
+            "Accepted turns own their durable audio.",
+          );
         } else this.publish({ phase: "ready" });
         return accepted;
       } finally {
@@ -242,10 +260,10 @@ export class RecordingSession {
   discard() {
     this.generation++;
     this.sending?.abort();
-    return this.queue(async () => {
+    return this.queue(STOP_FAILED, async () => {
       await this.finishCapture();
       const uri = this.state.clip?.uri;
-      if (uri) this.port.remove(uri);
+      if (uri !== undefined) this.port.remove(uri);
       this.publish(empty());
       return true;
     });

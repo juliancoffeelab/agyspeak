@@ -14,13 +14,15 @@ import { useModelCatalog } from "../providers/openrouter/hooks";
 import { customModelId, matchModels } from "../providers/openrouter/metadata";
 import { ModelOption } from "./ModelOption";
 import { useColors } from "./theme";
-import { Failure } from "./Failure";
+import { Failure } from "./notice/Failure";
 import { Overlay } from "./Overlay";
 import { Screen } from "./Screen";
+import { captureAsync } from "../utils/result";
 
 // Search, suggestions and selection of an OpenRouter model. The caller owns
-// what the choice means and how it is saved; `onSelect` resolves once it is
-// saved and rejects when it isn't, and the picker stays open to retry.
+// what the choice means and how it is saved; `onSelect` resolves true once
+// it is saved, false when it was refused, which the caller tells, and
+// rejects when it couldn't be saved. Unless saved, the picker stays open.
 export function ModelPicker({
   title,
   selected,
@@ -29,7 +31,7 @@ export function ModelPicker({
 }: {
   title: string;
   selected: string;
-  onSelect: (model: string) => Promise<void>;
+  onSelect: (model: string) => Promise<boolean>;
   onClose: () => void;
 }) {
   const colors = useColors();
@@ -37,7 +39,7 @@ export function ModelPicker({
   const [search, setSearch] = useState("");
   const [saving, setSaving] = useState(false);
   // Why the last choice wasn't saved.
-  const [unsaved, setUnsaved] = useState<{ cause: unknown } | null>(null);
+  const [unsaved, setUnsaved] = useState<{ cause: Error } | null>(null);
   const choices = useMemo(
     () => matchModels(catalog.models, search, selected),
     [catalog.models, search, selected],
@@ -48,10 +50,10 @@ export function ModelPicker({
     setSaving(true);
     setUnsaved(null);
     try {
-      await onSelect(id);
-      onClose();
-    } catch (cause) {
-      setUnsaved({ cause });
+      const chosen = await captureAsync([Error], async () => {
+        if (await onSelect(id)) onClose();
+      });
+      if (!chosen.ok) setUnsaved({ cause: chosen.error });
     } finally {
       setSaving(false);
     }
@@ -132,32 +134,26 @@ export function ModelPicker({
             ) : undefined
           }
           ListEmptyComponent={
-            catalog.error === null ? (
+            catalog.failure === null ? (
               <Text style={[styles.notice, { color: colors.muted }]}>
                 {catalog.loading ? "Loading models…" : "No matching models."}
               </Text>
             ) : undefined
           }
         />
-        {unsaved ? (
+        {unsaved !== null ? (
           <View style={styles.failure}>
             <Failure
               message="Couldn’t save this model."
-              hint={null}
-              error={unsaved.cause}
-              onRetry={null}
-              onDismiss={null}
+              behind={{ kind: "thrown", cause: unsaved.cause }}
             />
           </View>
         ) : (
-          catalog.error !== null && (
+          catalog.failure !== null && (
             <View style={styles.failure}>
               <Failure
-                message={catalog.error}
-                hint={null}
-                error={catalog.failure}
-                onRetry={null}
-                onDismiss={null}
+                message={catalog.failure.message}
+                behind={{ kind: "thrown", cause: catalog.failure.cause }}
               />
             </View>
           )

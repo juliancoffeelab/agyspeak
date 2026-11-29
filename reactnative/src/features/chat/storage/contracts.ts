@@ -13,25 +13,31 @@ export type AudioMetadata = {
   levels?: number[];
 };
 export type AudioInput = AudioMetadata & { data: string };
-// A photo to show whole: one of the draft, by id, or of a message, by its
-// media key.
-export type PhotoReference =
-  | { draft: true; id: number }
-  | { draft: false; key: string; width: number; height: number };
+// A photo to show whole, of a draft or a message, by its media key.
+export type PhotoReference = { key: string; width: number; height: number };
 export type PhotoInput = {
   data: string;
   thumbnail: string;
   width: number;
   height: number;
 };
+// A photo a draft holds, saved in `media` when attached: what a message
+// sending it names, and the thumbnail it is shown by.
 export type PhotoAttachment = Omit<PhotoInput, "data"> & {
-  id: number;
+  key: string;
   encodedLength: number;
 };
 // What a chat's unsent draft holds; null when it holds nothing.
-export type DraftSummary = { text: string; photos: number } | null;
-export function summarizeDraft(text: string, photos: number): DraftSummary {
-  return text.trim() !== "" || photos > 0 ? { text, photos } : null;
+export type DraftSummary = {
+  text: string;
+  photos: number;
+  recording: boolean;
+} | null;
+export function summarizeDraft(draft: NonNullable<DraftSummary>): DraftSummary {
+  const { text, photos, recording } = draft;
+  return text.trim() !== "" || photos > 0 || recording
+    ? { text, photos, recording }
+    : null;
 }
 // A chat as History lists it. `title` is null until its first message saves
 // it: that chat is the new chat.

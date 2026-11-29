@@ -27,20 +27,21 @@ export function KeyScanner({
           closeLabel="Close key scanner"
           onClose={onClose}
         />
-        {permission?.granted ? (
+        {permission?.granted === true ? (
           <CameraView
             style={styles.screen}
             facing="back"
             barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
             onBarcodeScanned={({ data }) => {
               if (scannedRef.current) return;
-              try {
-                const key = parseKeyInput(data);
-                scannedRef.current = true;
-                onRead(key);
-              } catch {
+              const key = parseKeyInput(data);
+              if (!key.ok) {
+                // Either refusal: the scanner keeps reading.
                 setError("This QR does not contain an OpenRouter key.");
+                return;
               }
+              scannedRef.current = true;
+              onRead(key.value);
             }}
           />
         ) : (
@@ -60,7 +61,7 @@ export function KeyScanner({
           </View>
         )}
         <Text
-          accessibilityRole={error ? "alert" : "text"}
+          accessibilityRole={error !== null ? "alert" : "text"}
           style={[styles.hint, { color: colors.muted }]}
         >
           {error ?? "Point the camera at the key QR. It stays on this device."}

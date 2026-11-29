@@ -8,7 +8,7 @@ function supportIssue(
   input: "audio" | "image",
 ): string | null {
   const model = models?.find((item) => item.id === modelId);
-  if (!model)
+  if (model === undefined)
     return `Couldn’t verify ${input === "audio" ? "audio" : "photo"} support for ${modelId}. Refresh the model list from the model picker.`;
   return model[input]
     ? null
@@ -32,15 +32,17 @@ export type InputIssues = { audio: string | null; image: string | null };
 // they are sent, after whoever built them applied the summary and the media
 // budget.
 export function requestIssue(
-  messages: readonly { audio?: unknown; photos?: readonly unknown[] }[],
+  messages: readonly { media: readonly { kind: "audio" | "photo" }[] }[],
   issues: InputIssues,
 ): { reason: string; message: number; input: "audio" | "image" } | null {
-  const audio = messages.findIndex((message) => message.audio !== undefined);
+  const carries = (kind: "audio" | "photo") =>
+    messages.findIndex((message) =>
+      message.media.some((media) => media.kind === kind),
+    );
+  const audio = carries("audio");
   if (audio !== -1 && issues.audio !== null)
     return { reason: issues.audio, message: audio, input: "audio" };
-  const image = messages.findIndex(
-    (message) => (message.photos?.length ?? 0) > 0,
-  );
+  const image = carries("photo");
   if (image !== -1 && issues.image !== null)
     return { reason: issues.image, message: image, input: "image" };
   return null;
