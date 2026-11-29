@@ -15,10 +15,8 @@ import {
 // These drafts hold text only.
 const noPhotos = { initial: [], add: async () => [], remove: async () => [] };
 const noRecording = { initial: null, remove: async () => {} };
-const unsent = {
-  send: async () => assert.fail("nothing is sent"),
-  sendRecording: async () => assert.fail("nothing is sent"),
-};
+// Nothing is sent from them.
+const noneHeld = () => null;
 
 test("typing saves once it pauses; explicit flush persists the latest text without trimming", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -33,7 +31,7 @@ test("typing saves once it pauses; explicit flush persists the latest text witho
     () => assert.fail("write failed"),
     noPhotos,
     noRecording,
-    unsent,
+    noneHeld,
   );
   try {
     // Each edit restarts the wait: one write, 400 ms after the last.
@@ -58,10 +56,9 @@ test("typing saves once it pauses; explicit flush persists the latest text witho
   }
 });
 
-test("a send saves the message as the draft first, and the draft takes no edit until it is answered", async () => {
+test("while its chat holds a message the draft takes no edit, and shows what the write left", async () => {
   const writes = [];
-  const sent = [];
-  let finish;
+  let held = null;
   const draft = new PersistentDraft(
     1,
     "chat",
@@ -72,30 +69,28 @@ test("a send saves the message as the draft first, and the draft takes no edit u
     () => {},
     noPhotos,
     noRecording,
-    {
-      send: (message) => {
-        sent.push(message);
-        return new Promise((resolve) => (finish = resolve));
-      },
-      sendRecording: unsent.sendRecording,
-    },
+    () => held,
   );
   try {
     draft.edit("original edited");
-    const sending = draft.send();
+    await draft.flush();
+    held = "text";
+    draft.changed();
     assert.equal(draft.sending, true);
-    assert.equal(await draft.send(), "refused");
-    await tick();
-    assert.deepEqual(writes, ["original edited"]);
-    assert.deepEqual(sent, [{ text: "original edited", photos: [] }]);
+    assert.equal(draft.editable, false);
+    assert.equal(draft.summary, null, "the message isn't the draft's");
     draft.edit("typed meanwhile");
     assert.equal(draft.value.text, "original edited");
     assert.equal(draft.unsaved, false);
-    finish({ kind: "refused" });
-    assert.equal(await sending, "refused");
-    // Refused, it never left the draft, saved as shown.
+    assert.deepEqual(await draft.addPhotos([]), {
+      ok: false,
+      error: { kind: "sending" },
+    });
+    draft.show({ text: "left", photos: [], recording: null });
+    held = null;
+    draft.changed();
     assert.equal(draft.sending, false);
-    assert.equal(draft.value.text, "original edited");
+    assert.equal(draft.value.text, "left");
     assert.deepEqual(writes, ["original edited"]);
   } finally {
     draft.close();
@@ -116,7 +111,7 @@ test("failed writes retain a dirty draft for retry; closed sessions cannot write
     () => {},
     noPhotos,
     noRecording,
-    unsent,
+    noneHeld,
   );
   draft.edit("kept");
   const failed = await draft.flush();
@@ -142,7 +137,7 @@ test("drafts stay isolated per chat, and a draft alone does not make the new cha
   });
   try {
     const snapshot = controller.state.getState();
-    snapshot.draft.edit("New chat draft");
+    snapshot.open.draft.edit("New chat draft");
     assert.equal(controller.state.getState(), snapshot);
     await controller.flushDraft();
     assert.deepEqual(
@@ -150,16 +145,16 @@ test("drafts stay isolated per chat, and a draft alone does not make the new cha
       ["existing"],
     );
     assert.equal(await controller.select("existing"), true);
-    assert.equal(controller.state.getState().draft.value.text, "");
-    controller.state.getState().draft.edit("Existing draft");
+    assert.equal(controller.state.getState().open.draft.value.text, "");
+    controller.state.getState().open.draft.edit("Existing draft");
     await controller.select(null);
     assert.equal(
-      controller.state.getState().draft.value.text,
+      controller.state.getState().open.draft.value.text,
       "New chat draft",
     );
     await controller.select("existing");
     assert.equal(
-      controller.state.getState().draft.value.text,
+      controller.state.getState().open.draft.value.text,
       "Existing draft",
     );
     await controller.remove("existing");
@@ -167,7 +162,7 @@ test("drafts stay isolated per chat, and a draft alone does not make the new cha
     await store.saveDraft("existing", "late");
     assert.equal(await store.readDraft("existing"), "");
     assert.equal(
-      controller.state.getState().draft.value.text,
+      controller.state.getState().open.draft.value.text,
       "New chat draft",
     );
   } finally {
@@ -201,12 +196,12 @@ for (const kind of ["text", "audio"])
         reply: replies().reply,
       });
       try {
-        const draft = controller.state.getState().draft;
+        const draft = controller.state.getState().open.draft;
         draft.edit("typed");
         await draft.flush();
         const sending =
           kind === "text"
-            ? controller.send()
+            ? controller.state.getState().open.send()
             : sendAudio(controller, { data: "UklGRg==", format: "wav" });
         let result = null;
         sending.then((value) => (result = value));
@@ -219,18 +214,21 @@ for (const kind of ["text", "audio"])
         release();
         for (let turn = 0; turn < 5; turn++) await tick();
         const phase = () =>
-          controller.state.getState().open.getState().chat.phase.kind;
+          controller.state.getState().open.view.getState().chat.phase.kind;
         if (outcome === "rollback") {
           assert.equal(phase(), "unsaved");
           assert.equal(result, null, "the send waits for its message");
           assert.deepEqual(await savedChats(store), []);
           assert.equal(await store.readDraft("chat"), "typed");
-          assert.equal(controller.command({ kind: "save-again" }), null);
+          assert.equal(
+            controller.state.getState().open.command({ kind: "save-again" }),
+            null,
+          );
         }
         assert.equal(await sending, "saved");
         assert.equal(draft.sending, false);
         assert.equal(
-          controller.state.getState().draft,
+          controller.state.getState().open.draft,
           draft,
           "the first send does not remount the composer",
         );
@@ -257,7 +255,7 @@ test("audio Send keeps a text draft instead of consuming it", async () => {
     reply: replies().reply,
   });
   try {
-    const draft = controller.state.getState().draft;
+    const draft = controller.state.getState().open.draft;
     draft.edit("text for later");
     await draft.flush();
     await sendAudio(controller, { data: "UklGRg==", format: "wav" });
@@ -282,12 +280,12 @@ test("failed navigation keeps the current composer and its persisted text", asyn
     reply: replies().reply,
   });
   try {
-    const draft = controller.state.getState().draft;
+    const draft = controller.state.getState().open.draft;
     draft.edit("still here");
     failRead();
     assert.equal(await controller.select(null), false);
     assert.ok(controller.state.getState().openFailure.error instanceof Error);
-    assert.equal(controller.state.getState().draft, draft);
+    assert.equal(controller.state.getState().open.draft, draft);
     assert.equal(draft.suspended, false);
     assert.equal(await store.readDraft(draft.chatId), "still here");
   } finally {
@@ -309,7 +307,7 @@ test("a draft whose save fails is kept across navigation and reused on return", 
   });
   const save = store.saveDraft.bind(store);
   try {
-    const draft = controller.state.getState().draft;
+    const draft = controller.state.getState().open.draft;
     draft.edit("unsaved scratch");
     store.saveDraft = async () => {
       throw new Error("disk");
@@ -319,13 +317,13 @@ test("a draft whose save fails is kept across navigation and reused on return", 
     assert.equal(told.at(-1)?.kind, "failure");
     assert.match(told.at(-1)?.message, /typing in that chat/);
     assert.equal(told.at(-1)?.cause.message, "disk");
-    assert.equal(state.open.getState().id, "existing");
+    assert.equal(state.open.view.getState().id, "existing");
     store.saveDraft = save;
     assert.equal(await controller.select(null), true);
     state = controller.state.getState();
-    assert.equal(state.draft, draft, "returning reuses the kept draft");
-    assert.equal(state.draft.value.text, "unsaved scratch");
-    state.draft.edit("unsaved scratch, edited");
+    assert.equal(state.open.draft, draft, "returning reuses the kept draft");
+    assert.equal(state.open.draft.value.text, "unsaved scratch");
+    state.open.draft.edit("unsaved scratch, edited");
     await controller.flushDraft();
     assert.equal(
       await store.readDraft(draft.chatId),

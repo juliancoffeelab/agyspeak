@@ -79,7 +79,7 @@ export function useDraftPreview(
   id: string,
   stored: DraftSummary,
 ): DraftSummary {
-  const draft = useChatState((state) => state.draft);
+  const draft = useChatState((state) => state.open.draft);
   return useSyncExternalStore(draft.subscribe, () =>
     draft.chatId === id ? draft.summary : stored,
   );
@@ -88,7 +88,7 @@ export function useDraftPreview(
 // Whether chat `id` holds an unsent draft, for what is shown while the draft
 // is typed: it changes only when the draft starts or stops being one.
 export function useDrafted(id: string, stored: DraftSummary): boolean {
-  const draft = useChatState((state) => state.draft);
+  const draft = useChatState((state) => state.open.draft);
   return useSyncExternalStore(draft.subscribe, () =>
     draft.chatId === id ? draft.summary !== null : stored !== null,
   );
@@ -97,7 +97,7 @@ export function useDrafted(id: string, stored: DraftSummary): boolean {
 // What the open chat shows, as its runtime publishes it.
 export function useOpenChat<T>(selector: (view: ChatView) => T): T {
   return useStore(
-    useChatState((state) => state.open),
+    useChatState((state) => state.open.view),
     selector,
   );
 }
@@ -107,7 +107,7 @@ export function useOpenChatView<T>(
   selector: (view: ChatView) => T,
   closed: T,
 ): T {
-  const open = useOpenChatState((state) => state.open, null);
+  const open = useOpenChatState((state) => state.open.view, null);
   return useSyncExternalStore(open?.subscribe ?? closedSubscribe, () =>
     open !== null ? selector(open.getState()) : closed,
   );

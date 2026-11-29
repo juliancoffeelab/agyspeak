@@ -253,7 +253,7 @@ export const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 // The open chat's machine state.
 export const openChat = (workspace) =>
-  workspace.state.getState().open.getState().chat;
+  workspace.state.getState().open.view.getState().chat;
 
 // Chat `chatId`'s draft photos as saved, as its draft lists them.
 export const savedPhotos = (sqlite, chatId) =>
@@ -269,12 +269,26 @@ export const savedPhotos = (sqlite, chatId) =>
 
 // Sends `text`, typed into the open draft, with the photos it holds.
 export function say(workspace, text) {
-  workspace.state.getState().draft.edit(text);
-  return workspace.send();
+  workspace.state.getState().open.draft.edit(text);
+  return workspace.state.getState().open.send();
+}
+
+// A clip of `audio` as the composer hands it over; `settled` records
+// whether it was saved as the draft's recording.
+export function clipOf(audio) {
+  const clip = {
+    format: audio.format,
+    durationMillis: audio.durationMillis,
+    levels: audio.levels,
+    read: async () => audio.data,
+    saved: null,
+    settled: (saved) => {
+      clip.saved = saved;
+    },
+  };
+  return clip;
 }
 
 // Sends a recording as the composer does: saved as the draft's, then sent.
-export const sendAudio = async (workspace, audio) =>
-  (await workspace.stageRecording(audio))
-    ? workspace.sendRecording()
-    : "refused";
+export const sendAudio = (workspace, audio) =>
+  workspace.state.getState().open.sendRecording(clipOf(audio));

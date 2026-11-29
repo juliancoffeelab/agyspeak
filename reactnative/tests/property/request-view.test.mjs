@@ -234,7 +234,7 @@ async function settled(controller, phase) {
 // Sends one turn as the composer does: photos through the draft.
 async function sendTurn(controller, turn) {
   if (turn.kind === "audio") return sendAudio(controller, turn.audio);
-  const draft = controller.state.getState().draft;
+  const draft = controller.state.getState().open.draft;
   if (turn.photos.length) await draft.addPhotos(turn.photos);
   return say(controller, turn.text);
 }
@@ -308,13 +308,19 @@ async function check(scenario) {
       assert.equal(taken, "saved", JSON.stringify(told.at(-1)));
       if (reply.failed) {
         await settled(controller, "failed");
-        assert.equal(controller.command({ kind: "discard" }), null);
+        assert.equal(
+          controller.state.getState().open.command({ kind: "discard" }),
+          null,
+        );
       }
       await settled(controller, "ready");
     }
     assert.equal(script.length, 0);
     if (scenario.kind === "compacted") {
-      assert.equal(controller.command({ kind: "compact" }), null);
+      assert.equal(
+        controller.state.getState().open.command({ kind: "compact" }),
+        null,
+      );
       await settled(controller, "ready");
       assert.equal(openChat(controller).log.at(-1).kind, "compaction");
     }

@@ -81,7 +81,10 @@ test("a message is saved before its request; a failed reply is last, and a retry
     assert.equal(failed.providerMessage, null);
     assert.equal(openChat(workspace).phase.fault.cause.message, "Offline");
     assert.equal(requests.length, 1, "there is no automatic retry");
-    assert.equal(workspace.command({ kind: "retry" }), null);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "retry" }),
+      null,
+    );
     await tick();
     assert.deepEqual(shape(await saved(store)), [
       ["user", "Hello"],
@@ -96,7 +99,10 @@ test("a message is saved before its request; a failed reply is last, and a retry
     ]);
     assert.equal(log[1].model, "actual/model");
     // A finished reply is asked again in its place, too.
-    assert.equal(workspace.command({ kind: "retry" }), null);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "retry" }),
+      null,
+    );
     await tick();
     requests[2].answer("Hi again!");
     await tick();
@@ -121,7 +127,10 @@ test("a reply that throws something that isn't an Error fails as a bug, to retry
     assert.equal(phase.kind, "failed");
     assert.equal(phase.fault.cause.message, "Only an Error is thrown.");
     assert.equal(phase.fault.cause.cause, "not an error");
-    assert.equal(workspace.command({ kind: "retry" }), null);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "retry" }),
+      null,
+    );
     await tick();
     requests[1].answer("Hi!");
     await tick();
@@ -140,10 +149,16 @@ test("Stop reaches only the open chat; a stopped reply keeps what it wrote and l
     requests[0].onText("Part");
     assert.equal(await workspace.select(null), true);
     assert.deepEqual(workspace.state.getState().running, ["chat"]);
-    assert.equal(workspace.command({ kind: "stop" }), NOTHING_RUNNING);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "stop" }),
+      NOTHING_RUNNING,
+    );
     assert.equal(requests[0].signal.aborted, false);
     await workspace.select("chat");
-    assert.equal(workspace.command({ kind: "stop" }), null);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "stop" }),
+      null,
+    );
     assert.equal(requests[0].signal.aborted, true);
     requests[0].onText("Part and late");
     requests[0].answer("Too late");
@@ -164,7 +179,7 @@ test("Stop reaches only the open chat; a stopped reply keeps what it wrote and l
 test("a delete whose store throws something that isn't an Error fails as a bug, and leaves the workspace free and the draft editable", async () => {
   const { store, sqlite, told, workspace } = await setup();
   try {
-    const draft = workspace.state.getState().draft;
+    const draft = workspace.state.getState().open.draft;
     store.remove = async () => {
       throw "not an error";
     };
@@ -194,7 +209,7 @@ test("deleting a chat that is writing stops it, and nothing it was doing writes 
       sqlite.prepare("SELECT COUNT(*) AS count FROM entries").get().count,
       0,
     );
-    assert.notEqual(workspace.state.getState().open.getState().id, "chat");
+    assert.notEqual(workspace.state.getState().open.view.getState().id, "chat");
   } finally {
     await workspace.dispose();
     sqlite.close();
@@ -222,7 +237,10 @@ test("without a key nothing is saved or sent; a failed save sends nothing until 
     assert.equal(requests.length, 0);
     assert.equal((await readLatest(store)).chats.length, 0);
     sqlite.exec("DROP TRIGGER fail_write");
-    assert.equal(workspace.command({ kind: "save-again" }), null);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "save-again" }),
+      null,
+    );
     assert.equal(await sending, "saved");
     await tick();
     assert.deepEqual(shape(await saved(store)), [
@@ -260,7 +278,10 @@ test("a reply whose save fails is kept and closes only its chat; saving it again
     sqlite.exec("DROP TRIGGER fail_reply");
     await workspace.select("chat");
     assert.equal(openChat(workspace).log.at(-1).text, "Kept reply");
-    assert.equal(workspace.command({ kind: "save-again" }), null);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "save-again" }),
+      null,
+    );
     await tick();
     assert.deepEqual(shape(await saved(store)), [
       ["user", "Hello"],
@@ -283,11 +304,11 @@ test("a send while one is sent is refused; a reply in another chat is saved whil
     assert.deepEqual(results, ["saved", "refused"]);
     await tick();
     await workspace.select(null);
-    const fresh = workspace.state.getState().open.getState().id;
+    const fresh = workspace.state.getState().open.view.getState().id;
     assert.notEqual(fresh, "chat");
     requests[0].answer("Done");
     await tick();
-    assert.equal(workspace.state.getState().open.getState().id, fresh);
+    assert.equal(workspace.state.getState().open.view.getState().id, fresh);
     assert.deepEqual(openChat(workspace).log, []);
     assert.deepEqual(shape(await saved(store)), [
       ["user", "First"],
@@ -355,7 +376,7 @@ test("a recording and its levels are sent and survive a failure and its retry", 
     ]);
     requests[0].fail(new Error("Offline"));
     await tick();
-    workspace.command({ kind: "retry" });
+    workspace.state.getState().open.command({ kind: "retry" });
     await tick();
     assert.deepEqual(requests[1].messages, requests[0].messages);
     requests[1].answer("Hej!");
@@ -394,7 +415,7 @@ test("a file too long for the model, its length unknown, is refused before it is
     assert.deepEqual(told, [
       { kind: "notice", title: "Couldn’t send", reason: RECORDING_TOO_LONG },
     ]);
-    assert.equal(workspace.state.getState().draft.getRecording(), null);
+    assert.equal(workspace.state.getState().open.draft.getRecording(), null);
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n, 0);
     assert.equal(requests.length, 0);
   } finally {
@@ -408,7 +429,7 @@ test("a chunk changes only the reply's streamed text: the chat's snapshot and st
   try {
     await say(workspace, "Stream");
     await tick();
-    const view = workspace.state.getState().open;
+    const view = workspace.state.getState().open.view;
     const before = view.getState();
     requests[0].onText("First");
     requests[0].onText("First second");
@@ -420,7 +441,7 @@ test("a chunk changes only the reply's streamed text: the chat's snapshot and st
       ["user", "Stream"],
       ["reply", "failed", ""],
     ]);
-    workspace.command({ kind: "stop" });
+    workspace.state.getState().open.command({ kind: "stop" });
     await tick();
     assert.deepEqual(shape(await saved(store)).at(-1), [
       "reply",
@@ -478,10 +499,10 @@ test("a reply's time is what its request took, on the runtime's monotonic clock"
     await tick();
     now = 3400;
     clock = 1650;
-    workspace.command({ kind: "stop" });
+    workspace.state.getState().open.command({ kind: "stop" });
     await tick();
     assert.equal((await saved(store)).at(-1).elapsedMillis, 400);
-    workspace.command({ kind: "retry" });
+    workspace.state.getState().open.command({ kind: "retry" });
     await tick();
     clock = 2300;
     requests[2].fail(new Error("offline"));
@@ -501,25 +522,31 @@ test("a chat keeps its model while it replies; a switch after it keeps the draft
     defaultModel: () => defaultModel,
   });
   try {
-    await workspace.chooseModel("alpha");
+    await workspace.state.getState().open.chooseModel("alpha");
     assert.equal(await say(workspace, "hello"), "saved");
     await tick();
-    const draft = workspace.state.getState().draft;
+    const draft = workspace.state.getState().open.draft;
     draft.edit("next message");
     await draft.flush();
-    assert.equal(await workspace.chooseModel("beta"), false);
+    assert.equal(
+      await workspace.state.getState().open.chooseModel("beta"),
+      false,
+    );
     assert.deepEqual(told.at(-1), { kind: "note", text: MODEL_IN_USE });
     assert.equal(openChat(workspace).model.id, "alpha");
     requests[0].answer("done", "routed/model");
     await tick();
-    await workspace.chooseModel("beta");
-    assert.equal(workspace.state.getState().draft, draft);
+    await workspace.state.getState().open.chooseModel("beta");
+    assert.equal(workspace.state.getState().open.draft, draft);
     assert.equal(draft.value.text, "next message");
     assert.equal(openChat(workspace).model.id, "beta");
     assert.equal(openChat(workspace).log.at(-1).model, "routed/model");
     sqlite.exec(`CREATE TRIGGER fail_model BEFORE UPDATE OF selected_model ON chats
       BEGIN SELECT RAISE(ABORT, 'disk'); END;`);
-    await assert.rejects(workspace.chooseModel("failed"), /disk/);
+    await assert.rejects(
+      workspace.state.getState().open.chooseModel("failed"),
+      /disk/,
+    );
     sqlite.exec("DROP TRIGGER fail_model");
     assert.equal(openChat(workspace).model.id, "beta");
     assert.equal(workspace.state.getState().busy, false);
@@ -545,7 +572,7 @@ test("a failed open keeps the open chat and its draft; deleting the open chat op
   try {
     await say(workspace, "A");
     await tick();
-    const draft = workspace.state.getState().draft;
+    const draft = workspace.state.getState().open.draft;
     draft.edit("private A draft");
     await draft.flush();
     failRead();
@@ -553,15 +580,15 @@ test("a failed open keeps the open chat and its draft; deleting the open chat op
     assert.equal(workspace.state.getState().openFailure.id, "b");
     requests[0].answer("reply A");
     await tick();
-    assert.equal(workspace.state.getState().open.getState().id, "chat");
-    assert.equal(workspace.state.getState().draft, draft);
+    assert.equal(workspace.state.getState().open.view.getState().id, "chat");
+    assert.equal(workspace.state.getState().open.draft, draft);
     assert.equal(draft.value.text, "private A draft");
     assert.equal(openChat(workspace).log.at(-1).text, "reply A");
     assert.equal(await workspace.select("b"), true);
-    assert.equal(workspace.state.getState().draft.value.text, "");
+    assert.equal(workspace.state.getState().open.draft.value.text, "");
     assert.equal(await store.readDraft("chat"), "private A draft");
     assert.equal(await workspace.remove("b"), true);
-    const opened = workspace.state.getState().open.getState();
+    const opened = workspace.state.getState().open.view.getState();
     assert.ok(!["b", "chat"].includes(opened.id), "a new chat");
     assert.deepEqual(opened.chat.log, []);
   } finally {
@@ -584,11 +611,11 @@ test("a message whose write fails stays the draft until a write takes it, and th
     throw new Error("disk full");
   };
   try {
-    const draft = workspace.state.getState().draft;
+    const draft = workspace.state.getState().open.draft;
     await draft.addPhotos([MOCK_PHOTO]);
     draft.edit("Keep me");
     let result = null;
-    const sending = workspace.send();
+    const sending = workspace.state.getState().open.send();
     sending.then((value) => (result = value));
     for (let turn = 0; turn < 5; turn++) await tick();
     assert.equal(openChat(workspace).phase.kind, "unsaved");
@@ -601,7 +628,10 @@ test("a message whose write fails stays the draft until a write takes it, and th
     assert.equal(count(sqlite, "draft_photos"), 1);
     assert.equal(result, null, "the send isn't done before its message is");
     store.writeLog = write;
-    assert.equal(workspace.command({ kind: "save-again" }), null);
+    assert.equal(
+      workspace.state.getState().open.command({ kind: "save-again" }),
+      null,
+    );
     assert.equal(await sending, "saved");
     const [message] = await saved(store);
     assert.equal(message.text, "Keep me");
@@ -630,11 +660,11 @@ test("the write of a message takes it from the draft in the same transaction", a
     return list;
   };
   try {
-    const draft = workspace.state.getState().draft;
+    const draft = workspace.state.getState().open.draft;
     await draft.addPhotos([MOCK_PHOTO]);
     draft.edit("Hello");
     await draft.flush();
-    assert.equal(await workspace.send(), "saved");
+    assert.equal(await workspace.state.getState().open.send(), "saved");
     // The message, and its reply saved as one the app closed on.
     assert.deepEqual(after[0], { entries: 2, text: "", photos: 0 });
   } finally {

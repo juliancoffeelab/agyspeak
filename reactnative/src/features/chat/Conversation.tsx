@@ -242,6 +242,8 @@ export function Conversation({
   const stream = useOpenChat((view) => view.stream);
   const thumbnails = useOpenChat((view) => view.thumbnails);
   const busy = useChatState((state) => state.busy);
+  // The chat shown, which its commands go to.
+  const session = useChatState((state) => state.open);
   const { chat: commands, speech } = useChatScope();
   // A reply isn't asked for again in the middle of a recording.
   const recording = useSyncExternalStore(
@@ -261,9 +263,9 @@ export function Conversation({
         }),
         () => run("compact"),
       ),
-    // `run` reads only `commands`.
+    // `run` reads only `session`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [chatId, chat, commands],
+    [chatId, chat, commands, session],
   );
   // How full the chat is, told on its latest reply: at most this many
   // tokens of its limit.
@@ -278,7 +280,7 @@ export function Conversation({
   // What the menu of the latest reply offers, and why each can't be done
   // now: told when it is pressed.
   function run(kind: keyof typeof TITLES) {
-    const refused = commands.command({ kind });
+    const refused = session.command({ kind });
     if (refused !== null) notify({ title: TITLES[kind], reason: refused });
   }
   function action(
