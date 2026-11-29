@@ -85,6 +85,10 @@ including runtime, maintenance, brittleness, and duplication. Prefer existing
 checks or disposable probes when those sufficiently verify the change. Missing
 tests alone do not justify adding them.
 
+### Default branch
+After fetching, fast-forward the local default branch to its remote without
+asking. If it can't fast-forward, say so and leave it.
+
 ### Git conflicts
 **Cornerstone rule: never resolve merge or rebase conflicts autonomously.**
 Resolve conflicts only in response to an explicit user request for conflict
