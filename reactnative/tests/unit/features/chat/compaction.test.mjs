@@ -22,6 +22,7 @@ import {
   testExports as compactionTests,
 } from "../../../../src/features/chat/runtime/compaction.ts";
 import { testExports as logTests } from "../../../../src/features/chat/runtime/log.ts";
+import { refusal } from "../../../../src/features/chat/runtime/machine.ts";
 import { MAX_PHOTO_BYTES } from "../../../../src/providers/openrouter/transport.ts";
 import { RecordingSession } from "../../../../src/device/recording/RecordingSession.ts";
 import { createAudioArbiter } from "../../../../src/device/audio.ts";
@@ -263,19 +264,23 @@ for (const ending of ["stopped", "unsaved"])
     }
   });
 
-test("a message sent while the chat compacts waits for it and is sent after it", async () => {
-  const { store, sqlite, controller, open, answer } = await setup();
+// Send isn't taken while the chat compacts: the message stays in its draft,
+// and goes once the compaction is made.
+test("a message isn't sent while the chat compacts, and stays in its draft", async () => {
+  const { store, sqlite, controller, open, answer, told } = await setup();
   try {
     assert.equal(await say(controller, "hello"), "saved");
     await answer("ok");
     assert.equal(controller.command({ kind: "compact" }), null);
     await tick();
-    const next = say(controller, "next");
-    await tick();
-    assert.equal(openChat(controller).phase.kind, "making-room");
+    const compacting = openChat(controller);
+    assert.equal(await say(controller, "next"), "refused");
+    assert.equal(told.at(-1)?.reason, refusal(compacting, "begin-send"));
+    assert.equal(openChat(controller).phase.kind, "compacting");
     assert.equal(open().length, 1, "no request of its own");
     assert.ok(isSummary(await answer("the record")));
-    assert.equal(await next, "saved");
+    assert.equal(controller.state.getState().draft.value.text, "next");
+    assert.equal(await controller.send(), "saved");
     const reply = await answer("ok");
     assert.equal(isSummary(reply), false);
     assert.equal(reply.messages.at(-1).text, "next");

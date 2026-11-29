@@ -290,7 +290,19 @@ export class ChatWorkspace {
               levels: null,
             },
           };
-    return step(chat, command, this.options.now()).refused;
+    const now = this.options.now();
+    // Send pressed, unless it was.
+    let pressed = chat;
+    if (chat.phase.kind !== "sending") {
+      const press = step(
+        chat,
+        { kind: "begin-send", message: message.kind },
+        now,
+      );
+      if (press.refused !== null) return press.refused;
+      pressed = press.chat;
+    }
+    return step(pressed, command, now).refused;
   }
 
   // Tells why a message wasn't sent: it stays in the draft.
@@ -305,7 +317,12 @@ export class ChatWorkspace {
 
   // Runs a command that makes requests in the open chat; its refusal, or
   // null when it was taken.
-  command(command: Exclude<Input, { kind: "send" | "send-recording" }>) {
+  command(
+    command: Exclude<
+      Input,
+      { kind: "send" | "send-recording" | "begin-send" | "unsent" }
+    >,
+  ) {
     if (
       command.kind !== "stop" &&
       command.kind !== "discard" &&
@@ -341,11 +358,14 @@ export class ChatWorkspace {
     runtime.addThumbnails(
       Object.fromEntries(photos.map((photo) => [photo.key, photo.thumbnail])),
     );
-    const refused = runtime.dispatch({
-      kind: "send",
-      text: text.trim(),
-      photos: photos.map(messagePhoto),
-    });
+    const refused =
+      runtime.dispatch({ kind: "begin-send", message: "text" }) ??
+      runtime.dispatch({
+        kind: "send",
+        text: text.trim(),
+        photos: photos.map(messagePhoto),
+      });
+    if (refused !== null) runtime.dispatch({ kind: "unsent" });
     return refused !== null
       ? this.reject(refused)
       : this.answered(runtime.view.getState().id);
@@ -402,7 +422,10 @@ export class ChatWorkspace {
     if (this.disposed) return REFUSED;
     if (this.options.apiKey() === null) return this.reject(NOT_CONNECTED);
     const runtime = this.openRuntime;
-    const refused = runtime.dispatch({ kind: "send-recording", audio });
+    const refused =
+      runtime.dispatch({ kind: "begin-send", message: "recording" }) ??
+      runtime.dispatch({ kind: "send-recording", audio });
+    if (refused !== null) runtime.dispatch({ kind: "unsent" });
     return refused !== null
       ? this.reject(refused)
       : this.answered(runtime.view.getState().id);

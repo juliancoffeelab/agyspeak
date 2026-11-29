@@ -8,12 +8,15 @@ import {
   textTokens,
 } from "../../../../src/features/chat/runtime/compaction.ts";
 import {
+  draftHeld,
   ENDINGS,
+  openChat,
   refusal,
+  testExports,
 } from "../../../../src/features/chat/runtime/machine.ts";
 import { entry as savedEntry } from "../../../../src/migrations/history/v16.ts";
 import {
-  coming,
+  MOCK_MODELS,
   MOCK_SMALL_WINDOW,
   reached,
   World,
@@ -117,10 +120,9 @@ test("a pass before a send keeps the latest exchange only with room for the mess
   world.drain();
 });
 
-// A message sent while the chat compacts after a reply waits for that
-// compaction; stopped once it is made but another is needed, the message
-// is given back and the pass made is kept.
-test("a message stopped after a pass made room for it is given back, the pass kept", () => {
+// Send isn't pressed while the chat compacts after a reply: the compaction
+// goes on as it was, and the message waits in its draft.
+test("a message isn't sent while the chat compacts", () => {
   const world = new World(MOCK_SMALL_WINDOW, 1, []);
   const settle = () => {
     while (world.write !== null) world.act({ t: "save", ok: true });
@@ -141,25 +143,46 @@ test("a message stopped after a pass made room for it is given back, the pass ke
   answer(0.5);
   world.act({ t: "send", tokens: 200, seed: 2, photos: [] });
   answer(0.6);
-  assert.equal(world.chat.phase.kind, "compacting");
-  const log = world.chat.log;
-  world.act({ t: "send", tokens: 2400, seed: 3, photos: [] });
-  const { phase } = world.chat;
-  assert.equal(phase.kind, "making-room");
-  assert.equal(phase.adopted, true);
-  // The compaction it waited for leaves too little room: another is asked.
-  answer(1);
-  const waiting = world.chat.phase;
-  assert.equal(waiting.kind, "making-room");
-  assert.equal(waiting.adopted, false);
-  assert.equal(waiting.passes.length, 1);
-  assert.notEqual(world.latest(), null);
-  const { effects } = world.act({ t: "stop" });
-  assert.deepEqual(world.chat.log, [...log, ...waiting.passes]);
-  assert.deepEqual(coming(world.chat, effects).at(-1), {
-    kind: "return",
-    message: phase.message,
+  const compacting = world.chat;
+  assert.equal(compacting.phase.kind, "compacting");
+  const { refused } = world.act({
+    t: "send",
+    tokens: 2400,
+    seed: 3,
+    photos: [],
   });
+  assert.equal(refused, refusal(compacting, "begin-send"));
+  assert.notEqual(refused, null);
+  assert.equal(world.chat, compacting);
   world.drain();
-  assert.deepEqual(world.stored, [...log, ...waiting.passes]);
+});
+
+// Send pressed, the chat waits for the message: it takes the message, the
+// model, and its requests' results, and nothing else; Stop has nothing to
+// stop. The draft holds the message until its write commits, and a chat
+// closed as it waits opens as it was saved.
+test("a message being sent waits in its draft until it is saved", () => {
+  const world = new World(MOCK_MODELS[0], 1, []);
+  assert.equal(draftHeld(world.chat), null);
+  assert.equal(world.act({ t: "press", message: "text" }).refused, null);
+  const sending = world.chat;
+  assert.deepEqual(sending.phase, { kind: "sending", message: "text" });
+  assert.equal(draftHeld(sending), "text");
+  for (const kind of ["begin-send", "retry", "continue", "compact"])
+    assert.equal(refusal(sending, kind), testExports.STILL_SAVING);
+  assert.equal(refusal(sending, "stop"), testExports.NOTHING_RUNNING);
+  assert.equal(refusal(sending, "change-model"), null);
+  assert.equal(openChat(world.stored, sending.model, 0).phase.kind, "ready");
+  world.act({ t: "unsent" });
+  assert.equal(world.chat.phase.kind, "ready");
+  assert.equal(draftHeld(world.chat), null);
+  world.act({ t: "send", tokens: 5, seed: 1, photos: [] });
+  assert.equal(world.chat.phase.kind, "writing");
+  assert.equal(draftHeld(world.chat), "text");
+  // Stopped before its write commits, the message is still the draft's.
+  world.act({ t: "stop" });
+  assert.equal(draftHeld(world.chat), "text");
+  world.act({ t: "save", ok: true });
+  assert.equal(draftHeld(world.chat), null);
+  world.drain();
 });

@@ -218,7 +218,7 @@ test("without a key nothing is saved or sent; a failed save sends nothing until 
     const sending = say(workspace, "Hello");
     await tick();
     assert.equal(openChat(workspace).phase.kind, "unsaved");
-    assert.equal(refusal(openChat(workspace), "send"), UNSAVED);
+    assert.equal(refusal(openChat(workspace), "begin-send"), UNSAVED);
     assert.equal(requests.length, 0);
     assert.equal((await readLatest(store)).chats.length, 0);
     sqlite.exec("DROP TRIGGER fail_write");
