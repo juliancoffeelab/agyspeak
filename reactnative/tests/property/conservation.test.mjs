@@ -25,20 +25,22 @@ import {
   messageEstimate,
 } from "../../src/features/chat/runtime/compaction.ts";
 import { refusal } from "../../src/features/chat/runtime/machine.ts";
+import { recoverRecordings } from "../../src/features/chat/runtime/recordings.ts";
 import { RecordingSession } from "../../src/device/recording/RecordingSession.ts";
 import { createAudioArbiter } from "../../src/device/audio.ts";
 
 // Nothing the person enters is lost or doubled. Whatever happens to a chat,
 // every text they typed and every photo or recording they attached is in
 // exactly one place: a chat's saved log, a chat's draft (its text, photos
-// and recording as saved, or text it holds that no save has made durable
-// yet), or the composer's unsent clip; or it was removed
-// by their own action: clearing or deleting text, removing a draft photo,
-// dropping a clip or the draft's recording, deleting the chat. A finished
-// clip is theirs from the moment it exists: once the composer holding it
-// has gone, as another chat opens or the app closes, it is in its chat's
-// draft or log. Only what the app never took is not counted: an edit it
-// refused, a photo past the draft's limit.
+// and recording as saved, or text and a recording it holds that no save has
+// made durable yet); or it was removed by their own action: clearing or
+// deleting text, removing a draft photo, discarding the draft's recording,
+// deleting the chat. A finished recording is its draft's from the moment it
+// ends, whatever the composer does: its file and the draft's row naming it
+// hold it until its bytes are saved, and once the app has closed it is in
+// its chat's draft or log. Only what the app never took is not counted: an
+// edit it refused, a photo past the draft's limit. Every Send and Discard
+// pressed ends done or told.
 //
 // The workspace runs on real SQLite with the app's own draft and recording
 // session around it, driven as the composer drives them. Each thing entered
@@ -56,11 +58,13 @@ import { createAudioArbiter } from "../../src/device/audio.ts";
 // The process can also die: nothing closes, and the app opens again on
 // the disk as it was. That is the one loss allowed, and only of what, as
 // it died, had never been on disk and was text a live draft held unsaved,
-// carried by a storage call not yet committed, or a clip not saved as its
-// draft's recording (see `crash`). Text erased since its draft's last save
+// carried by a storage call not yet committed, or a recording whose file
+// no row names yet (see `crash`). Text erased since its draft's last save
 // is there again. The disk is the database file and the recordings'
 // files, and each durable effect on it, a transaction committed or a file
-// written or deleted, is a point the process may die at: SQLite is
+// written or deleted, is a point the process may die at: a recording is on
+// disk while a draft's row names its file and the file is there, or its
+// bytes are saved. SQLite is
 // trusted to be atomic, a transaction not committed as the process died
 // being as if never begun, so there are no others. At every point, what
 // dying there would keep is checked; some points are opened as the app
@@ -209,16 +213,16 @@ const REACHED = {
   "composer unmounted while a recording's send waits, then given back": 0,
   "app closed in that window, reopened": 0,
   "a send refused when its draft can't be saved": 0,
-  "a file read finished after another chat opened, before its composer left": 0,
   "a sent recording's composer left before its file was read": 0,
-  "a finished clip never sent, its composer left as another chat opened": 0,
-  "a finished clip never sent, its composer left as the app closed": 0,
-  "a clip refused after its composer left": 0,
+  "a recording still in its file, its composer left as another chat opened": 0,
+  "a recording still in its file as the app closed": 0,
+  "a recording's save failed as its chat was left": 0,
+  "a recording saved from its file as the app opened": 0,
   "a draft's save failed": 0,
   // The process killed, by what it lost or was doing.
   "killed with typing unsaved": 0,
   "killed with a storage call parked": 0,
-  "killed with a clip not saved as its draft's recording": 0,
+  "killed with a recording no row names yet": 0,
   "killed as a message is made ready to send": 0,
   "killed while a reply is written": 0,
   "dying with a photo's save not yet committed": 0,
@@ -242,7 +246,7 @@ const PERSON = new Set([
   "attach",
   "detach",
   "record",
-  "drop-clip",
+  "drop-recording",
   "send",
   "stop",
   "discard",
@@ -259,7 +263,9 @@ const STORE_CALLS = [
   "readNewChat",
   "readChats",
   "writeLog",
-  "stageRecording",
+  "keepRecording",
+  "saveRecording",
+  "dropKeptRecording",
   "removeRecordingDraft",
   "readMedia",
   "readPhoto",
@@ -290,7 +296,7 @@ const action = fc.oneof(
     weight: 2,
     arbitrary: fc.record({ t: fc.constant("record"), long: fc.boolean() }),
   },
-  { weight: 1, arbitrary: fc.constant({ t: "drop-clip" }) },
+  { weight: 1, arbitrary: fc.constant({ t: "drop-recording" }) },
   { weight: 8, arbitrary: fc.constant({ t: "send" }) },
   { weight: 3, arbitrary: fc.constant({ t: "stop" }) },
   { weight: 3, arbitrary: fc.constant({ t: "discard" }) },
@@ -377,13 +383,15 @@ const action = fc.oneof(
   // A message answered, then with storage held a recording sent and
   // another chat opened: what is released next, and when the composer
   // goes, is left to the actions after it.
-  // With `read`, the chat opens, and then the file read finishes before
-  // the composer goes. With `fail`, the recording's save fails.
+  // Opening it waits for the recording's file written as the draft's, then
+  // its save, its file read first. Then they are released ("read"), the app
+  // closes as they wait ("restart"), or the process dies ("kill"). With
+  // `fail`, every save of it fails until another chat opens.
   {
     weight: 2,
     arbitrary: fc.record({
       t: fc.constant("late-read"),
-      read: fc.boolean(),
+      then: fc.constantFrom("read", "restart", "kill"),
       fail: fc.boolean(),
     }),
   },
@@ -473,18 +481,18 @@ class Run {
     // message was sent.
     this.opens = 0;
     this.sentAt = new Map();
-    // The clips whose file was read for their send, by mark.
+    // The recordings whose file was read for their send, by mark.
     this.fileRead = new Set();
-    // The next save of a recording as its draft's fails.
-    this.stageFails = false;
-    // The recording sessions of composers gone.
-    this.gone = new WeakSet();
-    // The clips handed to a chat and not yet told saved or not, and the
-    // one being picked, by mark.
-    this.staging = new Set();
-    this.picking = null;
-    // The recordings' files on disk: their data, by mark.
+    // The next save of a recording's bytes fails.
+    this.saveFails = false;
+    // The recordings' files on disk: their data, by mark, which is each
+    // file's name.
     this.files = new Map();
+    // The recordings whose Discard is pressed and hasn't ended, by mark:
+    // removed by the person, unless it fails.
+    this.discarding = new Set();
+    // Sends and Discards pressed that ended neither done nor told.
+    this.silent = [];
     // The store's calls not yet settled, each with what it carries; the
     // one being made, and the one whose storage runs.
     this.calls = new Set();
@@ -592,8 +600,11 @@ class Run {
     if (name === "removePhotoDraft") keyed(args[1]);
     else if (name === "removeRecordingDraft") {
       const row = this.query.recording.get(args[0]);
-      if (row) keyed(row.media_id);
-    } else visit(args);
+      if (row?.media_id !== null && row?.media_id !== undefined)
+        keyed(row.media_id);
+      else if (row) marks.add(row.file);
+    } else if (name === "keepRecording") marks.add(args[1].file);
+    else visit(args);
     return () => marks;
   }
 
@@ -620,10 +631,6 @@ class Run {
       return new Promise((resolve) => resolve(read()));
     return new Promise((resolve, reject) =>
       this.reads.push(() => {
-        if (this.leaving)
-          REACHED[
-            "a file read finished after another chat opened, before its composer left"
-          ]++;
         try {
           resolve(read());
         } catch (error) {
@@ -660,6 +667,7 @@ class Run {
   // that, which a parked file read may finish before. The chat open still,
   // as when it couldn't be left or was opened again, keeps its composer.
   opened() {
+    this.saveFails = false;
     if (this.controller.state.getState().open === this.shown) {
       this.switching = false;
       return;
@@ -687,16 +695,17 @@ class Run {
 
   // Storage no longer held: every parked call runs, and every action
   // waiting for one finishes, which may fail an assertion of its own. A
-  // composer still to go goes before a parked read finishes.
+  // composer still to go goes before a parked read finishes, and the reads
+  // finish before the actions are waited for: an action may wait for a
+  // recording's save, which waits for its file's read.
   async quiesce() {
     this.holding = false;
     for (;;) {
       while (this.parked.length > 0) await this.release();
       await settle();
-      const later = this.later.splice(0);
-      if (later.length > 0) await Promise.all(later);
-      else if (this.leaving) this.unmount();
+      if (this.leaving) this.unmount();
       else if (this.reads.length > 0) await this.read();
+      else if (this.later.length > 0) await Promise.all(this.later.splice(0));
       else if (this.parked.length === 0) return;
       await settle();
     }
@@ -766,10 +775,10 @@ class Run {
       drafts: reader.prepare("SELECT chat_key, text FROM drafts"),
       photos: reader.prepare("SELECT chat_key, media_id FROM draft_photos"),
       recordings: reader.prepare(
-        "SELECT chat_key, media_id FROM draft_recordings",
+        "SELECT chat_key, file, media_id FROM draft_recordings",
       ),
       recording: reader.prepare(
-        "SELECT media_id FROM draft_recordings WHERE chat_key = ?",
+        "SELECT file, media_id FROM draft_recordings WHERE chat_key = ?",
       ),
       media: reader.prepare("SELECT data FROM media WHERE id = ?"),
       changes: sqlite.prepare("SELECT total_changes() AS n"),
@@ -807,10 +816,11 @@ class Run {
       if (this.draftFull) return this.inject("disk full");
       return saveDraft(...args);
     };
-    const stage = store.stageRecording.bind(store);
-    store.stageRecording = (...args) => {
-      if (!this.stageFails) return stage(...args);
-      this.stageFails = false;
+    const save = store.saveRecording.bind(store);
+    store.saveRecording = (...args) => {
+      if (!this.saveFails) return save(...args);
+      if (this.switching && this.shown.id === args[0])
+        REACHED["a recording's save failed as its chat was left"]++;
       return this.inject("disk full");
     };
     // What the chat holds as its deletion runs, read in storage's order
@@ -827,12 +837,27 @@ class Run {
     this.requests = port.requests;
     // What the workspace told, oldest first.
     this.tellings = [];
+    const tell = (told) => this.tellings.push(told);
+    // The recordings' files, as the app reads and deletes them.
+    const files = {
+      exists: (file) => this.files.has(file),
+      read: (file) => this.readFile(file),
+      remove: (file) => {
+        if (!life.dead) this.unlink(file);
+      },
+    };
+    // As the app opens, the recordings still in their files are saved.
+    const unsaved = "SELECT 1 FROM draft_recordings WHERE file IS NOT NULL";
+    if (sqlite.prepare(unsaved).get())
+      REACHED["a recording saved from its file as the app opened"]++;
+    await recoverRecordings(store, files, tell);
     this.controller = await workspace({
       store,
       openAt: null,
       reply: port.reply,
       models: { contextLength: () => CONTEXT_FLOOR },
-      tell: (told) => this.tellings.push(told),
+      tell,
+      files,
     });
     // A failure shown, however briefly, is told.
     const heard = new WeakSet();
@@ -973,9 +998,8 @@ class Run {
   // place, in its chat, and text erased since its draft's last save there
   // is there again. What isn't on disk is lost only if it never was and
   // was text a live draft held unsaved, carried by a storage call not yet
-  // committed, or a clip not saved as its draft's recording: the
-  // composer's, one being picked, or one handed to a chat and not yet told
-  // saved or not. What a removal running carries goes with it.
+  // committed, or a recording in its file that no row names yet. What a
+  // removal running carries, or a Discard pressed, goes with it.
   crash(disk) {
     const typing = new Set();
     for (const draft of this.held)
@@ -986,10 +1010,6 @@ class Run {
       for (const mark of call.marks())
         if (REMOVING.has(call.name)) removing.add(mark);
         else if (!call.committed) carried.add(mark);
-    const clips = new Set(this.staging);
-    const clip = this.session?.getSnapshot().clip;
-    if (clip) clips.add(clip.uri);
-    if (this.picking) clips.add(this.picking);
     const items = copied(this.items);
     const problems = [];
     const lost = { text: false, photo: false, recording: false };
@@ -1005,16 +1025,23 @@ class Run {
         continue;
       }
       if (item.fate !== null) continue;
-      if (removing.has(mark) || this.removed.has(mark)) {
+      if (
+        removing.has(mark) ||
+        this.removed.has(mark) ||
+        this.discarding.has(mark)
+      ) {
         item.fate = "removed";
         continue;
       }
-      const kept = typing.has(mark) || carried.has(mark) || clips.has(mark);
+      const kept =
+        typing.has(mark) ||
+        carried.has(mark) ||
+        (item.kind === "recording" && this.files.has(mark));
       if (item.durable)
         problems.push(`${item.kind} ${mark} was on disk, and is on none`);
       else if (!kept)
         problems.push(
-          `${item.kind} ${mark}, on no disk, was neither unsaved typing, carried by a storage call not yet committed, nor a clip`,
+          `${item.kind} ${mark}, on no disk, was neither unsaved typing, carried by a storage call not yet committed, nor a recording in its file`,
         );
       item.fate = "killed";
       lost[item.kind] = true;
@@ -1079,23 +1106,25 @@ class Run {
   }
 
   // The composer goes, `as` another chat "opened" or the app closes (a
-  // "restart", or the run's "end"). Its clip, sent or not, is still the
-  // person's, to be in its chat's draft or log.
+  // "restart", or the run's "end"). A recording of its draft's, sent or
+  // not, is the draft's still, to be in its draft or log.
   leave(as) {
-    const { clip, phase } = this.session.getSnapshot();
-    if (clip) {
-      const item = this.items.get(clip.uri);
-      if (item.sent && phase === "sending" && !this.fileRead.has(clip.uri))
+    for (const draft of this.held) {
+      const recording = draft.getRecording();
+      if (recording?.kind !== "file") continue;
+      const mark = recording.kept.file;
+      // As the app closes, a recording of any draft's is to be saved.
+      if (as === "restart")
+        REACHED["a recording still in its file as the app closed"]++;
+      if (draft !== this.draft) continue;
+      if (this.items.get(mark).sent && !this.fileRead.has(mark))
         REACHED["a sent recording's composer left before its file was read"]++;
-      if (phase === "ready" && item.fate === null && as !== "end")
+      if (as === "opened")
         REACHED[
-          as === "opened"
-            ? "a finished clip never sent, its composer left as another chat opened"
-            : "a finished clip never sent, its composer left as the app closed"
+          "a recording still in its file, its composer left as another chat opened"
         ]++;
     }
-    this.gone.add(this.session);
-    void this.session.discard();
+    this.session.setActive(false);
   }
 
   // An item entered in the open draft's chat.
@@ -1143,24 +1172,30 @@ class Run {
         add(mark, kept.has(mark) ? `draft:${chat}` : `unsaved:${chat}`);
       for (const mark of kept)
         if (!holds.has(mark)) add(mark, `erased:${chat}`);
+      // A recording in its file that no row of its draft's names yet.
+      const recording = draft.getRecording();
+      if (recording?.kind === "file") {
+        const mark = recording.kept.file;
+        if (!places.get(mark)?.includes(`draft:${chat}`))
+          add(mark, `unsaved:${chat}`);
+      }
     }
-    const clip = this.session.getSnapshot().clip;
-    if (clip) places.set(clip.uri, [...(places.get(clip.uri) ?? []), "clip"]);
     return places;
   }
 
-  // The marks chat `id` holds: in its log and draft as saved, in its draft
-  // as typed, and in its composer's clip.
+  // The marks chat `id` holds: in its log and draft as saved, and in its
+  // draft as typed and recorded.
   within(id) {
     const marks = new Set();
     this.stored((mark, place) => {
       if (place === `log:${id}` || place === `draft:${id}`) marks.add(mark);
     });
     for (const draft of this.held)
-      if (draft.chatId === id)
+      if (draft.chatId === id) {
         for (const mark of marksIn(draft.value.text)) marks.add(mark);
-    const clip = this.session.getSnapshot().clip;
-    if (clip && this.draft.chatId === id) marks.add(clip.uri);
+        const recording = draft.getRecording();
+        if (recording?.kind === "file") marks.add(recording.kept.file);
+      }
     return marks;
   }
 
@@ -1185,8 +1220,10 @@ class Run {
       tokens(row.text, `draft:${row.chat_key}`, true);
     for (const row of this.query.photos.all())
       media(row.media_id, `draft:${row.chat_key}`);
+    // A recording in its file is on disk while its file is there.
     for (const row of this.query.recordings.all())
-      media(row.media_id, `draft:${row.chat_key}`);
+      if (row.media_id !== null) media(row.media_id, `draft:${row.chat_key}`);
+      else if (this.files.has(row.file)) at(row.file, `draft:${row.chat_key}`);
   }
 
   // History lists the open draft as saved, which is as it holds it once
@@ -1237,14 +1274,31 @@ class Run {
         .map((row) => String(row.media_id)),
       `${when}: the draft shows its saved photos`,
     );
-    // And the recording it has saved, sent or not.
-    assert.equal(
-      this.draft.getRecording()?.key ?? null,
-      this.sqlite
-        .prepare("SELECT media_id FROM draft_recordings WHERE chat_key = ?")
-        .all(this.draft.chatId)
-        .map((row) => String(row.media_id))[0] ?? null,
+    // And the recording it has saved, sent or not: its bytes, or its file
+    // while they are only there, which it shows before a row names it.
+    const row = this.sqlite
+      .prepare("SELECT file, media_id FROM draft_recordings WHERE chat_key = ?")
+      .get(this.draft.chatId);
+    const shown = this.draft.getRecording();
+    assert.deepEqual(
+      shown === null
+        ? null
+        : shown.kind === "saved"
+          ? { key: shown.audio.key }
+          : { file: shown.kept.file },
+      row === undefined
+        ? shown?.kind === "file"
+          ? { file: shown.kept.file }
+          : null
+        : row.media_id === null
+          ? { file: row.file }
+          : { key: String(row.media_id) },
       `${when}: the draft shows its saved recording`,
+    );
+    assert.deepEqual(
+      this.silent,
+      [],
+      `${when}: every Send and Discard pressed ends done or told`,
     );
     for (const [mark, item] of this.items) {
       const found = places.get(mark) ?? [];
@@ -1260,12 +1314,10 @@ class Run {
       );
       const chat = item.chat;
       assert.ok(
-        found.every(
-          (p) =>
-            p === "clip" ||
-            ["log", "draft", "unsaved", "erased"].some(
-              (at) => p === `${at}:${chat}`,
-            ),
+        found.every((p) =>
+          ["log", "draft", "unsaved", "erased"].some(
+            (at) => p === `${at}:${chat}`,
+          ),
         ),
         `${when}: ${item.kind} ${mark}, entered in ${chat}, is in [${found.join(", ")}]`,
       );
@@ -1288,69 +1340,55 @@ class Run {
     const pending = this.pending.get(this.openId);
     if (chat.phase.kind !== "making-room" || chat.phase.retry || !pending)
       return;
+    pending.givenBack = true;
     if (pending.text) REACHED[`${path} text`]++;
     if (pending.photos) REACHED[`${path} photos`]++;
   }
 
   // Sends as the composer does, to the chat it shows: the draft's
-  // recording, or the clip, handed to the chat as Send is pressed, if
-  // there is one, else the draft.
+  // recording if it holds one, else the draft. It ends done or told: saved,
+  // or refused with something told as it was sent, given back by Stop or
+  // a failed compaction, which the chat shows, or ended as the chat closed.
   send() {
     const chatId = this.openId;
     const draft = this.draft;
     const shown = this.shown;
-    const composer = this.session;
-    const snapshot = this.session.getSnapshot();
-    const clip = snapshot.clip && snapshot.phase === "ready";
-    if (clip || draft.getRecording()) {
-      if (draft.sending || draft.suspended) return;
-      // Sent by the person: theirs to keep from now (see `leave`).
-      if (clip) this.items.get(snapshot.clip.uri).sent = true;
-      const pending = { text: false, photos: false, recording: true };
-      this.pending.set(chatId, pending);
-      this.retried.delete(chatId);
-      this.sentAt.set(draft, this.opens);
-      void (async () => {
-        // As the composer does: the clip handed over, its file read by the
-        // chat, which says whether it saved it.
-        let sent = Promise.resolve("refused");
-        if (clip)
-          await this.session.send(
-            (handed) =>
-              new Promise((settled) => {
-                this.staging.add(handed.uri);
-                sent = shown.sendRecording({
-                  format: handed.format,
-                  durationMillis: handed.durationMillis,
-                  levels: handed.levels,
-                  read: () => this.readFile(handed.uri),
-                  settled: (saved) => {
-                    this.staging.delete(handed.uri);
-                    if (!saved && this.gone.has(composer))
-                      REACHED["a clip refused after its composer left"]++;
-                    settled(saved);
-                  },
-                });
-              }),
-          );
-        else sent = shown.sendRecording(null);
-        const result = await sent;
-        if (result === "refused" && pending.away)
-          REACHED[
-            "composer unmounted while a recording's send waits, then given back"
-          ]++;
-      })().finally(() => {
+    if (draft.sending || draft.suspended) return;
+    const recording = draft.getRecording();
+    if (recording?.kind === "file")
+      this.items.get(recording.kept.file).sent = true;
+    const pending = {
+      text: recording === null && typed(draft.value.text),
+      photos: recording === null && draft.getPhotos().length > 0,
+      recording: recording !== null,
+      givenBack: false,
+      closed: false,
+    };
+    this.pending.set(chatId, pending);
+    this.retried.delete(chatId);
+    this.sentAt.set(draft, this.opens);
+    const told = this.tellings.length;
+    const sending = recording ? shown.sendRecording() : shown.send();
+    void sending
+      .then((result) => {
+        if (result === "saved" || pending.closed) return;
+        if (pending.givenBack) {
+          if (pending.away)
+            REACHED[
+              "composer unmounted while a recording's send waits, then given back"
+            ]++;
+        } else if (this.tellings.length === told)
+          this.silent.push(`a Send in ${chatId} refused, nothing told`);
+      })
+      .finally(() => {
         if (this.pending.get(chatId) === pending) this.pending.delete(chatId);
       });
-      return;
-    }
-    if (draft.sending || draft.suspended) return;
-    this.retried.delete(chatId);
-    const photos = draft.getPhotos().length > 0;
-    const text = typed(draft.value.text);
-    this.pending.set(chatId, { text, photos });
-    this.sentAt.set(draft, this.opens);
-    void shown.send().finally(() => this.pending.delete(chatId));
+  }
+
+  // The app closes, or chat `id` is deleted: its sends end with it.
+  endSends(id) {
+    for (const [chat, pending] of this.pending)
+      if (id === null || chat === id) pending.closed = true;
   }
 
   async act(next) {
@@ -1445,49 +1483,56 @@ class Run {
         const data = base64(`recording ${mark}.`);
         this.byData.set(data, mark);
         // Its file written, then picked.
-        this.picking = mark;
         this.files.set(mark, data);
         this.effect("a recording's file written");
-        await this.session.pick(async () => ({
-          uri: mark,
-          format: "m4a",
-          durationMillis: next.long ? LONG_RECORDING : 1000,
-        }));
-        this.picking = null;
+        // Picked, it is handed to the chat shown by its file, the draft's
+        // from now.
+        const { shown } = this;
+        let keeping = null;
+        await this.session.pick(
+          async () => ({
+            uri: mark,
+            format: "m4a",
+            durationMillis: next.long ? LONG_RECORDING : 1000,
+          }),
+          (clip) => {
+            keeping = shown.keepRecording({
+              file: clip.uri,
+              format: clip.format,
+              durationMillis: clip.durationMillis,
+              levels: null,
+            });
+          },
+        );
+        if (keeping !== null) await this.when(keeping, () => {});
         break;
       }
-      case "drop-clip": {
+      case "drop-recording": {
+        // Discard stands where the recording does, and the composer is
+        // locked while its chat changes.
         const recording = draft.getRecording();
-        if (recording) {
-          if (draft.suspended) break;
-          const row = this.sqlite
-            .prepare("SELECT data FROM media WHERE id = ?")
-            .get(Number(recording.key));
-          const sending = draft.sending;
-          await this.when(draft.removeRecording(), (removed) => {
-            this.edited(removed);
-            if (sending) {
-              assert.deepEqual(
-                removed,
-                REFUSED_SENDING,
-                "a removal is refused",
+        if (!recording || draft.suspended) break;
+        const mark =
+          recording.kind === "saved"
+            ? this.markOf(recording.audio.key)
+            : recording.kept.file;
+        const sending = draft.sending;
+        this.discarding.add(mark);
+        await this.when(draft.removeRecording(), (removed) => {
+          this.discarding.delete(mark);
+          this.edited(removed);
+          if (sending) {
+            assert.deepEqual(removed, REFUSED_SENDING, "a removal is refused");
+            assert.equal(draft.getRecording(), recording, "a refused removal");
+            REACHED["a recording removal refused while a message is sent"]++;
+          } else if (removed.ok) {
+            this.items.get(mark).fate = "removed";
+            if (draft.getRecording() !== null)
+              this.silent.push(
+                `a Discard in ${draft.chatId} left its recording`,
               );
-              assert.equal(
-                draft.getRecording(),
-                recording,
-                "a refused removal",
-              );
-              REACHED["a recording removal refused while a message is sent"]++;
-            } else if (removed.ok)
-              this.items.get(this.byData.get(row.data)).fate = "removed";
-          });
-          break;
-        }
-        if (this.switching) break;
-        const snapshot = this.session.getSnapshot();
-        if (snapshot.phase !== "ready") break;
-        this.items.get(snapshot.clip.uri).fate = "removed";
-        await this.session.discard();
+          }
+        });
         break;
       }
       case "send":
@@ -1551,6 +1596,9 @@ class Run {
         if (!request) break;
         if (request.summary && request.settings.sessionId === this.openId)
           this.givingBack("a failed compaction gives back");
+        // Given back, the failure shows in its chat.
+        const pending = this.pending.get(request.settings.sessionId);
+        if (request.summary && pending) pending.givenBack = true;
         request.settled = true;
         request.fail(new Error("Offline"));
         break;
@@ -1581,6 +1629,7 @@ class Run {
         const id = ids[next.pick % ids.length];
         const opened = id === this.openId;
         this.switching = opened;
+        this.endSends(id);
         await this.when(controller.remove(id), (removed) => {
           if (!removed) {
             this.switching = false;
@@ -1636,12 +1685,14 @@ class Run {
         await this.quiesce();
         await this.fresh();
         for (const t of ["type", "send", "answer"]) await this.step({ t });
+        this.saveFails = next.fail;
+        await this.act({ t: "hold" });
         await this.step({ t: "record", long: false });
-        this.stageFails = next.fail;
-        for (const t of ["hold", "send"]) await this.act({ t });
+        await this.act({ t: "send" });
         await this.act({ t: "switch", pick: this.chats().length });
-        if (next.read)
+        if (next.then === "read")
           for (const t of ["release", "read-file"]) await this.act({ t });
+        else await this.act({ t: next.then, at: 0 });
         break;
       case "strand":
         await this.quiesce();
@@ -1721,7 +1772,7 @@ class Run {
     await this.step({ t: "record", long: true });
     await this.step({ t: "send" });
     // Removing the recording being sent is refused.
-    await this.step({ t: "drop-clip" });
+    await this.step({ t: "drop-recording" });
     if (end === "restart") return await this.step({ t: "restart" });
     const chatId = this.openId;
     await this.step({ t: "switch", pick: this.chats().length });
@@ -1801,7 +1852,7 @@ class Run {
   async reopen(stopped) {
     this.full = false;
     this.draftFull = false;
-    this.stageFails = false;
+    this.saveFails = false;
     this.pending.clear();
     this.retried.clear();
     await this.start(stopped);
@@ -1842,6 +1893,7 @@ class Run {
     this.failedDrafts = new Set();
     const unsaved = [...this.held].filter((draft) => draft.unsaved).length;
     this.closing = true;
+    this.endSends(null);
     this.leave("restart");
     try {
       await this.drain(this.controller.dispose());
@@ -1903,11 +1955,12 @@ class Run {
     if (entry.lost.photo)
       REACHED["dying with a photo's save not yet committed"]++;
     if (entry.lost.recording)
-      REACHED["killed with a clip not saved as its draft's recording"]++;
+      REACHED["killed with a recording no row names yet"]++;
     if (entry.flags.parked) REACHED["killed with a storage call parked"]++;
     if (entry.flags.sending)
       REACHED["killed as a message is made ready to send"]++;
     if (entry.flags.writing) REACHED["killed while a reply is written"]++;
+    this.endSends(null);
     this.life.dead = true;
     this.sqlite.close();
     this.reader.close();
@@ -1923,8 +1976,7 @@ class Run {
     this.later = [];
     this.leaving = false;
     this.switching = false;
-    this.staging.clear();
-    this.picking = null;
+    this.discarding.clear();
     this.unseen = [];
     await this.reopen(entry.stopped);
   }
@@ -1933,6 +1985,7 @@ class Run {
   async end() {
     this.failAt = null;
     this.snapshots = false;
+    this.endSends(null);
     this.leave("end");
     await this.drain(this.controller.dispose());
     this.sqlite.close();

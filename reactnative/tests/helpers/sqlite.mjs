@@ -199,6 +199,7 @@ export async function workspace({ openAt, store, models, ...options }) {
     defaultModel: () => "test/model",
     now: Date.now,
     tell: () => {},
+    files,
     ...options,
     models: {
       // A model with the smallest window a chat works within, so a test runs
@@ -273,22 +274,52 @@ export function say(workspace, text) {
   return workspace.state.getState().open.send();
 }
 
-// A clip of `audio` as the composer hands it over; `settled` records
-// whether it was saved as the draft's recording.
-export function clipOf(audio) {
-  const clip = {
+// Recording files in memory, by name.
+export function memoryFiles() {
+  const stored = new Map();
+  return {
+    stored,
+    exists: (file) => stored.has(file),
+    read: async (file) => {
+      const data = stored.get(file);
+      if (data === undefined) throw new Error(`No file ${file}`);
+      return data;
+    },
+    remove: (file) => {
+      stored.delete(file);
+    },
+  };
+}
+
+// The files a workspace keeps recordings in, unless its test names others.
+export const files = memoryFiles();
+let madeRecordings = 0;
+
+// Writes `audio` to a new file in `files` as a recording ending does: the
+// recording as it is handed over.
+export function recordingFile(audio) {
+  const file = `recording-${madeRecordings++}.${audio.format}`;
+  files.stored.set(file, audio.data);
+  return {
+    file,
     format: audio.format,
     durationMillis: audio.durationMillis,
     levels: audio.levels,
-    read: async () => audio.data,
-    saved: null,
-    settled: (saved) => {
-      clip.saved = saved;
-    },
   };
-  return clip;
 }
 
-// Sends a recording as the composer does: saved as the draft's, then sent.
-export const sendAudio = (workspace, audio) =>
-  workspace.state.getState().open.sendRecording(clipOf(audio));
+// Saves `data` as chat `chatId`'s draft recording, as its draft does: kept by
+// its file, then its bytes saved. The recording as saved.
+export async function draftRecording(store, chatId, data, clip) {
+  const kept = { file: `kept-${madeRecordings++}`, ...clip };
+  await store.keepRecording(chatId, kept);
+  return store.saveRecording(chatId, kept, data);
+}
+
+// Sends a recording as the composer does: kept by the open draft, by its
+// file, then sent.
+export function sendAudio(workspace, audio) {
+  const { open } = workspace.state.getState();
+  void open.keepRecording(recordingFile(audio));
+  return open.sendRecording();
+}

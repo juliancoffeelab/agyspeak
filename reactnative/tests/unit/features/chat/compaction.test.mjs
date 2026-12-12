@@ -24,8 +24,6 @@ import {
 import { testExports as logTests } from "../../../../src/features/chat/runtime/log.ts";
 import { refusal } from "../../../../src/features/chat/runtime/machine.ts";
 import { MAX_PHOTO_BYTES } from "../../../../src/providers/openrouter/transport.ts";
-import { RecordingSession } from "../../../../src/device/recording/RecordingSession.ts";
-import { createAudioArbiter } from "../../../../src/device/audio.ts";
 
 const { CONTEXT_CAP } = compactionTests;
 const { MEDIA_BUDGET_BYTES } = logTests;
@@ -96,7 +94,7 @@ test("a model whose window the catalog doesn't give is sized within the cap", ()
   assert.equal(chatBudget(CONTEXT_CAP * 2).limit, CONTEXT_CAP);
 });
 
-test("a message or recording over its share is refused before it is saved, as is a chat below the floor", async () => {
+test("a message or recording over its share is refused and stays in the draft, as is a chat below the floor", async () => {
   const { store, sqlite, controller, told, requests } = await setup({
     contextLength: (model) =>
       model === "small" ? CONTEXT_FLOOR - 1 : CONTEXT_FLOOR,
@@ -110,6 +108,7 @@ test("a message or recording over its share is refused before it is saved, as is
       data: "UklGRg==",
       format: "wav",
       durationMillis: seconds * 1000,
+      levels: null,
     });
     while (
       messageEstimate({ text: "", audio: recording(seconds) }) <= BUDGET.message
@@ -117,6 +116,10 @@ test("a message or recording over its share is refused before it is saved, as is
       seconds++;
     assert.equal(await sendAudio(controller, recording(seconds)), "refused");
     assert.equal(told.at(-1)?.reason, RECORDING_TOO_LONG);
+    // The recording is the draft's, to send to another model or discard.
+    const { draft } = controller.state.getState().open;
+    assert.equal(draft.getRecording()?.audio.durationMillis, seconds * 1000);
+    assert.equal((await draft.removeRecording()).ok, true);
     await controller.state.getState().open.chooseModel("small");
     assert.equal(await say(controller, "hi"), "refused");
     assert.equal(told.at(-1)?.reason, CONTEXT_TOO_SMALL);
@@ -124,7 +127,7 @@ test("a message or recording over its share is refused before it is saved, as is
     assert.equal(
       sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n,
       0,
-      "the refused recording isn't kept",
+      "a discarded recording isn't kept",
     );
     assert.equal(requests.length, 0);
   } finally {
@@ -184,28 +187,13 @@ test("a send that needs room waits for its compaction, which is written with it;
   }
 });
 
-// The composer's recording, picked as a file: its clip is removed only once
-// a send of it is accepted.
-function picked(uri) {
-  const removed = [];
-  const session = new RecordingSession({
-    permission: async () => true,
-    prepare: async () => {},
-    record: () => {},
-    stop: async () => {},
-    status: () => ({ isRecording: false, durationMillis: 0 }),
-    uri: () => uri,
-    remove: (gone) => removed.push(gone),
-    audio: createAudioArbiter(),
-  });
-  return { session, removed };
-}
 // The longest recording within a message's share.
 function longest() {
   const recording = (seconds) => ({
     data: "UklGRg==",
     format: "m4a",
     durationMillis: seconds * 1000,
+    levels: null,
   });
   let seconds = 1;
   while (
@@ -217,7 +205,7 @@ function longest() {
 }
 
 for (const ending of ["stopped", "unsaved"])
-  test(`a recording stays in the composer until its message is saved (${ending})`, async () => {
+  test(`a recording stays in the draft until its message is saved (${ending})`, async () => {
     const { store, sqlite, controller, answer } = await setup();
     try {
       const recording = longest();
@@ -230,41 +218,31 @@ for (const ending of ["stopped", "unsaved"])
         store.writeLog = async () => {
           throw new Error("disk full");
         };
-      const { session, removed } = picked("cache/voice.m4a");
-      await session.pick(async () => ({
-        uri: "cache/voice.m4a",
-        format: "m4a",
-        durationMillis: recording.durationMillis,
-      }));
-      let accepted = null;
-      const sending = session.send(
-        async () => (await sendAudio(controller, recording)) === "saved",
-      );
-      sending.then((value) => (accepted = value));
+      const { open } = controller.state.getState();
+      let result = null;
+      const sending = sendAudio(controller, recording);
+      sending.then((value) => (result = value));
       for (let turn = 0; turn < 5; turn++) await tick();
       assert.equal(
         openChat(controller).phase.kind,
         ending === "stopped" ? "making-room" : "unsaved",
       );
-      assert.equal(accepted, null);
+      assert.equal(result, null);
+      assert.ok(open.draft.getRecording(), "saved as the draft's");
       if (ending === "stopped") {
-        assert.equal(
-          controller.state.getState().open.command({ kind: "stop" }),
-          null,
+        assert.equal(open.command({ kind: "stop" }), null);
+        assert.equal(await sending, "refused");
+        assert.ok(open.draft.getRecording(), "given back, still the draft's");
+        assert.ok(
+          sqlite
+            .prepare("SELECT 1 FROM draft_recordings WHERE chat_key = ?")
+            .get("chat"),
         );
-        assert.equal(await sending, false);
-        assert.equal(session.getSnapshot().phase, "ready");
-        assert.equal(session.getSnapshot().clip.uri, "cache/voice.m4a");
-        assert.deepEqual(removed, []);
       } else {
-        assert.deepEqual(removed, []);
         store.writeLog = write;
-        assert.equal(
-          controller.state.getState().open.command({ kind: "save-again" }),
-          null,
-        );
-        assert.equal(await sending, true);
-        assert.deepEqual(removed, ["cache/voice.m4a"]);
+        assert.equal(open.command({ kind: "save-again" }), null);
+        assert.equal(await sending, "saved");
+        assert.equal(open.draft.getRecording(), null);
         assert.ok((await startAt(store, "chat")).log[0].audio);
       }
     } finally {

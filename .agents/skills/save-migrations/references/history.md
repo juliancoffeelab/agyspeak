@@ -119,14 +119,21 @@ holds it.
 
 `reactnative/src/migrations/history/v17.ts` changes no entry shape; `entry`
 is version 16's. It adds one table, `draft_recordings`, empty after the
-step: a chat's draft holds at most one recording, keyed by `chat_key`, its
-bytes in `media` row `media_id` (unique), with the `format`,
-`encoded_length`, `duration_millis` and `levels` (a JSON array or NULL) its
-message's `audio` will name. The app saves a recording there before sending
-it; the write of the message naming it deletes the row in the same
+step: a chat's draft holds at most one recording, keyed by `chat_key`, with
+the `format`, `duration_millis` and `levels` (a JSON array or NULL) its
+message's `audio` will name. A recording is the draft's from the moment it
+ends: the row names its `file` (a URI, unique) then, and `media_id` and
+`encoded_length` are NULL. Its bytes are saved later in `media` row
+`media_id` (unique), with their `encoded_length`, and `file` set NULL in
+the same transaction; the app deletes the file only after that commits.
+Exactly one of `file` and `media_id` is set, and `encoded_length` with
+`media_id`, by CHECK constraints. A recording is sent only once its bytes
+are saved; the write of the message naming it deletes the row in the same
 transaction, so the recording is in the draft or in the log, never both and
 never neither. A send given back leaves it in the draft. The startup sweep
-keeps a `media` row a draft recording names.
+keeps a `media` row a draft recording names; at startup the app saves the
+bytes of every recording still in its file, and drops a row whose file is
+gone.
 
 It rewrites `draft_photos` as references, as `draft_recordings` is: a row
 is a photo of chat `chat_key`'s draft, its bytes and thumbnail in `media`
@@ -163,8 +170,9 @@ directly after a user entry. It is lossy: version 16 reads a chat whose
 reply was discarded as failed, and the step gives it the failed reply back.
 A failed reply version 16's step made, empty and ending `closed` after a
 message, is dropped too; version 16 reads its chat the same way. It drops
-`draft_recordings`, losing the recordings drafts hold; their `media` rows
-stay until version 16's sweep deletes them at its next start. It moves the
+`draft_recordings`, losing the recordings drafts hold; the `media` rows of
+those saved stay until version 16's sweep deletes them at its next start,
+and the files of those not saved yet stay in the cache. It moves the
 drafts' photos back from `media` into `draft_photos` with their bytes, in
 the order they were attached, their ids renumbered from 1, and deletes
 their `media` rows.

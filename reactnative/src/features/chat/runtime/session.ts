@@ -7,7 +7,7 @@ import {
   type Input,
 } from "./chatRuntime.ts";
 import { photosIssue, validatePhotos } from "./inputLimits.ts";
-import { summarizeLevels, type ModelFacts, type PhotoRef } from "./log.ts";
+import type { ModelFacts, PhotoRef } from "./log.ts";
 import {
   draftHeld,
   openChat,
@@ -17,7 +17,13 @@ import {
   type Command,
   type SentPart,
 } from "./machine.ts";
-import { PersistentDraft } from "./PersistentDraft.ts";
+import { PersistentDraft, type DraftFailure } from "./PersistentDraft.ts";
+import {
+  RECORDING_LOST,
+  RECORDING_UNSAVED,
+  saveKeptRecording,
+  type RecordingFiles,
+} from "./recordings.ts";
 import type { TurnResult } from "./draft.ts";
 import type {
   ChatList,
@@ -25,22 +31,23 @@ import type {
   Conversation,
   DraftContents,
 } from "../storage/repository.ts";
-import type { AudioMetadata, PhotoAttachment } from "../storage/contracts.ts";
-import {
-  validateAudioPayload,
-  type StreamReply,
-} from "../../../providers/openrouter/transport.ts";
-import { capture, captureAsync } from "../../../utils/result.ts";
+import type { KeptRecording, PhotoAttachment } from "../storage/contracts.ts";
+import type { StreamReply } from "../../../providers/openrouter/transport.ts";
+import { discard, err, ok, type Result } from "../../../utils/result.ts";
+import { invariant } from "../../../utils/invariant.ts";
 
 // One chat as this app session works with it: its machine's runtime, its
 // draft, the model chosen for it, and the message being sent from it. All
-// it does is to its own chat; which chat is open is the workspace's.
+// it does is to its own chat; which chat is open is the workspace's. A
+// recording is the chat's draft's from the moment it ends, whatever the
+// screen shows (see `PersistentDraft`).
 
 export const DRAFT_UNSAVED =
   "Couldn’t save the message you were typing. Leaving the app will lose it.";
-const RECORDING_UNSAVED = "Couldn’t save the recording.";
 export const BUSY = "Another change is still being saved.";
 const NOT_SENT = "Couldn’t send";
+const SENDING = "A message is being sent.";
+const NO_RECORDING = "The draft holds no recording.";
 
 // What the app tells the person, which has no place of its own on screen: a
 // refusal in passing (a note), a refusal they must not miss (a notice), or
@@ -50,13 +57,19 @@ export type Told =
   | { kind: "notice"; title: string; reason: string }
   | { kind: "failure"; message: string; cause: Error };
 
-// A clip the composer hands over as Send is pressed, the session's from
-// then on: `read` gives its bytes, and `settled` is told once whether it was
-// saved as the draft's recording, after which the clip's file isn't needed.
-export type Clip = AudioMetadata & {
-  read: () => Promise<string>;
-  settled: (saved: boolean) => void;
-};
+// What a save of a draft that failed tells: `text` for its text.
+export function unsavedTold(failure: DraftFailure, text: string): Told {
+  return {
+    kind: "failure",
+    message: failure.operation === "save" ? text : RECORDING_UNSAVED,
+    cause: failure.cause,
+  };
+}
+
+// Why a message wasn't sent: a reason to tell, told already, or the chat
+// closing, with no composer left to tell it in.
+type NotSent =
+  { kind: "refused"; reason: string } | { kind: "told" } | { kind: "closing" };
 
 // A message to check: text and photos, or a recording.
 export type SendCheck =
@@ -76,6 +89,7 @@ export type SessionPorts = {
   facts: (model: string) => ModelFacts;
   now: () => number;
   tell: (told: Told) => void;
+  files: RecordingFiles;
   onList: (list: ChatList) => void;
   // The chat's phase changed.
   onPhase: () => void;
@@ -104,6 +118,8 @@ export class ChatSession {
   // commits, refused when the chat gives it back.
   private answering: ((result: TurnResult) => void) | null = null;
   private disposed = false;
+  // The chat is deleted.
+  private closed = false;
 
   constructor(
     conversation: Conversation,
@@ -131,8 +147,8 @@ export class ChatSession {
         writeLog: (keep, entries, sent, writtenModel, now) =>
           store.writeLog(id, keep, entries, sent, writtenModel, now),
         onList: ports.onList,
-        onSaved: (_, contents) => {
-          this.draft.show(contents);
+        onSaved: (message, contents) => {
+          this.draft.show(contents, message.audio !== null);
           this.answer("saved");
         },
         // The message never left the saved draft (see `PersistentDraft`).
@@ -157,7 +173,18 @@ export class ChatSession {
       },
       {
         initial: draft.recording,
-        remove: () => store.removeRecordingDraft(id),
+        keep: (kept) => store.keepRecording(id, kept),
+        save: async (kept) => {
+          const audio = await saveKeptRecording(store, ports.files, id, kept);
+          if (audio === null)
+            ports.tell({ kind: "note", text: RECORDING_LOST });
+          return audio;
+        },
+        remove: async (recording) => {
+          await store.removeRecordingDraft(id);
+          if (recording.kind === "file")
+            ports.files.remove(recording.kept.file);
+        },
       },
       () => draftHeld(this.chat),
     );
@@ -242,17 +269,27 @@ export class ChatSession {
     return step(pressed, command, now).refused;
   }
 
-  // Send pressed for `message`: whether the chat waits for it now. A draft
-  // holding one already, or not taking edits, refuses silently.
-  private press(message: SentPart): boolean {
-    if (!this.draft.editable || this.disposed) return false;
-    if (this.ports.apiKey() === null) {
-      this.reject(NOT_CONNECTED);
-      return false;
-    }
+  // Ends a send that stopped short: a reason is told, and the chat closing
+  // is dropped.
+  private unsent(result: { ok: false; error: NotSent }): TurnResult {
+    const { error } = result;
+    if (error.kind === "refused") this.reject(error.reason);
+    else if (error.kind === "closing")
+      discard(result, "The chat is closing: no composer is left to tell.");
+    return "refused";
+  }
+
+  // Send pressed for `message`: the chat waits for it now, unless refused.
+  private press(message: SentPart): Result<void, NotSent> {
+    if (this.disposed) return err({ kind: "closing" });
+    if (this.draft.sending) return err({ kind: "refused", reason: SENDING });
+    if (!this.draft.editable) return err({ kind: "refused", reason: BUSY });
+    if (this.ports.apiKey() === null)
+      return err({ kind: "refused", reason: NOT_CONNECTED });
     const refused = this.runtime.dispatch({ kind: "begin-send", message });
-    if (refused !== null) this.reject(refused);
-    return refused === null;
+    return refused === null
+      ? ok(undefined)
+      : err({ kind: "refused", reason: refused });
   }
   // The message being sent, now ready: saved once its write commits,
   // refused when the chat refuses it or gives it back.
@@ -264,21 +301,26 @@ export class ChatSession {
     this.reject(refused);
     return null;
   }
-  // The draft's text as edits left it, saved: unless it is, nothing is
-  // sent, and the failure is told.
-  private async saved(): Promise<boolean> {
+  // The draft as edits left it, saved, its recording's bytes too: unless it
+  // is, nothing is sent, and the failure is told.
+  private async saved(): Promise<Result<void, NotSent>> {
     await this.draft.edited();
     const flushed = await this.draft.flush();
-    if (!flushed.ok) this.failed(DRAFT_UNSAVED, flushed.error.cause);
-    return flushed.ok && !this.disposed;
+    if (!flushed.ok)
+      for (const failure of flushed.error)
+        this.ports.tell(unsavedTold(failure, DRAFT_UNSAVED));
+    if (this.disposed) return err({ kind: "closing" });
+    return flushed.ok ? ok(undefined) : err({ kind: "told" });
   }
 
   // Sends the draft's text and photos, as saved.
   async send(): Promise<TurnResult> {
-    if (!this.press("text")) return "refused";
+    const pressed = this.press("text");
+    if (!pressed.ok) return this.unsent(pressed);
     let sent: Promise<TurnResult> | null = null;
     try {
-      if (!(await this.saved())) return "refused";
+      const saved = await this.saved();
+      if (!saved.ok) return this.unsent(saved);
       const text = this.draft.value.text;
       const photos = this.draft.getPhotos();
       const issue =
@@ -299,69 +341,40 @@ export class ChatSession {
     return sent === null ? "refused" : sent;
   }
 
-  // Sends a recording: `clip`, saved as the draft's first, or else the
-  // draft's own, saved already, so its bytes are stored once however often
-  // it is sent. A clip is the session's from here, sent in this chat
-  // whatever is open, and told settled once whatever happens.
-  async sendRecording(clip: Clip | null): Promise<TurnResult> {
-    let saved = clip === null;
+  // Takes a recording just ended or picked: the draft's from here,
+  // whatever is open (see `PersistentDraft.keepRecording`). A failure is
+  // told; the recording stays the draft's, to be saved again.
+  async keepRecording(kept: KeptRecording) {
+    if (this.closed) {
+      this.ports.files.remove(kept.file);
+      return;
+    }
+    const written = await this.draft.keepRecording(kept);
+    if (!written.ok && !this.closed)
+      this.failed(RECORDING_UNSAVED, written.error.cause);
+  }
+
+  // Sends the draft's recording, its bytes saved first, as the draft's
+  // text is, so they are stored once however often it is sent.
+  async sendRecording(): Promise<TurnResult> {
+    const pressed = this.press("recording");
+    if (!pressed.ok) return this.unsent(pressed);
     let sent: Promise<TurnResult> | null = null;
-    let pressed = false;
     try {
-      if (clip === null && this.draft.getRecording() === null) return "refused";
-      pressed = this.press("recording");
-      if (!pressed) return "refused";
-      if (clip !== null) {
-        await this.draft.edited();
-        saved = await this.stage(clip);
-        if (!saved) return "refused";
-      }
-      if (!(await this.saved())) return "refused";
+      const saved = await this.saved();
+      if (!saved.ok) return this.unsent(saved);
+      // Discarded before Send was pressed, or its file gone, which is told.
       const recording = this.draft.getRecording();
-      if (recording === null) return "refused";
-      sent = this.dispatch({ kind: "send-recording", audio: recording });
+      if (recording === null) return this.reject(NO_RECORDING);
+      invariant(
+        recording.kind === "saved",
+        "A saved draft holds its recording's bytes, and a draft holding a recording takes no other.",
+      );
+      sent = this.dispatch({ kind: "send-recording", audio: recording.audio });
     } finally {
-      if (clip !== null && !saved) clip.settled(false);
-      if (pressed && sent === null) this.runtime.dispatch({ kind: "unsent" });
+      if (sent === null) this.runtime.dispatch({ kind: "unsent" });
     }
     return sent === null ? "refused" : sent;
-  }
-  // Reads `clip` and saves it as the draft's recording: whether it was,
-  // which, saved or not, is told to the clip.
-  private async stage(clip: Clip): Promise<boolean> {
-    const data = await clip.read();
-    const audio = { ...clip, data };
-    const valid = capture([Error], () => validateAudioPayload(audio));
-    if (!valid.ok) {
-      this.reject(valid.error.message);
-      return false;
-    }
-    const durationMillis = clip.durationMillis ?? null;
-    const issue = this.sendIssue(this.chat, {
-      kind: "recording",
-      format: clip.format,
-      encodedLength: data.length,
-      durationMillis,
-    });
-    if (issue !== null) {
-      this.reject(issue);
-      return false;
-    }
-    if (this.disposed) return false;
-    const staged = await captureAsync([Error], () =>
-      this.ports.store.stageRecording(this.id, data, {
-        format: clip.format,
-        durationMillis,
-        levels: clip.levels !== undefined ? summarizeLevels(clip.levels) : null,
-      }),
-    );
-    if (!staged.ok) {
-      this.failed(RECORDING_UNSAVED, staged.error);
-      return false;
-    }
-    this.draft.showRecording(staged.value);
-    clip.settled(true);
-    return true;
   }
 
   // Runs a command that makes requests; its refusal, or null when it was
@@ -438,13 +451,19 @@ export class ChatSession {
   // after. A message no write took is given back; it never left the draft.
   async close() {
     this.disposed = true;
+    this.closed = true;
     await this.runtime.dispose();
     this.answer("refused");
     this.draft.close();
+    // A recording still in its file had its row deleted with the chat.
+    await this.draft.settled();
+    const recording = this.draft.getRecording();
+    if (recording?.kind === "file")
+      this.ports.files.remove(recording.kept.file);
   }
 
-  // Closes the chat as the app does, saving the draft first: whether it
-  // was saved.
+  // Closes the chat as the app does, saving its draft first, its
+  // recording's bytes too: what stayed unsaved.
   async dispose() {
     this.disposed = true;
     await this.runtime.dispose();

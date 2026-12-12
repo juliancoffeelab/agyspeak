@@ -21,7 +21,7 @@ import { PhotoCamera } from "./PhotoCamera";
 import { AttachmentMenu } from "./AttachmentMenu";
 import { edited, usePhotoAttachments } from "./usePhotoAttachments";
 import { recordingSeconds } from "./runtime/compaction";
-import type { PhotoReference } from "./storage/contracts";
+import type { KeptRecording, PhotoReference } from "./storage/contracts";
 import { notify } from "../../ui/notice/ConfirmDialog";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
@@ -36,7 +36,7 @@ import {
 import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
-import type { Clip, SendCheck } from "./runtime/session";
+import type { SendCheck } from "./runtime/session";
 import { LiveAudioWaveform, audioLength } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
@@ -84,7 +84,8 @@ function Composer({
         const refused = session.command({ kind: "stop" });
         if (refused !== null) showToast({ kind: "note", text: refused });
       }}
-      onSendRecording={(clip) => session.sendRecording(clip)}
+      onKeepRecording={(kept) => void session.keepRecording(kept)}
+      onSendRecording={() => session.sendRecording()}
       onSent={onSent}
     />
   );
@@ -161,8 +162,10 @@ type Props = {
   pending: boolean;
   onSendText: () => Promise<TurnResult>;
   onStopReply: () => void;
-  // Sends a clip just recorded, or else the draft's recording.
-  onSendRecording: (clip: Clip | null) => Promise<TurnResult>;
+  // Takes a recording just ended or picked for the chat's draft.
+  onKeepRecording: (kept: KeptRecording) => void;
+  // Sends the draft's recording, its bytes saved first.
+  onSendRecording: () => Promise<TurnResult>;
   // A message sent from here is saved.
   onSent: () => void;
 };
@@ -179,24 +182,25 @@ function DraftComposer({
   pending,
   onSendText,
   onStopReply,
+  onKeepRecording,
   onSendRecording,
   onSent,
 }: Props) {
   const colors = useColors();
   const { budget } = useChatModel();
   const recording = useRecording(active);
-  // The draft's recording, saved; a clip just recorded is the session's
-  // until it is sent, which saves it here first.
-  const saved = useSyncExternalStore(draft.subscribe, draft.getRecording);
+  // The draft's recording, its bytes saved or still in its file, which a
+  // failure may leave them in until saved again.
+  const held = useSyncExternalStore(draft.subscribe, draft.getRecording);
+  const heldAudio =
+    held === null ? null : held.kind === "saved" ? held.audio : held.kept;
   // While a message is sent from the draft, what it holds is the message's:
   // nothing of it is shown or edited, and the field's text is left as it
   // is, cleared once the message is saved.
   const sending = useSyncExternalStore(draft.subscribe, () => draft.sending);
   // A text send here: its field stays hidden until it is cleared.
   const [clearing, setClearing] = useState(false);
-  // A clip being read and saved shows as it is sent, as before its chat
-  // holds it.
-  const hidden = (sending && recording.state.phase !== "sending") || clearing;
+  const hidden = sending || clearing;
   const images = usePhotoAttachments(active, draft);
   const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<TextInputInstance>(null);
@@ -256,9 +260,11 @@ function DraftComposer({
     if (result === "saved" && aliveRef.current) onSent();
   }
   async function send() {
-    if (saved !== null) sent(await onSendRecording(null));
-    else if (hasAudio) sent(await recording.send(onSendRecording));
-    else {
+    if (hasAudio) {
+      // Sent as it is recorded, the recording ends first.
+      if (capture.phase === "recording") await recording.finish();
+      sent(await onSendRecording());
+    } else {
       setClearing(true);
       try {
         // Saved, the field shows what the write left in the draft: nothing,
@@ -281,8 +287,7 @@ function DraftComposer({
   }
 
   const capture = recording.state;
-  const hasAudio =
-    saved !== null || capture.phase === "recording" || capture.clip !== null;
+  const hasAudio = held !== null || capture.phase === "recording";
   const shownAudio = hasAudio && !hidden;
   const canSend = hasAudio || hasText || images.photos.length > 0;
   // With nothing typed or attached the primary button records.
@@ -290,21 +295,24 @@ function DraftComposer({
     ? null
     : !canSend || hasAudio
       ? sendIssue(
-          saved !== null
+          held?.kind === "saved"
             ? {
                 kind: "recording",
-                format: saved.format,
-                encodedLength: saved.encodedLength,
-                durationMillis: saved.durationMillis,
+                format: held.audio.format,
+                encodedLength: held.audio.encodedLength,
+                durationMillis: held.audio.durationMillis,
               }
             : {
                 kind: "recording",
-                format: capture.clip?.format ?? "m4a",
+                format: held?.kept.format ?? "m4a",
                 // Not saved yet, its size is unknown: a recording's length
-                // is its duration, and a picked file's is checked as it is
-                // saved.
+                // is its duration, and a picked file's size was checked as
+                // it was handed over.
                 encodedLength: 0,
-                durationMillis: capture.durationMillis,
+                durationMillis:
+                  held !== null
+                    ? held.kept.durationMillis
+                    : capture.durationMillis,
               },
         )
       : textIssue;
@@ -323,7 +331,8 @@ function DraftComposer({
         });
         return;
       }
-      sent(await recording.attach(onSendRecording));
+      if (await recording.attach(onKeepRecording))
+        sent(await onSendRecording());
     } else await images.pick(source);
   }
   const blocked =
@@ -331,7 +340,6 @@ function DraftComposer({
     working ||
     images.picking ||
     capture.phase === "preparing" ||
-    capture.phase === "sending" ||
     hidden;
   // A send stays in progress until its message is saved, and Stop is how
   // one that waits for room is taken back, so only `disabled` blocks Stop.
@@ -410,7 +418,7 @@ function DraftComposer({
           }
           disabled={blocked || pending}
           onPress={() => {
-            if (saved !== null)
+            if (held !== null)
               void run(async () => {
                 edited(
                   await draft.removeRecording(),
@@ -435,17 +443,16 @@ function DraftComposer({
           <View style={styles.recording}>
             <View style={styles.wave}>
               <LiveAudioWaveform
-                levels={saved !== null ? (saved.levels ?? []) : capture.levels}
+                levels={
+                  heldAudio !== null ? (heldAudio.levels ?? []) : capture.levels
+                }
                 color={colors.text}
               />
             </View>
             <Text style={[styles.timer, { color: colors.muted }]}>
-              {saved !== null
-                ? audioLength(saved.durationMillis, saved.format)
-                : audioLength(
-                    capture.durationMillis,
-                    capture.clip?.format ?? "m4a",
-                  )}
+              {heldAudio !== null
+                ? audioLength(heldAudio.durationMillis, heldAudio.format)
+                : audioLength(capture.durationMillis, "m4a")}
             </Text>
           </View>
         )}
@@ -493,7 +500,7 @@ function DraftComposer({
             else if (canSend) void run(send, "Couldn’t send the message.");
             else {
               Keyboard.dismiss();
-              void recording.start(recordingSeconds(budget));
+              void recording.start(recordingSeconds(budget), onKeepRecording);
             }
           }}
           style={({ pressed }) => [

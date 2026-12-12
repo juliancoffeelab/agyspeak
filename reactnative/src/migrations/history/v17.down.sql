@@ -9,8 +9,9 @@
 -- Lost: a chat whose reply was discarded also ends on its message, and so
 -- reads at version 16 as failed, and upgrades with the failed reply back.
 --
--- It drops the drafts' recordings. Lost: a recording given back to a draft;
--- version 16 deletes its media row at its next start.
+-- It drops the drafts' recordings. Lost: a recording given back to a draft,
+-- or kept by a draft; version 16 deletes the media row of one saved at its
+-- next start, and the file of one not saved yet stays in the cache.
 --
 -- It moves the drafts' photos out of `media` back into `draft_photos`, in
 -- the order they were attached. Lost: their ids, renumbered from 1.

@@ -400,7 +400,7 @@ test("a recording and its levels are sent and survive a failure and its retry", 
   }
 });
 
-test("a file too long for the model, its length unknown, is refused before it is saved", async () => {
+test("a file too long for the model, its length unknown, is kept in the draft and its send refused", async () => {
   // Its size is what its length is taken from: a little over the share.
   const { message } = chatBudget(CONTEXT_FLOOR);
   let data = "AAAA";
@@ -409,15 +409,24 @@ test("a file too long for the model, its length unknown, is refused before it is
   const { sqlite, requests, told, workspace } = await setup();
   try {
     assert.equal(
-      await sendAudio(workspace, { data, format: "mp3" }),
+      await sendAudio(workspace, {
+        data,
+        format: "mp3",
+        durationMillis: null,
+        levels: null,
+      }),
       "refused",
     );
     assert.deepEqual(told, [
       { kind: "notice", title: "Couldn’t send", reason: RECORDING_TOO_LONG },
     ]);
-    assert.equal(workspace.state.getState().open.draft.getRecording(), null);
-    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n, 0);
+    const { draft } = workspace.state.getState().open;
+    assert.equal(draft.getRecording()?.audio.encodedLength, data.length);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n, 1);
     assert.equal(requests.length, 0);
+    // Theirs to send to another model, or to discard.
+    assert.equal((await draft.removeRecording()).ok, true);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM media").get().n, 0);
   } finally {
     await workspace.dispose();
     sqlite.close();

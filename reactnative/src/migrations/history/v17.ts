@@ -5,8 +5,9 @@ import * as v16 from "./v16.ts";
 
 // Version 17: a reply being written is saved as one the app closed on
 // before it finished, until the reply ends; a log ending on a message is one
-// whose reply was discarded. A draft may hold a recording, and its photos
-// are saved in `media` when attached. Entries are as they were.
+// whose reply was discarded. A draft may hold a recording, by its file until
+// its bytes are saved in `media`, and its photos are saved in `media` when
+// attached. Entries are as they were.
 export const version = 17;
 
 const text = z.string();
@@ -26,14 +27,17 @@ export const rows = {
     height: z.number().int(),
     encoded_length: count,
   }),
-  // The recording a chat's draft holds, saved as `media` row `media_id`
-  // for a message sending it, which takes it from the draft once written.
-  // `levels` is the JSON array of its loudness bars, or null.
+  // The recording a chat's draft holds: in its `file` (a URI) from the
+  // moment it ends, until its bytes are saved as `media` row `media_id`,
+  // with their `encoded_length`, for a message sending it, which takes it
+  // from the draft once written. Exactly one of `file` and `media_id` is
+  // set. `levels` is the JSON array of its loudness bars, or null.
   draft_recordings: z.object({
     chat_key: text,
-    media_id: key,
+    file: text.nullable(),
+    media_id: key.nullable(),
     format: text,
-    encoded_length: count,
+    encoded_length: count.nullable(),
     duration_millis: count.nullable(),
     levels: text.nullable(),
   }),
@@ -87,11 +91,14 @@ export const upgrade: v15.Statement[] = [
   {
     sql: `CREATE TABLE draft_recordings (
     chat_key TEXT PRIMARY KEY NOT NULL,
-    media_id INTEGER NOT NULL UNIQUE,
+    file TEXT UNIQUE,
+    media_id INTEGER UNIQUE,
     format TEXT NOT NULL,
-    encoded_length INTEGER NOT NULL,
+    encoded_length INTEGER,
     duration_millis INTEGER,
-    levels TEXT CHECK (levels IS NULL OR json_valid(levels))
+    levels TEXT CHECK (levels IS NULL OR json_valid(levels)),
+    CHECK ((file IS NULL) = (media_id IS NOT NULL)),
+    CHECK ((media_id IS NULL) = (encoded_length IS NULL))
   )`,
     params: [],
   },
