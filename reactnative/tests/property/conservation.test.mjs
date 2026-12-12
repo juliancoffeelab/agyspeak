@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import fc from "fast-check";
 import { assertBatch, unreached } from "../helpers/seed.mjs";
@@ -24,19 +31,46 @@ import { createAudioArbiter } from "../../src/device/audio.ts";
 // Nothing the person enters is lost or doubled. Whatever happens to a chat,
 // every text they typed and every photo or recording they attached is in
 // exactly one place: a chat's saved log, a chat's draft (its text, photos
-// and recording as saved), or the composer's unsent clip; or it was removed by their own action: clearing
-// or deleting text, removing a draft photo, dropping a clip or the draft's
-// recording, deleting the chat.
+// and recording as saved, or text it holds that no save has made durable
+// yet), or the composer's unsent clip; or it was removed
+// by their own action: clearing or deleting text, removing a draft photo,
+// dropping a clip or the draft's recording, deleting the chat. A finished
+// clip is theirs from the moment it exists: once the composer holding it
+// has gone, as another chat opens or the app closes, it is in its chat's
+// draft or log. Only what the app never took is not counted: an edit it
+// refused, a photo past the draft's limit.
 //
 // The workspace runs on real SQLite with the app's own draft and recording
 // session around it, driven as the composer drives them. Each thing entered
 // is one item, known by a mark no other item has, so two equal texts are
 // two items: a text by a token typed into the draft, a photo or recording
-// by its bytes. After every step the items are counted where they are; a
-// restart disposes the workspace and opens the same database again, after
-// which only the disk is counted. The open draft shows exactly what it has
-// saved at every step, a message being sent from it included, and a message
-// written from a draft names exactly the photos that draft lists.
+// by its bytes. After every step the items are counted where they are, as
+// the app left them: what is on disk is what it saved, and a draft's text
+// is counted as the draft holds it. A draft with nothing unsaved holds the
+// text it saved. A restart disposes the workspace and opens the same
+// database again, after which everything is on disk. The open draft shows
+// exactly the photos and recording it has saved at every step, a message
+// being sent from it included, and a message written from a draft names
+// exactly the photos that draft lists.
+//
+// The process can also die: nothing closes, and the app opens again on
+// the disk as it was. That is the one loss allowed, and only of what, as
+// it died, had never been on disk and was text a live draft held unsaved,
+// carried by a storage call not yet committed, or a clip not saved as its
+// draft's recording (see `crash`). Text erased since its draft's last save
+// is there again. The disk is the database file and the recordings'
+// files, and each durable effect on it, a transaction committed or a file
+// written or deleted, is a point the process may die at: SQLite is
+// trusted to be atomic, a transaction not committed as the process died
+// being as if never begun, so there are no others. At every point, what
+// dying there would keep is checked; some points are opened as the app
+// opens after dying (see `probe`), and a `kill` dies at one of the last
+// step's points or now, and the run goes on from there.
+//
+// Any commit can fail, as a full disk fails it: each step says which of
+// its commits does, the app closing included. What it carried stays where
+// it was, and the failure is told; a save that fails as the app closes
+// may lose what it carried, once told. Time passes as a run says.
 //
 // Storage can be held, as replies are: while it is, each call the store is
 // asked parks, and parked calls run one at a time, oldest first, as the
@@ -63,6 +97,9 @@ const FILLER = (() => {
 })();
 const TOKEN = /⟦\d+⟧/g;
 const typed = (text) => /⟦\d+⟧/.test(text);
+// The marks of the items typed into `text`.
+const marksIn = (text) =>
+  (text.match(TOKEN) ?? []).map((token) => token.slice(1, -1));
 // A recording as long as a message may be, for the same.
 const LONG_RECORDING = (() => {
   let seconds = 1;
@@ -79,8 +116,73 @@ const LONG_RECORDING = (() => {
 const DRAFT_UNSAVED =
   "Couldn’t save the message you were typing. Leaving the app will lose it.";
 
+// Time, which moves only as a run says, after each step: the draft's
+// autosave, the app's clock and a reply's frames run on it, from 0 at each
+// run's start.
+let clock = null;
+const TIMED = ["setTimeout", "Date"];
+
+// How many of a run's durable effects are opened as the app opens after
+// dying there, drawn from all of them: every one in a run with no more.
+const PROBES = 6;
+// The error a failed commit throws, as a full disk fails it.
+const FULL = "database or disk is full";
+// The store's calls that remove what they carry: the person's removals.
+const REMOVING = new Set([
+  "removePhotoDraft",
+  "removeRecordingDraft",
+  "remove",
+]);
+// The way a run opens first.
+const FIRST = {
+  openAt: null,
+  recording: false,
+  interrupted: false,
+  makingRoom: false,
+  on: "a first reply",
+};
+
+// Numbers drawn from `seed`, the same each time.
+const drawn = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+// Whether `value` holds `error`, as a property or a cause, at any depth.
+const holds = (value, error, seen = new Set()) => {
+  if (value === error) return true;
+  if (value === null || typeof value !== "object" || seen.has(value))
+    return false;
+  seen.add(value);
+  if (value instanceof Error && holds(value.cause, error, seen)) return true;
+  return Object.values(value).some((inner) => holds(inner, error, seen));
+};
+
+// The database file `file` as it is, to be put back with `restore`.
+const snapshot = (file) => ({
+  db: readFileSync(file),
+  wal: existsSync(`${file}-wal`) ? readFileSync(`${file}-wal`) : null,
+});
+// Removes database `file` with its write-ahead log and shared memory.
+const removed = (file) => {
+  for (const suffix of ["", "-wal", "-shm"])
+    rmSync(`${file}${suffix}`, { force: true });
+};
+const restore = (taken, file) => {
+  removed(file);
+  writeFileSync(file, taken.db);
+  if (taken.wal) writeFileSync(`${file}-wal`, taken.wal);
+};
+const copied = (items) =>
+  new Map([...items].map(([mark, item]) => [mark, { ...item }]));
+
 const directory = mkdtempSync(join(tmpdir(), "agyspeak-conservation-"));
 process.on("exit", () => rmSync(directory, { recursive: true, force: true }));
+// A run stopped by a signal goes by its exit too, so leaves no files.
+for (const signal of ["SIGINT", "SIGTERM"])
+  process.once(signal, () => process.exit(1));
 let databases = 0;
 
 // How often each path that moves something was taken, over every run.
@@ -109,6 +211,22 @@ const REACHED = {
   "a send refused when its draft can't be saved": 0,
   "a file read finished after another chat opened, before its composer left": 0,
   "a sent recording's composer left before its file was read": 0,
+  "a finished clip never sent, its composer left as another chat opened": 0,
+  "a finished clip never sent, its composer left as the app closed": 0,
+  "a clip refused after its composer left": 0,
+  "a draft's save failed": 0,
+  // The process killed, by what it lost or was doing.
+  "killed with typing unsaved": 0,
+  "killed with a storage call parked": 0,
+  "killed with a clip not saved as its draft's recording": 0,
+  "killed as a message is made ready to send": 0,
+  "killed while a reply is written": 0,
+  "dying with a photo's save not yet committed": 0,
+  "killed between two durable effects of one step": 0,
+  "a crash's disk reopened": 0,
+  "a commit failed": 0,
+  "a commit failed as the app closed": 0,
+  "two drafts unsaved as the app closed, a save of them failing": 0,
 };
 
 // Counted for the record, not required: no order the app makes reaches it.
@@ -205,6 +323,12 @@ const action = fc.oneof(
     arbitrary: fc.record({ t: fc.constant("delete"), pick: fc.nat() }),
   },
   { weight: 1, arbitrary: fc.constant({ t: "restart" }) },
+  // The process dies, at a durable effect of the step before or now, and
+  // the app opens again.
+  {
+    weight: 2,
+    arbitrary: fc.record({ t: fc.constant("kill"), at: fc.nat() }),
+  },
   // Storage held: what is asked of it from now parks, until released, and
   // so does a recording's file read, released on its own.
   { weight: 5, arbitrary: fc.constant({ t: "hold" }) },
@@ -254,12 +378,30 @@ const action = fc.oneof(
   // another chat opened: what is released next, and when the composer
   // goes, is left to the actions after it.
   // With `read`, the chat opens, and then the file read finishes before
-  // the composer goes.
+  // the composer goes. With `fail`, the recording's save fails.
   {
     weight: 2,
-    arbitrary: fc.record({ t: fc.constant("late-read"), read: fc.boolean() }),
+    arbitrary: fc.record({
+      t: fc.constant("late-read"),
+      read: fc.boolean(),
+      fail: fc.boolean(),
+    }),
   },
+  // A message answered, text typed after it, and a new chat opened with
+  // that draft's save failing: the draft is kept unsaved with its chat, to
+  // be saved again as the app closes. Two of them leave two chats so.
+  { weight: 4, arbitrary: fc.constant({ t: "strand" }) },
 );
+// A commit that fails, by its order among the writes of a step, or none.
+const failing = (none) =>
+  fc.nat({ max: none + 5 }).map((n) => (n >= none ? n - none : null));
+// A step: what is done, how long passes after it, and which of its
+// commits fails.
+const step = fc.record({
+  do: action,
+  wait: fc.oneof(fc.constant(0), fc.nat({ max: 1000 })),
+  fails: failing(42),
+});
 const crowd = ({ photo, typed, end }) =>
   [
     "type-long",
@@ -292,10 +434,12 @@ const settle = async () => {
 const base64 = (text) => Buffer.from(text).toString("base64");
 
 class Run {
-  constructor() {
+  constructor(seed) {
+    clock.reset();
+    clock.enable({ apis: TIMED, now: 0 });
     this.file = join(directory, `${databases++}.db`);
-    // Every item entered, by its mark: removed by the person, or "left"
-    // when the composer holding it went away (see `leave`).
+    // Every item entered, by its mark: "removed" once the person removed
+    // it, or the app never took it.
     this.items = new Map();
     this.marks = 0;
     this.byData = new Map();
@@ -322,33 +466,135 @@ class Run {
     // Another chat is open, and the composer of the one before is still to
     // go (see `unmount`).
     this.leaving = false;
-    // The chats deleted: what was entered in one is removed with it.
-    this.deleted = new Set();
+    // What each chat being deleted held as its deletion ran, by chat:
+    // removed with it (see `delete`).
+    this.removing = new Map();
     // How many times a chat was opened, and that count as each draft's
     // message was sent.
     this.opens = 0;
     this.sentAt = new Map();
-    // The clips whose file was read for their send, and those whose save as
-    // their draft's recording was asked of storage, by mark: from then on
-    // the save goes on whatever closes.
+    // The clips whose file was read for their send, by mark.
     this.fileRead = new Set();
+    // The next save of a recording as its draft's fails.
+    this.stageFails = false;
+    // The recording sessions of composers gone.
+    this.gone = new WeakSet();
+    // The clips handed to a chat and not yet told saved or not, and the
+    // one being picked, by mark.
     this.staging = new Set();
+    this.picking = null;
+    // The recordings' files on disk: their data, by mark.
+    this.files = new Map();
+    // The store's calls not yet settled, each with what it carries; the
+    // one being made, and the one whose storage runs.
+    this.calls = new Set();
+    // What removals committed took off the disk, by mark: removed, though
+    // the call that did may have settled before its answer is seen.
+    this.removed = new Set();
+    this.calling = null;
+    this.running = null;
+    // The durable effects so far, the current step's and the one's before
+    // it, each with what dying just after it would leave (see `effect`).
+    this.effects = 0;
+    this.thisStep = [];
+    this.lastStep = [];
+    this.snapshots = true;
+    // The effects to open as the app opens after dying there.
+    this.sample = [];
+    this.random = drawn(seed);
+    // The chat ids issued.
+    this.issued = 0;
+    // What the app opens as, while it opens.
+    this.starting = null;
+    // What dying at an effect would lose that it may not.
+    this.violations = [];
+    // The step, and which of its commits fails, counting them.
+    this.stepAt = "start";
+    this.failAt = null;
+    this.writes = 0;
+    // Commits failed and not yet found told, and the errors the composer,
+    // as the app's screens do, told from what it was given back.
+    this.unseen = [];
+    this.heard = new Set();
+    // What the commits that failed as the app closed carried, by mark.
+    this.closing = false;
+    // The chats whose draft's save failed as the app closed.
+    this.failedDrafts = new Set();
+    this.failedMarks = new Set();
   }
 
   // A call to the store that parks while storage is held, or while an
   // older call is parked, which it may not overtake.
-  park(store, name) {
+  // A call to a store of a process killed never ends (see `kill`).
+  // Each call is known until it settles, with what it carries.
+  park(store, name, life) {
     const call = store[name].bind(store);
     store[name] = (...args) => {
-      if (!this.holding && this.parked.length === 0) return call(...args);
-      return new Promise((resolve) =>
-        this.parked.push(() => {
-          const done = call(...args);
-          resolve(done);
-          return done;
-        }),
-      );
+      if (life.dead) return new Promise(() => {});
+      const issued = {
+        name,
+        marks: this.carried(name, args),
+        // The chat whose draft it saves.
+        draft: name === "saveDraft" ? args[0] : null,
+        committed: false,
+      };
+      this.calls.add(issued);
+      const made = () => {
+        this.calling = issued;
+        try {
+          return call(...args);
+        } finally {
+          this.calling = null;
+        }
+      };
+      const done =
+        !this.holding && this.parked.length === 0
+          ? made()
+          : new Promise((resolve) =>
+              this.parked.push(() => {
+                const ran = made();
+                resolve(ran);
+                return ran;
+              }),
+            );
+      const settled = () => this.calls.delete(issued);
+      done.then(settled, settled);
+      return done;
     };
+  }
+
+  // The mark of the media saved under `key`, if an item's.
+  markOf(key) {
+    const row = this.query.media.get(Number(key));
+    return row ? this.byData.get(row.data) : undefined;
+  }
+
+  // What store call `name` with `args` carries, as of when it is asked:
+  // the marks of the text, photos and recordings in it. A removal carries
+  // what it removes; a chat's deletion, what the chat holds as it runs.
+  carried(name, args) {
+    if (name === "remove") return () => this.removing.get(args[0]) ?? [];
+    const marks = new Set();
+    const keyed = (key) => {
+      const mark = this.markOf(key);
+      if (mark) marks.add(mark);
+    };
+    const visit = (value) => {
+      if (typeof value === "string") {
+        for (const mark of marksIn(value)) marks.add(mark);
+        if (this.byData.has(value)) marks.add(this.byData.get(value));
+      } else if (Array.isArray(value)) value.forEach(visit);
+      else if (value !== null && typeof value === "object")
+        for (const [field, inner] of Object.entries(value))
+          if (field === "key") keyed(inner);
+          else visit(inner);
+    };
+    if (name === "removePhotoDraft") keyed(args[1]);
+    else if (name === "removeRecordingDraft") {
+      const row = this.query.recording.get(args[0]);
+      if (row) keyed(row.media_id);
+    } else visit(args);
+    return () => marks;
   }
 
   // Runs the oldest parked call to its end.
@@ -363,22 +609,33 @@ class Run {
   }
 
   // A recording's file read: parks while storage is held, or while an
-  // older read is parked.
-  readFile(mark, data) {
-    if (!this.holding && this.reads.length === 0) {
+  // older read is parked. It fails as a read does if the file is gone.
+  readFile(mark) {
+    const read = () => {
+      if (!this.files.has(mark)) throw new Error("No such file");
       this.fileRead.add(mark);
-      return Promise.resolve(data);
-    }
-    return new Promise((resolve) =>
+      return this.files.get(mark);
+    };
+    if (!this.holding && this.reads.length === 0)
+      return new Promise((resolve) => resolve(read()));
+    return new Promise((resolve, reject) =>
       this.reads.push(() => {
         if (this.leaving)
           REACHED[
             "a file read finished after another chat opened, before its composer left"
           ]++;
-        this.fileRead.add(mark);
-        resolve(data);
+        try {
+          resolve(read());
+        } catch (error) {
+          reject(error);
+        }
       }),
     );
+  }
+
+  // A recording's file deleted, by the composer of a process alive.
+  unlink(uri) {
+    if (this.files.delete(uri)) this.effect("a recording's file deleted");
   }
 
   // The oldest parked file read finishes.
@@ -400,8 +657,13 @@ class Run {
   }
 
   // Another chat is open: the composer before it goes as React commits
-  // that, which a parked file read may finish before.
+  // that, which a parked file read may finish before. The chat open still,
+  // as when it couldn't be left or was opened again, keeps its composer.
   opened() {
+    if (this.controller.state.getState().open === this.shown) {
+      this.switching = false;
+      return;
+    }
     if (this.reads.length > 0) this.leaving = true;
     else this.unmount();
   }
@@ -411,7 +673,7 @@ class Run {
     if (!this.leaving && !this.switching) return;
     this.leaving = false;
     this.switching = false;
-    this.leave(false);
+    this.leave("opened");
     this.compose();
   }
 
@@ -472,9 +734,48 @@ class Run {
     assert.equal(failure.cause, this.injected);
   }
 
-  async start(openAt) {
+  // The app opens at the chat `stopped` names, as it stopped (see
+  // `stopping`). Its own writes as it opens don't fail.
+  async start(stopped) {
+    this.starting = stopped;
+    this.held = new Set();
+    this.session = null;
+    this.calls.clear();
+    const failAt = this.failAt;
+    this.failAt = null;
     const { store, sqlite } = connect(this.file);
     await store.initialize();
+    // As the app's random ids, no id is issued twice in a run: the test
+    // store's count starts again with each connection, and would give a
+    // new chat the id of one deleted, whose late writes would land in it.
+    const taken = sqlite.prepare("SELECT 1 FROM chats WHERE id = ?");
+    store.createId = () => {
+      for (;;) {
+        const id = ++this.issued === 1 ? "chat" : `chat-${this.issued}`;
+        if (!taken.get(id)) return id;
+      }
+    };
+    this.sqlite = sqlite;
+    // What is on disk is read as another connection sees it: committed,
+    // not what the app's open transaction has written so far.
+    const reader = new DatabaseSync(this.file, { readOnly: true });
+    this.reader = reader;
+    this.query = {
+      chat: reader.prepare("SELECT 1 FROM chats WHERE id = ?"),
+      entries: reader.prepare("SELECT chat_id, body FROM entries"),
+      drafts: reader.prepare("SELECT chat_key, text FROM drafts"),
+      photos: reader.prepare("SELECT chat_key, media_id FROM draft_photos"),
+      recordings: reader.prepare(
+        "SELECT chat_key, media_id FROM draft_recordings",
+      ),
+      recording: reader.prepare(
+        "SELECT media_id FROM draft_recordings WHERE chat_key = ?",
+      ),
+      media: reader.prepare("SELECT data FROM media WHERE id = ?"),
+      changes: sqlite.prepare("SELECT total_changes() AS n"),
+    };
+    const life = { dead: false };
+    this.journal(store, sqlite, life);
     const write = store.writeLog.bind(store);
     store.writeLog = (...args) => {
       if (this.full) {
@@ -502,18 +803,27 @@ class Run {
       return write(...args);
     };
     const saveDraft = store.saveDraft.bind(store);
-    store.saveDraft = (...args) =>
-      this.draftFull ? this.inject("disk full") : saveDraft(...args);
-    for (const name of STORE_CALLS) this.park(store, name);
-    // Asked, a recording's save goes on, parked or not.
-    const stage = store.stageRecording;
-    store.stageRecording = (...args) => {
-      this.staging.add(this.byData.get(args[1]));
-      return stage(...args);
+    store.saveDraft = (...args) => {
+      if (this.draftFull) return this.inject("disk full");
+      return saveDraft(...args);
     };
+    const stage = store.stageRecording.bind(store);
+    store.stageRecording = (...args) => {
+      if (!this.stageFails) return stage(...args);
+      this.stageFails = false;
+      return this.inject("disk full");
+    };
+    // What the chat holds as its deletion runs, read in storage's order
+    // just before it.
+    const remove = store.remove.bind(store);
+    store.remove = (id) => {
+      void store.db.run(async () => this.removing.set(id, this.within(id)));
+      return remove(id);
+    };
+    for (const name of STORE_CALLS) this.park(store, name, life);
+    this.life = life;
     const port = replies();
     this.store = store;
-    this.sqlite = sqlite;
     this.requests = port.requests;
     // What the workspace told, oldest first.
     this.tellings = [];
@@ -524,12 +834,222 @@ class Run {
       models: { contextLength: () => CONTEXT_FLOOR },
       tell: (told) => this.tellings.push(told),
     });
+    // A failure shown, however briefly, is told.
+    const heard = new WeakSet();
+    const listen = (state) => {
+      this.notice([state.openFailure, state.chatsFailure]);
+      for (const session of this.controller.sessions.values())
+        if (!heard.has(session)) {
+          heard.add(session);
+          this.notice(session.view.getState().chat.phase);
+          session.view.subscribe((view) => this.notice(view.chat.phase));
+        }
+    };
     this.controller.state.subscribe((state, previous) => {
       if (state.open !== previous.open) this.opens++;
+      listen(state);
     });
-    if (openAt !== null) await this.controller.select(openAt);
-    this.held = new Set();
+    listen(this.controller.state.getState());
+    if (stopped.openAt !== null) await this.controller.select(stopped.openAt);
     this.compose();
+    this.failAt = failAt;
+    this.starting = null;
+  }
+
+  // Every commit goes through here: one that fails, as its step says, or
+  // a durable effect. Each is known by the store call whose storage runs
+  // it. A transaction that changed nothing is no write.
+  journal(store, sqlite, life) {
+    const exec = sqlite.exec.bind(sqlite);
+    const changes = () => this.query.changes.get().n;
+    let seen = changes();
+    sqlite.exec = (sql) => {
+      if (sql === "ROLLBACK") {
+        exec(sql);
+        seen = changes();
+        return;
+      }
+      if (sql !== "COMMIT") {
+        if (sql.includes("BEGIN") && changes() !== seen)
+          this.violations.push(`a write outside a transaction, before ${sql}`);
+        return exec(sql);
+      }
+      if (changes() === seen || life.dead) return exec(sql);
+      const call = this.running;
+      if (this.failAt !== null && this.writes++ === this.failAt) {
+        this.failAt = null;
+        const error = new Error(FULL);
+        this.unseen.push({ error, call: call?.name ?? "unknown" });
+        REACHED["a commit failed"]++;
+        if (this.closing) {
+          REACHED["a commit failed as the app closed"]++;
+          for (const mark of call?.marks() ?? []) this.failedMarks.add(mark);
+          if (call?.draft) this.failedDrafts.add(call.draft);
+        }
+        if (call?.name === "saveDraft") REACHED["a draft's save failed"]++;
+        throw error;
+      }
+      exec(sql);
+      seen = changes();
+      if (call) call.committed = true;
+      if (call && REMOVING.has(call.name))
+        for (const mark of call.marks()) this.removed.add(mark);
+      this.effect(`${call?.name ?? "unknown"} committed`);
+    };
+    const run = store.db.run.bind(store.db);
+    store.db.run = (action) => {
+      const owner = this.calling;
+      return run(async (db) => {
+        this.running = owner;
+        try {
+          return await action(db);
+        } finally {
+          this.running = null;
+        }
+      });
+    };
+  }
+
+  // Where every item on disk is, by mark.
+  onDisk() {
+    const disk = new Map();
+    this.stored((mark, place) => {
+      if (!disk.has(mark)) disk.set(mark, []);
+      disk.get(mark).push(place);
+    });
+    return disk;
+  }
+
+  // A durable effect, `what`: the process may die just after it. What
+  // that would leave of each item is kept with the disk as it is, and what
+  // it would lose that it may not is a violation, found at the next check.
+  effect(what) {
+    try {
+      const disk = this.onDisk();
+      for (const mark of disk.keys()) {
+        const item = this.items.get(mark);
+        if (item) item.durable = true;
+      }
+      const crash = this.crash(disk);
+      const at = `effect ${this.effects} (${what}) in step ${this.stepAt}`;
+      for (const problem of crash.problems)
+        this.violations.push(`dying after ${at}: ${problem}`);
+      this.effects++;
+      if (crash.lost.photo)
+        REACHED["dying with a photo's save not yet committed"]++;
+      if (!this.snapshots) return;
+      const entry = {
+        at,
+        ...crash,
+        files: new Map(this.files),
+        stopped: this.stopping(),
+        flags: this.flags(),
+        disk: snapshot(this.file),
+      };
+      this.thisStep.push(entry);
+      // Drawn so each effect is as likely to be opened.
+      if (this.sample.length < PROBES) this.sample.push(entry);
+      else {
+        const slot = Math.floor(this.random() * this.effects);
+        if (slot < PROBES) this.sample[slot] = entry;
+      }
+    } catch (error) {
+      this.violations.push(`the journal failed: ${error.stack}`);
+    }
+  }
+
+  // A step begins: the effects of the one before are where a kill in it
+  // may die, and its commit `fails` fails, counting from 0.
+  begin(at, fails) {
+    this.stepAt = at;
+    this.failAt = fails;
+    this.writes = 0;
+    this.lastStep = this.thisStep;
+    this.thisStep = [];
+  }
+
+  // What dying now, the disk as `disk` has it, would leave of each item,
+  // and what it would lose that it may not: anything on disk stays, in one
+  // place, in its chat, and text erased since its draft's last save there
+  // is there again. What isn't on disk is lost only if it never was and
+  // was text a live draft held unsaved, carried by a storage call not yet
+  // committed, or a clip not saved as its draft's recording: the
+  // composer's, one being picked, or one handed to a chat and not yet told
+  // saved or not. What a removal running carries goes with it.
+  crash(disk) {
+    const typing = new Set();
+    for (const draft of this.held)
+      for (const mark of marksIn(draft.value.text)) typing.add(mark);
+    const carried = new Set();
+    const removing = new Set();
+    for (const call of this.calls)
+      for (const mark of call.marks())
+        if (REMOVING.has(call.name)) removing.add(mark);
+        else if (!call.committed) carried.add(mark);
+    const clips = new Set(this.staging);
+    const clip = this.session?.getSnapshot().clip;
+    if (clip) clips.add(clip.uri);
+    if (this.picking) clips.add(this.picking);
+    const items = copied(this.items);
+    const problems = [];
+    const lost = { text: false, photo: false, recording: false };
+    for (const [mark, item] of items) {
+      const found = disk.get(mark) ?? [];
+      const at = (p) => p === `log:${item.chat}` || p === `draft:${item.chat}`;
+      if (found.length > 1 || !found.every(at))
+        problems.push(
+          `${item.kind} ${mark}, entered in ${item.chat}, is on disk in [${found.join(", ")}]`,
+        );
+      if (found.length > 0) {
+        if (item.fate === "removed" && item.kind === "text") item.fate = null;
+        continue;
+      }
+      if (item.fate !== null) continue;
+      if (removing.has(mark) || this.removed.has(mark)) {
+        item.fate = "removed";
+        continue;
+      }
+      const kept = typing.has(mark) || carried.has(mark) || clips.has(mark);
+      if (item.durable)
+        problems.push(`${item.kind} ${mark} was on disk, and is on none`);
+      else if (!kept)
+        problems.push(
+          `${item.kind} ${mark}, on no disk, was neither unsaved typing, carried by a storage call not yet committed, nor a clip`,
+        );
+      item.fate = "killed";
+      lost[item.kind] = true;
+    }
+    return { items, problems, lost };
+  }
+
+  // What was going on, for what a kill reached.
+  flags() {
+    if (this.starting) return { parked: false, sending: false, writing: false };
+    return {
+      parked: this.parked.length > 0,
+      sending: this.open.sending,
+      writing: openChat(this.controller).phase.kind === "writing",
+    };
+  }
+
+  // A failure the person is shown: each failed commit it holds is told.
+  notice(shown) {
+    for (const { error } of this.unseen)
+      if (holds(shown, error)) this.heard.add(error);
+  }
+
+  // Each failed commit is to be told: by the workspace, shown in its
+  // state or a chat's (see `start`), or by the composer from what it was
+  // given back.
+  hear(when) {
+    this.unseen = this.unseen.filter(
+      ({ error }) => !this.heard.has(error) && !holds(this.tellings, error),
+    );
+    assert.deepEqual(
+      this.unseen.map(({ call }) => call),
+      [],
+      `${when}: a commit that failed is told`,
+    );
   }
 
   // The composer for the open chat: the app makes one each time a chat
@@ -539,7 +1059,7 @@ class Run {
     this.shown = this.controller.state.getState().open;
     this.draft = this.shown.draft;
     this.held.add(this.draft);
-    this.clips = new Map();
+    const { life } = this;
     this.session = new RecordingSession({
       permission: async () => true,
       prepare: async () => {},
@@ -547,37 +1067,45 @@ class Run {
       stop: async () => {},
       status: () => ({ isRecording: false, durationMillis: 0 }),
       uri: () => null,
-      remove: () => {},
+      remove: (uri) => {
+        if (!life.dead) this.unlink(uri);
+      },
       audio: createAudioArbiter(),
       refused: () => {},
-      failed: () => {},
+      // The composer tells what failed.
+      failed: (message, cause) => this.heard.add(cause),
       stoppedAtLimit: () => {},
     });
   }
 
-  // The composer goes, as it does when another chat opens or the app
-  // closes. A clip never sent goes with it: that is the app's choice, not
-  // the person's, so it is kept apart: a clip left so may be in the log
-  // once, if a send of it was saved, and nowhere else. One the person sent
-  // is still theirs, to end in its chat's draft or log, unless the app
-  // `closing` takes it before it is saved: until then it is only a file
-  // in the cache, which nothing durable names.
-  leave(closing) {
+  // The composer goes, `as` another chat "opened" or the app closes (a
+  // "restart", or the run's "end"). Its clip, sent or not, is still the
+  // person's, to be in its chat's draft or log.
+  leave(as) {
     const { clip, phase } = this.session.getSnapshot();
     if (clip) {
       const item = this.items.get(clip.uri);
-      const saving = phase === "sending" && this.staging.has(clip.uri);
       if (item.sent && phase === "sending" && !this.fileRead.has(clip.uri))
         REACHED["a sent recording's composer left before its file was read"]++;
-      if (!item.sent || (closing && !saving)) item.fate = "left";
+      if (phase === "ready" && item.fate === null && as !== "end")
+        REACHED[
+          as === "opened"
+            ? "a finished clip never sent, its composer left as another chat opened"
+            : "a finished clip never sent, its composer left as the app closed"
+        ]++;
     }
+    this.gone.add(this.session);
     void this.session.discard();
   }
 
   // An item entered in the open draft's chat.
   mark(kind) {
     const id = `${++this.marks}`;
-    this.items.set(id, { kind, fate: null, chat: this.draft.chatId });
+    this.items.set(id, {
+      kind,
+      fate: null,
+      chat: this.draft.chatId,
+    });
     return id;
   }
 
@@ -589,58 +1117,83 @@ class Run {
     return this.controller.state.getState().open;
   }
 
-  // Where every item is now: a list of places by mark.
+  // Where every item is now: a list of places by mark. A live draft's text
+  // is counted as the draft holds it: in "draft:" its chat where it holds
+  // it as saved, in "unsaved:" where no save has made it durable yet. Text
+  // saved that it no longer holds, erased since, is in "erased:".
   async census() {
-    for (const draft of this.held) await draft.flush();
     await settle();
     const places = new Map();
-    const at = (mark, place) => {
+    const add = (mark, place) => {
       if (!places.has(mark)) places.set(mark, []);
       places.get(mark).push(place);
     };
-    const tokens = (text, place) => {
-      for (const token of text.match(TOKEN) ?? [])
-        at(token.slice(1, -1), place);
-    };
-    const media = (key, place) => {
-      const row = this.sqlite
-        .prepare("SELECT data FROM media WHERE id = ?")
-        .get(Number(key));
-      const mark = row && this.byData.get(row.data);
-      if (mark) at(mark, place);
-    };
-    for (const row of this.sqlite
-      .prepare("SELECT chat_id, body FROM entries")
-      .all()) {
-      const entry = JSON.parse(row.body);
-      if (entry.kind !== "user") continue;
-      const place = `log:${row.chat_id}`;
-      tokens(entry.text, place);
-      for (const photo of entry.photos) media(photo.key, place);
-      if (entry.audio) media(entry.audio.key, place);
+    const live = new Map([...this.held].map((draft) => [draft.chatId, draft]));
+    const saved = new Map();
+    this.stored((mark, place, text) => {
+      const chat = place.slice(place.indexOf(":") + 1);
+      if (!text || !live.has(chat)) return add(mark, place);
+      if (!saved.has(chat)) saved.set(chat, new Set());
+      saved.get(chat).add(mark);
+    });
+    for (const [chat, draft] of live) {
+      const kept = saved.get(chat) ?? new Set();
+      const holds = new Set(marksIn(draft.value.text));
+      for (const mark of holds)
+        add(mark, kept.has(mark) ? `draft:${chat}` : `unsaved:${chat}`);
+      for (const mark of kept)
+        if (!holds.has(mark)) add(mark, `erased:${chat}`);
     }
-    for (const row of this.sqlite
-      .prepare("SELECT chat_key, text FROM drafts")
-      .all())
-      tokens(row.text, `draft:${row.chat_key}`);
-    for (const row of this.sqlite
-      .prepare("SELECT chat_key, media_id FROM draft_photos")
-      .all())
-      media(row.media_id, `draft:${row.chat_key}`);
-    for (const row of this.sqlite
-      .prepare("SELECT chat_key, media_id FROM draft_recordings")
-      .all())
-      media(row.media_id, `draft:${row.chat_key}`);
     const clip = this.session.getSnapshot().clip;
-    if (clip) at(clip.uri, "clip");
+    if (clip) places.set(clip.uri, [...(places.get(clip.uri) ?? []), "clip"]);
     return places;
   }
 
-  // History lists the open draft as it holds it, once nothing of it is
-  // being sent. Listing the chats is slow, so this is asked only where a
-  // run ends.
+  // The marks chat `id` holds: in its log and draft as saved, in its draft
+  // as typed, and in its composer's clip.
+  within(id) {
+    const marks = new Set();
+    this.stored((mark, place) => {
+      if (place === `log:${id}` || place === `draft:${id}`) marks.add(mark);
+    });
+    for (const draft of this.held)
+      if (draft.chatId === id)
+        for (const mark of marksIn(draft.value.text)) marks.add(mark);
+    const clip = this.session.getSnapshot().clip;
+    if (clip && this.draft.chatId === id) marks.add(clip.uri);
+    return marks;
+  }
+
+  // Each mark saved, `at` its place, and whether it is a draft's text.
+  stored(at) {
+    const tokens = (text, place, draft) => {
+      for (const mark of marksIn(text)) at(mark, place, draft);
+    };
+    const media = (key, place) => {
+      const mark = this.markOf(key);
+      if (mark) at(mark, place);
+    };
+    for (const row of this.query.entries.all()) {
+      const entry = JSON.parse(row.body);
+      if (entry.kind !== "user") continue;
+      const place = `log:${row.chat_id}`;
+      tokens(entry.text, place, false);
+      for (const photo of entry.photos) media(photo.key, place);
+      if (entry.audio) media(entry.audio.key, place);
+    }
+    for (const row of this.query.drafts.all())
+      tokens(row.text, `draft:${row.chat_key}`, true);
+    for (const row of this.query.photos.all())
+      media(row.media_id, `draft:${row.chat_key}`);
+    for (const row of this.query.recordings.all())
+      media(row.media_id, `draft:${row.chat_key}`);
+  }
+
+  // History lists the open draft as saved, which is as it holds it once
+  // nothing of it is unsaved or being sent. Listing the chats is slow, so
+  // this is asked only where a run ends.
   async checkListed(when) {
-    if (this.draft.sending) return;
+    if (this.draft.sending || this.draft.unsaved) return;
     const { chats } = await this.store.readChats();
     assert.deepEqual(
       this.draft.summary,
@@ -649,8 +1202,29 @@ class Run {
     );
   }
 
+  // The text chat `id`'s draft has saved.
+  savedText(id) {
+    const row = this.sqlite
+      .prepare("SELECT text FROM drafts WHERE chat_key = ?")
+      .get(id);
+    return row?.text ?? "";
+  }
+
   async check(when) {
+    assert.deepEqual(
+      this.violations,
+      [],
+      `${when}: dying at any durable effect keeps what it may`,
+    );
+    this.hear(when);
     const places = await this.census();
+    for (const draft of this.held)
+      if (!draft.unsaved)
+        assert.equal(
+          draft.value.text,
+          this.savedText(draft.chatId),
+          `${when}: the draft of ${draft.chatId}, with nothing unsaved, holds the text it saved`,
+        );
     assert.deepEqual(this.misnamed, [], `${when}: a message names its photos`);
     // The open draft shows the photos it has saved.
     assert.deepEqual(
@@ -674,23 +1248,24 @@ class Run {
     );
     for (const [mark, item] of this.items) {
       const found = places.get(mark) ?? [];
-      // Gone with the chat it was entered in.
-      if (found.length === 0 && this.deleted.has(item.chat))
-        item.fate = "removed";
+      // Erased, and still in its draft as saved until the next save.
+      const erased = found.filter((place) => place.startsWith("erased:"));
       const expected =
-        item.fate === "removed"
-          ? found.length === 0
-          : item.fate === "left"
-            ? found.length <= 1 && found.every((p) => p.startsWith("log:"))
-            : found.length === 1;
+        item.fate === null
+          ? found.length === 1 && erased.length === 0
+          : erased.length === found.length;
       assert.ok(
         expected,
         `${when}: ${item.kind} ${mark} ${item.fate ? `(${item.fate}) ` : ""}is in [${found.join(", ")}]`,
       );
       const chat = item.chat;
       assert.ok(
-        found.every((p) =>
-          [`log:${chat}`, `draft:${chat}`, "clip"].includes(p),
+        found.every(
+          (p) =>
+            p === "clip" ||
+            ["log", "draft", "unsaved", "erased"].some(
+              (at) => p === `${at}:${chat}`,
+            ),
         ),
         `${when}: ${item.kind} ${mark}, entered in ${chat}, is in [${found.join(", ")}]`,
       );
@@ -724,11 +1299,11 @@ class Run {
     const chatId = this.openId;
     const draft = this.draft;
     const shown = this.shown;
+    const composer = this.session;
     const snapshot = this.session.getSnapshot();
     const clip = snapshot.clip && snapshot.phase === "ready";
     if (clip || draft.getRecording()) {
       if (draft.sending || draft.suspended) return;
-      const data = clip && this.clips.get(snapshot.clip.uri);
       // Sent by the person: theirs to keep from now (see `leave`).
       if (clip) this.items.get(snapshot.clip.uri).sent = true;
       const pending = { text: false, photos: false, recording: true };
@@ -743,14 +1318,16 @@ class Run {
           await this.session.send(
             (handed) =>
               new Promise((settled) => {
+                this.staging.add(handed.uri);
                 sent = shown.sendRecording({
                   format: handed.format,
                   durationMillis: handed.durationMillis,
                   levels: handed.levels,
-                  read: () => this.readFile(handed.uri, data),
-                  // Not saved, the clip is the composer's again, unsent.
+                  read: () => this.readFile(handed.uri),
                   settled: (saved) => {
-                    if (!saved) this.items.get(handed.uri).sent = false;
+                    this.staging.delete(handed.uri);
+                    if (!saved && this.gone.has(composer))
+                      REACHED["a clip refused after its composer left"]++;
                     settled(saved);
                   },
                 });
@@ -822,6 +1399,7 @@ class Run {
           { data, thumbnail: "/9j/", width: 10, height: 10 },
         ]);
         await this.when(adding, (added) => {
+          this.edited(added);
           if (sending) {
             assert.deepEqual(added, REFUSED_SENDING, "a photo is refused");
             assert.equal(
@@ -845,6 +1423,7 @@ class Run {
           .get(Number(photo.key));
         const sending = draft.sending;
         await this.when(draft.removePhoto(photo.key), (removed) => {
+          this.edited(removed);
           if (sending) {
             assert.deepEqual(removed, REFUSED_SENDING, "a removal is refused");
             assert.equal(draft.getPhotos(), photos, "a refused removal");
@@ -865,12 +1444,16 @@ class Run {
         const mark = this.mark("recording");
         const data = base64(`recording ${mark}.`);
         this.byData.set(data, mark);
-        this.clips.set(mark, data);
+        // Its file written, then picked.
+        this.picking = mark;
+        this.files.set(mark, data);
+        this.effect("a recording's file written");
         await this.session.pick(async () => ({
           uri: mark,
           format: "m4a",
           durationMillis: next.long ? LONG_RECORDING : 1000,
         }));
+        this.picking = null;
         break;
       }
       case "drop-clip": {
@@ -882,6 +1465,7 @@ class Run {
             .get(Number(recording.key));
           const sending = draft.sending;
           await this.when(draft.removeRecording(), (removed) => {
+            this.edited(removed);
             if (sending) {
               assert.deepEqual(
                 removed,
@@ -938,7 +1522,8 @@ class Run {
       case "model": {
         const choosing = this.open
           .chooseModel(chat.model.id === "test/model" ? "other" : "test/model")
-          .catch(() => {});
+          // The model picker tells a failed save.
+          .catch((error) => this.heard.add(error));
         await this.when(choosing, () => {});
         break;
       }
@@ -1001,8 +1586,10 @@ class Run {
             this.switching = false;
             return;
           }
-          // What was entered in it goes with it (see `check`).
-          this.deleted.add(id);
+          // What it held as it was deleted goes with it; what it didn't
+          // hold was lost before.
+          for (const mark of this.removing.get(id))
+            this.items.get(mark).fate = "removed";
           for (const held of this.held)
             if (held.chatId === id) this.held.delete(held);
           if (opened) this.opened();
@@ -1050,14 +1637,27 @@ class Run {
         await this.fresh();
         for (const t of ["type", "send", "answer"]) await this.step({ t });
         await this.step({ t: "record", long: false });
+        this.stageFails = next.fail;
         for (const t of ["hold", "send"]) await this.act({ t });
         await this.act({ t: "switch", pick: this.chats().length });
         if (next.read)
           for (const t of ["release", "read-file"]) await this.act({ t });
         break;
+      case "strand":
+        await this.quiesce();
+        await this.fresh();
+        for (const t of ["type", "send", "answer", "type"])
+          await this.step({ t });
+        // The next commit, the draft's save as its chat is left, fails.
+        this.failAt = this.writes;
+        await this.step({ t: "switch", pick: this.chats().length });
+        break;
       case "restart":
         REACHED["a restart"]++;
         await this.restart();
+        break;
+      case "kill":
+        await this.kill(next);
         break;
       case "hold":
         this.holding = true;
@@ -1078,6 +1678,13 @@ class Run {
     await settle();
   }
 
+  // An edit of the draft given back failed, which the composer tells, as
+  // the app's screens do.
+  edited(result) {
+    if (!result.ok && result.error.kind === "storage")
+      this.heard.add(result.error.cause);
+  }
+
   // One action of several, checked as each is.
   async step(part) {
     await this.act(part);
@@ -1091,10 +1698,21 @@ class Run {
   async fresh() {
     if (this.full) await this.step({ t: "save-again" });
     await this.step({ t: "switch", pick: this.chats().length });
-    if (openChat(this.controller).phase.kind === "unsaved")
-      await this.step({ t: "save-again" });
+    await this.savedAgain();
     for (let turn = 0; turn < 100 && this.waiting(); turn++)
       await this.step({ t: "answer" });
+    await this.savedAgain();
+  }
+
+  // The open chat saved again until it is: a step's commit fails once at
+  // most.
+  async savedAgain() {
+    for (
+      let turn = 0;
+      turn < 2 && openChat(this.controller).phase.kind === "unsaved";
+      turn++
+    )
+      await this.step({ t: "save-again" });
   }
 
   async away({ end }) {
@@ -1121,7 +1739,7 @@ class Run {
     for (let left = this.draft.getPhotos().length; left > 0; left--)
       await this.step({ t: "detach", pick: 0 });
     const draft = this.draft;
-    // Typed without the check, whose census saves the draft.
+    // Typed, and not yet saved.
     await this.act({ t: "type" });
     assert.ok(draft.unsaved);
     const text = draft.value.text;
@@ -1145,43 +1763,54 @@ class Run {
       .map((row) => row.id);
   }
 
-  // The app closes and opens again. A reply whose write was saved with its
-  // request out opens failed because the app closed, to be retried or
-  // discarded; one compacted to go on opens cut off, to be continued.
-  async restart() {
+  // What the open chat was doing as the app stopped, to see that it opens
+  // as it should (see `reopen`); as the app opens, what it opens as.
+  stopping() {
+    if (this.starting) return this.starting;
     const openAt = this.openId;
-    const recording = this.pending.get(openAt)?.recording ?? false;
+    // A chat whose deletion is on disk, still open until its delete
+    // returns: the app opens at the new chat, with nothing going on.
+    if (!this.query.chat.get(openAt))
+      return {
+        openAt: null,
+        recording: false,
+        interrupted: false,
+        makingRoom: false,
+        on: "a first reply",
+      };
     const chat = openChat(this.controller);
     const { phase } = chat;
-    const interrupted = chat.saving === null && phase.kind === "writing";
-    const makingRoom = chat.saving === null && phase.kind === "continuing";
-    const on =
-      phase.kind === "continuing" || chat.log.at(-1)?.kind === "compaction"
-        ? "a continuation"
-        : this.retried.has(openAt)
-          ? "a retried reply"
-          : "a first reply";
-    this.leaving = false;
-    this.switching = false;
-    this.leave(true);
-    await this.drain(this.controller.dispose());
-    this.sqlite.close();
+    return {
+      openAt,
+      recording: this.pending.get(openAt)?.recording ?? false,
+      interrupted: chat.saving === null && phase.kind === "writing",
+      makingRoom: chat.saving === null && phase.kind === "continuing",
+      on:
+        phase.kind === "continuing" || chat.log.at(-1)?.kind === "compaction"
+          ? "a continuation"
+          : this.retried.has(openAt)
+            ? "a retried reply"
+            : "a first reply",
+    };
+  }
+
+  // The app opens again, at the chat `stopped` names. A reply whose write
+  // was saved with its request out opens failed because the app closed, to
+  // be retried or discarded; one compacted to go on opens cut off, to be
+  // continued. Whether it was a reply written.
+  async reopen(stopped) {
     this.full = false;
     this.draftFull = false;
+    this.stageFails = false;
     this.pending.clear();
     this.retried.clear();
-    await this.start(openAt);
-    // A recording whose send was given back as the app closed is the
-    // draft's, and shows there.
-    if (recording && this.draft.getRecording())
-      REACHED["app closed in that window, reopened"]++;
-    if (makingRoom) {
+    await this.start(stopped);
+    if (stopped.makingRoom) {
       const reopened = openChat(this.controller);
       assert.equal(reopened.phase.kind, "ready");
       assert.equal(refusal(reopened, "continue"), null);
     }
-    if (!interrupted) return;
-    REACHED[`closed on ${on}`]++;
+    if (!stopped.interrupted) return false;
     const reopened = openChat(this.controller);
     assert.equal(reopened.phase.kind, "failed");
     assert.deepEqual(reopened.log.at(-1), {
@@ -1199,40 +1828,183 @@ class Run {
     });
     assert.equal(refusal(reopened, "retry"), null);
     assert.equal(refusal(reopened, "discard"), null);
+    return true;
   }
 
+  // The app closes and opens again; any of its saves as it closes may
+  // fail, as the step says. What a save that failed carried, told, may be
+  // lost: nothing can keep it.
+  async restart() {
+    const stopped = this.stopping();
+    this.leaving = false;
+    this.switching = false;
+    this.failedMarks = new Set();
+    this.failedDrafts = new Set();
+    const unsaved = [...this.held].filter((draft) => draft.unsaved).length;
+    this.closing = true;
+    this.leave("restart");
+    try {
+      await this.drain(this.controller.dispose());
+    } finally {
+      this.closing = false;
+    }
+    if (unsaved >= 2 && this.failedDrafts.size > 0)
+      REACHED["two drafts unsaved as the app closed, a save of them failing"]++;
+    this.hear("as the app closed");
+    const disk = this.onDisk();
+    for (const mark of this.failedMarks) {
+      const item = this.items.get(mark);
+      if (item && item.fate === null && !disk.has(mark))
+        item.fate = "unsaved as the app closed";
+    }
+    // Text erased from a draft whose save failed stays in it, as saved.
+    for (const [mark, item] of this.items)
+      if (
+        item.fate === "removed" &&
+        item.kind === "text" &&
+        this.failedDrafts.has(item.chat) &&
+        disk.get(mark)?.includes(`draft:${item.chat}`)
+      )
+        item.fate = null;
+    this.sqlite.close();
+    this.reader.close();
+    const written = await this.reopen(stopped);
+    // A recording whose send was given back as the app closed is the
+    // draft's, and shows there.
+    if (stopped.recording && this.draft.getRecording())
+      REACHED["app closed in that window, reopened"]++;
+    if (written) REACHED[`closed on ${stopped.on}`]++;
+  }
+
+  // The process dies now, or just after a durable effect of the step
+  // before, as `next.at` picks: nothing closes or saves after it, no parked
+  // call or file read runs, no timer fires, and its store answers nothing
+  // again. The app opens on the disk as that effect left it (see `crash`
+  // for what it may lose).
+  async kill(next) {
+    const pick = next.at % (this.lastStep.length + 1);
+    let entry;
+    if (pick === 0) {
+      const crash = this.crash(this.onDisk());
+      assert.deepEqual(crash.problems, [], "before a kill");
+      entry = {
+        ...crash,
+        files: this.files,
+        stopped: this.stopping(),
+        flags: this.flags(),
+        disk: null,
+      };
+    } else {
+      entry = this.lastStep[pick - 1];
+      if (pick < this.lastStep.length)
+        REACHED["killed between two durable effects of one step"]++;
+    }
+    if (entry.lost.text) REACHED["killed with typing unsaved"]++;
+    if (entry.lost.photo)
+      REACHED["dying with a photo's save not yet committed"]++;
+    if (entry.lost.recording)
+      REACHED["killed with a clip not saved as its draft's recording"]++;
+    if (entry.flags.parked) REACHED["killed with a storage call parked"]++;
+    if (entry.flags.sending)
+      REACHED["killed as a message is made ready to send"]++;
+    if (entry.flags.writing) REACHED["killed while a reply is written"]++;
+    this.life.dead = true;
+    this.sqlite.close();
+    this.reader.close();
+    if (entry.disk) restore(entry.disk, this.file);
+    this.items = copied(entry.items);
+    this.files = new Map(entry.files);
+    const now = Date.now();
+    clock.reset();
+    clock.enable({ apis: TIMED, now });
+    this.holding = false;
+    this.parked = [];
+    this.reads = [];
+    this.later = [];
+    this.leaving = false;
+    this.switching = false;
+    this.staging.clear();
+    this.picking = null;
+    this.unseen = [];
+    await this.reopen(entry.stopped);
+  }
+
+  // The run ends: nothing fails or is kept to open as it closes.
   async end() {
-    this.leave(true);
+    this.failAt = null;
+    this.snapshots = false;
+    this.leave("end");
     await this.drain(this.controller.dispose());
     this.sqlite.close();
-    rmSync(this.file, { force: true });
+    this.reader.close();
+    removed(this.file);
+  }
+}
+
+// The app opens on the disk as effect `entry` left it, from a run of
+// `seed`, and closes and opens again: what it keeps is checked as a run's.
+async function probe(from, entry, seed) {
+  const run = new Run(seed);
+  run.snapshots = false;
+  run.items = copied(entry.items);
+  run.files = new Map(entry.files);
+  run.byData = from.byData;
+  run.marks = from.marks;
+  run.issued = from.issued;
+  run.removing = from.removing;
+  restore(entry.disk, run.file);
+  REACHED["a crash's disk reopened"]++;
+  run.stepAt = `opened after dying at ${entry.at}`;
+  try {
+    await run.reopen(entry.stopped);
+    await run.check(`opened after dying at ${entry.at}`);
+    await run.restart();
+    await run.check(`opened after dying at ${entry.at}, then restarted`);
+  } finally {
+    await run.end();
   }
 }
 
 test("nothing the person enters is lost or doubled, whatever happens", async (t) => {
+  clock = t.mock.timers;
+  // A reply's duration, measured on the same clock.
+  t.mock.method(performance, "now", () => Date.now());
   const property = fc.asyncProperty(
-    fc.array(action, { minLength: 10, maxLength: 50, size: "max" }),
-    async (actions) => {
-      const run = new Run();
-      await run.start(null);
+    fc.record({
+      steps: fc.array(step, { minLength: 10, maxLength: 50, size: "max" }),
+      // Which commit fails as the app closes at the end, or none.
+      closing: fc.option(fc.nat({ max: 2 }), { nil: null, freq: 3 }),
+      seed: fc.integer(),
+    }),
+    async ({ steps, closing, seed }) => {
+      const run = new Run(seed);
+      await run.start(FIRST);
       try {
-        for (const [index, next] of actions.entries()) {
-          await run.act(next);
+        for (const [index, next] of steps.entries()) {
+          run.begin(`${index}: ${next.do.t}`, next.fails);
+          await run.act(next.do);
+          if (next.wait > 0) {
+            clock.tick(next.wait);
+            await settle();
+          }
           // Counted only with nothing parked.
           if (!run.stalled) {
             await run.quiesce();
-            await run.check(`after ${index}: ${next.t}`);
+            await run.check(`after ${index}: ${next.do.t}`);
           }
         }
+        run.begin("the end", null);
         await run.quiesce();
         await run.check("released at the end");
         await run.checkListed("at the end");
+        run.begin("a restart at the end", closing);
         await run.restart();
         await run.check("after a restart at the end");
         await run.checkListed("after a restart at the end");
       } finally {
         await run.end();
       }
+      for (const entry of run.sample) await probe(run, entry, seed);
     },
   );
   // Runs again while a path is never reached, which is rare.
