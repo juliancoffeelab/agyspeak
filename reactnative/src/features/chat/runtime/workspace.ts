@@ -200,19 +200,22 @@ export class ChatWorkspace {
     previous.suspend();
     this.publish({ busy: true, openFailure: null });
     try {
+      // A failed draft save does not block navigation: the draft stays
+      // with its session, and is saved again as the chat is left or the
+      // app closes. It is told whether or not another chat opens.
+      const flushed = await previous.draft.flush();
       const opened = await captureAsync([Error], async () => {
-        // A failed draft save does not block navigation: the draft stays
-        // with its session, and is saved again as the chat is left or the
-        // app closes.
-        const flushed = await previous.draft.flush();
         const { store } = this.options;
         const workspace = await (id === null
           ? store.activateNew()
           : store.activate(id));
         this.open(workspace);
-        if (!flushed.ok && this.current.open !== previous)
-          this.failed(KEPT_DRAFT_UNSAVED, flushed.error.cause);
       });
+      if (!flushed.ok)
+        this.failed(
+          this.current.open !== previous ? KEPT_DRAFT_UNSAVED : DRAFT_UNSAVED,
+          flushed.error.cause,
+        );
       if (opened.ok) return true;
       console.error("Couldn’t open the chat.", opened.error);
       previous.resume();
@@ -274,16 +277,18 @@ export class ChatWorkspace {
     }
   }
 
-  // Closes every chat, saving its draft. The open chat's draft that can't
-  // be saved is told; another's is only logged.
+  // Closes every chat, saving its draft. A draft that can't be saved is
+  // told, the open chat's or another's.
   async dispose() {
     this.disposed = true;
     const open = this.current.open;
     for (const session of this.sessions.values()) {
       const flushed = await session.dispose();
       if (flushed.ok) continue;
-      if (session === open) this.failed(DRAFT_UNSAVED, flushed.error.cause);
-      else console.error("Couldn’t save a kept draft.", flushed.error.cause);
+      this.failed(
+        session === open ? DRAFT_UNSAVED : KEPT_DRAFT_UNSAVED,
+        flushed.error.cause,
+      );
     }
     this.sessions.clear();
   }
