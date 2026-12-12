@@ -186,12 +186,13 @@ export class ChatRuntime {
         }
         const { list, draft } = written.value;
         // A message saved is answered even as the chat closes, so its
-        // draft knows it is taken.
+        // draft knows it is taken; and before the chat moves on, so its
+        // draft shows what the write left as the chat stops holding it.
+        if (effect.sent !== null) this.ports.onSaved(effect.sent, draft);
         if (!this.disposed) {
           this.ports.onList(list);
           this.dispatch({ kind: "saved" });
         }
-        if (effect.sent !== null) this.ports.onSaved(effect.sent, draft);
       });
     } else void this.request(effect);
   }

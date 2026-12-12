@@ -15,7 +15,8 @@ import { useChatScope } from "./chatContext";
 import { notify } from "../../ui/notice/ConfirmDialog";
 import { showToast } from "../../ui/notice/Toast";
 import { removeFile } from "../../device/files";
-import type { AudioInput } from "./storage/contracts";
+import type { TurnResult } from "./runtime/draft";
+import type { Clip } from "./runtime/session";
 import {
   AUDIO_FORMATS,
   MAX_AUDIO_BYTES,
@@ -48,11 +49,11 @@ const RECORDING_OPTIONS = {
   isMeteringEnabled: true,
 } as const;
 
-export function useRecording(
-  active: boolean,
-  // Saves a clip as the draft's recording: whether it took it.
-  stage: (audio: AudioInput) => Promise<boolean>,
-) {
+// A clip is sent by `sendClip`, which is its chat's: it reads the clip's
+// file, and says once whether the clip was saved there.
+type SendClip = (clip: Clip) => Promise<TurnResult>;
+
+export function useRecording(active: boolean) {
   const { speech: replySpeech, audio } = useChatScope();
   const recorder = useAudioRecorder(RECORDING_OPTIONS);
   const session = useMemo(
@@ -122,29 +123,34 @@ export function useRecording(
     return () => clearInterval(timer);
   }, [session, state.phase]);
 
-  // Hands the clip to the draft, whose recording it is then: whether it
-  // was taken.
-  function send() {
-    return session.send(async (clip, signal) => {
-      const file = new File(clip.uri);
-      if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES) {
-        notify({
-          title: "Input unavailable",
-          reason: `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
-        });
-        return false;
-      }
-      const data = await file.base64();
-      if (signal.aborted) return false;
-      return stage({
-        data,
-        format: clip.format,
-        durationMillis: clip.durationMillis,
-        levels: clip.levels,
-      });
-    });
+  // Hands the clip to its chat, whose it is from then on, whatever the
+  // screen does: how its message was answered.
+  async function send(sendClip: SendClip): Promise<TurnResult> {
+    let sent: Promise<TurnResult> = Promise.resolve("refused");
+    await session.send(
+      (clip) =>
+        new Promise<boolean>((settled) => {
+          const file = new File(clip.uri);
+          if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES) {
+            notify({
+              title: "Input unavailable",
+              reason: `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
+            });
+            settled(false);
+            return;
+          }
+          sent = sendClip({
+            format: clip.format,
+            durationMillis: clip.durationMillis,
+            levels: clip.levels,
+            read: () => file.base64(),
+            settled,
+          });
+        }),
+    );
+    return sent;
   }
-  async function attach() {
+  async function attach(sendClip: SendClip): Promise<TurnResult> {
     const selected = await session.pick(
       async (): Promise<RecordingClip | null> => {
         const result = await getDocumentAsync({
@@ -171,7 +177,7 @@ export function useRecording(
         return { uri: asset.uri, format };
       },
     );
-    return selected ? send() : false;
+    return selected ? send(sendClip) : "refused";
   }
   return {
     state,

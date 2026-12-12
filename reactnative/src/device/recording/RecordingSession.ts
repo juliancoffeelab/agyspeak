@@ -37,7 +37,9 @@ export type RecordingPort = {
   failed: (message: string, cause: Error) => void;
   stoppedAtLimit: () => void;
 };
-type Submit = (clip: RecordingClip, signal: AbortSignal) => Promise<boolean>;
+// Hands a clip over to be saved elsewhere: whether it was, after which its
+// file isn't needed.
+type Submit = (clip: RecordingClip) => Promise<boolean>;
 const empty = (): RecordingState => ({
   phase: "idle",
   clip: null,
@@ -51,7 +53,8 @@ const recorded = (state: RecordingState) =>
 
 const STOP_FAILED = "Couldn’t stop recording.";
 
-// Own native operations and invalidate awaited work when the screen goes away.
+// Own native operations and invalidate awaited work when the screen goes away;
+// a clip handed over to be sent is not the screen's, and goes on.
 // The session holds the audio claim while preparing or recording. It leaves
 // those phases only after native stop has settled, so a replaced session keeps
 // ownership through its teardown, and a newer one waits for it before preparing.
@@ -61,7 +64,6 @@ export class RecordingSession {
   private active = true;
   private generation = 0;
   private readonly work = serial();
-  private sending: AbortController | null = null;
   private claim: AudioClaim | null = null;
   // The recording is being ended, so a recorder found stopped didn't stop
   // by itself.
@@ -107,7 +109,6 @@ export class RecordingSession {
     this.active = active;
     if (!active) {
       this.generation++;
-      this.sending?.abort();
       void this.queue(STOP_FAILED, async () => {
         await this.finishCapture();
         return true;
@@ -231,35 +232,28 @@ export class RecordingSession {
     });
   }
 
+  // Sends the clip, as Send was pressed: what follows, the screen going
+  // away included, waits for `submit`.
   send(submit: Submit) {
-    const ticket = this.generation;
     return this.queue("Couldn’t save the recording.", async () => {
-      if (!this.current(ticket)) return false;
       await this.finishCapture();
       const clip = this.state.clip;
-      if (clip === null || !this.current(ticket)) return false;
-      const abort = new AbortController();
-      this.sending = abort;
+      if (clip === null) return false;
       this.publish({ phase: "sending" });
-      try {
-        const accepted = await submit(clip, abort.signal);
-        if (accepted) {
-          this.publish(empty());
-          discard(
-            capture([Error], () => this.port.remove(clip.uri)),
-            "Accepted turns own their durable audio.",
-          );
-        } else this.publish({ phase: "ready" });
-        return accepted;
-      } finally {
-        this.sending = null;
-      }
+      const accepted = await submit(clip);
+      if (accepted) {
+        this.publish(empty());
+        discard(
+          capture([Error], () => this.port.remove(clip.uri)),
+          "Accepted turns own their durable audio.",
+        );
+      } else this.publish({ phase: "ready" });
+      return accepted;
     });
   }
 
   discard() {
     this.generation++;
-    this.sending?.abort();
     return this.queue(STOP_FAILED, async () => {
       await this.finishCapture();
       const uri = this.state.clip?.uri;

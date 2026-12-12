@@ -5,7 +5,12 @@ import { Conversation } from "./Conversation";
 import { PhotoViewer } from "./PhotoViewer";
 import { useReplySpeech } from "./useReplySpeech";
 import { useStore } from "zustand";
-import { useChatScope, useChatModel, useOpenChat } from "./chatContext";
+import {
+  useChatScope,
+  useChatModel,
+  useChatState,
+  useOpenChat,
+} from "./chatContext";
 import type { PhotoReference } from "./storage/contracts";
 import { Failure } from "../../ui/notice/Failure";
 import { ChatHeader } from "../../ui/ChatHeader";
@@ -40,6 +45,8 @@ export function ChatBody({
   scrollRequest: number;
 }) {
   const { chat: commands } = useChatScope();
+  // The chat shown, whose model is chosen.
+  const session = useChatState((state) => state.open);
   const activeId = useOpenChat((view) => view.id);
   const model = useChatModel();
   useReplySpeech(focused && !choosingModel, activeId);
@@ -57,7 +64,7 @@ export function ChatBody({
         <ModelPicker
           title="Model"
           selected={model.model}
-          onSelect={(model) => commands.chooseModel(model)}
+          onSelect={(model) => session.chooseModel(model)}
           onClose={onCloseModel}
         />
       )}

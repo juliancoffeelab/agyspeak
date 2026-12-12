@@ -255,8 +255,9 @@ export class ChatRepository {
   // `entries`, in one transaction, each checked as a read checks it: one
   // the app couldn't read back fails the write. The message `sent` from
   // the draft is taken from it: its text, unless it is a recording, and
-  // its photos. A chat's first message titles it and fixes the model it was
-  // sent with, `model`. It resolves with what the draft holds after it.
+  // its photos, each of which must be that draft's, else the write fails. A
+  // chat's first message titles it and fixes the model it was sent with,
+  // `model`. It resolves with what the draft holds after it.
   writeLog(
     chatId: string,
     keep: number,
@@ -293,19 +294,21 @@ export class ChatRepository {
       if (sent !== null && sent.audio === null)
         await tx.runAsync("DELETE FROM drafts WHERE chat_key = ?", chatId);
       // The message is its recording's and photos' place now, and its
-      // draft's no more.
+      // draft's no more. Media this chat's draft doesn't hold isn't its to
+      // send.
+      const taken = async (table: string, key: string) => {
+        const removed = await tx.runAsync(
+          `DELETE FROM ${table} WHERE chat_key = ? AND media_id = ?`,
+          chatId,
+          Number(key),
+        );
+        if (removed.changes !== 1)
+          throw new Error("The message’s media isn’t in its chat’s draft.");
+      };
       for (const photo of sent?.photos ?? [])
-        await tx.runAsync(
-          "DELETE FROM draft_photos WHERE chat_key = ? AND media_id = ?",
-          chatId,
-          Number(photo.key),
-        );
+        await taken("draft_photos", photo.key);
       if (sent !== null && sent.audio !== null)
-        await tx.runAsync(
-          "DELETE FROM draft_recordings WHERE chat_key = ? AND media_id = ?",
-          chatId,
-          Number(sent.audio.key),
-        );
+        await taken("draft_recordings", sent.audio.key);
       const first = entries.find((entry) => entry.kind === "user");
       if (chat.count === 0 && first?.kind === "user")
         await tx.runAsync(

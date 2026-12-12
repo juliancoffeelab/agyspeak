@@ -86,29 +86,35 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
     tell: (shown) => told.push(shown),
   });
   try {
-    await controller.chooseModel("audio");
+    await controller.state.getState().open.chooseModel("audio");
     assert.equal(await sendAudio(controller, MOCK_RECORDING_TO_SEND), "saved");
     await tick();
     port.requests[0].answer("Heard you");
     await tick();
-    const draft = controller.state.getState().draft;
+    const draft = controller.state.getState().open.draft;
     draft.edit("Keep this draft");
     await controller.flushDraft();
-    await controller.chooseModel("text");
+    await controller.state.getState().open.chooseModel("text");
     const before = await readLatest(store);
-    assert.equal(await controller.send(), "refused");
+    assert.equal(await controller.state.getState().open.send(), "refused");
     assert.match(told.at(-1)?.reason, /doesn’t support audio/);
     assert.equal(
       await sendAudio(controller, MOCK_RECORDING_TO_SEND),
       "refused",
     );
-    assert.match(controller.command({ kind: "retry" }), /support audio/);
+    assert.match(
+      controller.state.getState().open.command({ kind: "retry" }),
+      /support audio/,
+    );
     assert.equal(port.requests.length, 1);
     assert.deepEqual(await readLatest(store), before);
     assert.equal(draft.value.text, "Keep this draft");
     assert.equal(await store.readDraft("chat"), "Keep this draft");
-    await controller.chooseModel("audio");
-    assert.equal(controller.command({ kind: "retry" }), null);
+    await controller.state.getState().open.chooseModel("audio");
+    assert.equal(
+      controller.state.getState().open.command({ kind: "retry" }),
+      null,
+    );
     await tick();
     assert.equal(port.requests.length, 2);
     assert.equal(openChat(controller).phase.kind, "writing");

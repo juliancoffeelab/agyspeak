@@ -29,6 +29,7 @@ import {
   testExports as logTests,
 } from "../../src/features/chat/runtime/log.ts";
 import {
+  draftHeld,
   ENDINGS,
   openChat,
   refusal,
@@ -50,6 +51,7 @@ const {
   NOTHING_RUNNING,
   NOTHING_TO_RETRY,
   ONLY_FAILED,
+  STILL_SAVING,
   WRITING,
 } = machineTests;
 
@@ -423,6 +425,7 @@ const PHASE_REASONS = new Set([
   NOT_COMPACTED,
   NOTHING_RUNNING,
   ONLY_FAILED,
+  STILL_SAVING,
   UNSAVED,
   WRITING,
 ]);
@@ -532,7 +535,6 @@ export let reached = {
   partial: 0,
   kept: 0,
   end: 0,
-  adopted: 0,
   "left out": 0,
   "messages in a row": 0,
   returned: 0,
@@ -553,6 +555,11 @@ export let reached = {
   "closed while a continued reply makes room": 0,
   // A summary request whose instruction is joined onto a user message.
   "summary request ending on a user message": 0,
+  // A message being sent: the model changed as it waits, given back unsent
+  // as it waits, or the app closed as it waits.
+  "model changed while sending": 0,
+  unsent: 0,
+  "closed while sending": 0,
 };
 
 // Runs effects and answers them, checking the machine after every step.
@@ -642,17 +649,44 @@ export class World {
           reached.end++;
         else if (entry.kept.length) reached.kept++;
       }
-    // f. A message sent while the chat compacts waits for that compaction.
+    // f. A message is sent only once Send is pressed, and while it waits
+    // nothing is written or asked; the draft holds it from then until its
+    // write commits, or it is given back or unsent.
     const was = running(before.phase);
     const now = running(chat.phase);
     if (refused === null && event.kind.startsWith("send"))
-      if (was.kind === "compacting") {
-        reached.adopted++;
-        assert.equal(now.kind, "making-room");
-        assert.equal(now.adopted, true);
-        assert.equal(now.compaction, was.compaction);
-        assert.equal(chat.log, before.log);
-      }
+      assert.equal(was.kind, "sending");
+    if (now.kind === "sending") {
+      // A write of what came before it may still land as it waits.
+      for (const effect of coming(chat, effects))
+        assert.ok(effect.kind === "write" && effect.sent === null);
+      if (event.kind !== "saved") assert.equal(chat.log, before.log);
+      assert.equal(draftHeld(chat), now.message);
+      if (was.kind === "sending") assert.equal(now.message, was.message);
+      if (refused === null && event.kind === "change-model")
+        reached["model changed while sending"]++;
+    }
+    if (was.kind === "sending" && refused === null) {
+      const sent = event.kind === "send" ? "text" : "recording";
+      if (event.kind === "unsent") {
+        reached.unsent++;
+        assert.equal(now.kind, "ready");
+        assert.equal(draftHeld(chat), null);
+      } else if (event.kind.startsWith("send"))
+        assert.equal(draftHeld(chat), sent);
+    }
+    for (const effect of effects)
+      if (effect.kind === "write" && effect.sent !== null)
+        assert.equal(
+          draftHeld(chat),
+          effect.sent.audio !== null ? "recording" : "text",
+        );
+    if (
+      event.kind === "saved" &&
+      before.saving?.write.sent != null &&
+      now.kind !== "sending"
+    )
+      assert.equal(draftHeld(chat), null);
     // g. A message that waited for room and wasn't sent is given back, the
     // passes made for it kept; a retried one's are dropped.
     const waiting = new Set(coming(before, []));
@@ -899,17 +933,32 @@ export class World {
     };
   }
 
+  // Sends a message as the draft does: Send pressed, unless it was, then
+  // the message, unsent if the chat refuses it.
+  sendAs(message, event) {
+    const phase = running(this.chat.phase);
+    if (phase.kind === "sending" && phase.message !== message)
+      this.apply({ kind: "unsent" });
+    if (running(this.chat.phase).kind !== "sending") {
+      const pressed = this.apply({ kind: "begin-send", message });
+      if (pressed.refused !== null) return pressed;
+    }
+    const outcome = this.apply(event);
+    if (outcome.refused !== null) this.apply({ kind: "unsent" });
+    return outcome;
+  }
+
   act(action) {
     const id = this.latest();
     switch (action.t) {
       case "send":
-        return this.apply({
+        return this.sendAs("text", {
           kind: "send",
           text: text(action.tokens, action.seed),
           photos: action.photos.map((p) => ({ key: `p${keys++}`, ...p })),
         });
       case "record":
-        return this.apply({
+        return this.sendAs("recording", {
           kind: "send-recording",
           audio: {
             key: `r${keys++}`,
@@ -919,6 +968,9 @@ export class World {
             levels: null,
           },
         });
+      // Send pressed, the message still being made ready.
+      case "press":
+        return this.apply({ kind: "begin-send", message: action.message });
       case "answer": {
         if (id === null) return;
         const request = this.pending.get(id);
@@ -1176,6 +1228,7 @@ export class World {
         ...this.write.entries,
       ];
     const { phase } = chat;
+    if (running(phase).kind === "sending") reached["closed while sending"]++;
     const interrupted =
       phase.kind === "writing" && this.pending.has(phase.reply.request);
     const makingRoom = phase.kind === "continuing" && chat.saving === null;
@@ -1243,6 +1296,8 @@ export class World {
   drain() {
     for (let turn = 0; turn < 200; turn++) {
       if (this.write !== null) this.act({ t: "save", ok: true });
+      else if (running(this.chat.phase).kind === "sending")
+        this.act({ t: "unsent" });
       else if (this.chat.phase.kind === "unsaved")
         this.act({ t: "save-again" });
       else if (this.latest() !== null)

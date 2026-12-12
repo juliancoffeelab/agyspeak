@@ -22,6 +22,7 @@ import {
   testExports as compactionTests,
 } from "../../../../src/features/chat/runtime/compaction.ts";
 import { testExports as logTests } from "../../../../src/features/chat/runtime/log.ts";
+import { refusal } from "../../../../src/features/chat/runtime/machine.ts";
 import { MAX_PHOTO_BYTES } from "../../../../src/providers/openrouter/transport.ts";
 import { RecordingSession } from "../../../../src/device/recording/RecordingSession.ts";
 import { createAudioArbiter } from "../../../../src/device/audio.ts";
@@ -116,7 +117,7 @@ test("a message or recording over its share is refused before it is saved, as is
       seconds++;
     assert.equal(await sendAudio(controller, recording(seconds)), "refused");
     assert.equal(told.at(-1)?.reason, RECORDING_TOO_LONG);
-    await controller.chooseModel("small");
+    await controller.state.getState().open.chooseModel("small");
     assert.equal(await say(controller, "hi"), "refused");
     assert.equal(told.at(-1)?.reason, CONTEXT_TOO_SMALL);
     assert.deepEqual(await savedChats(store), []);
@@ -160,19 +161,22 @@ test("a send that needs room waits for its compaction, which is written with it;
     );
     // Stopped while it waits, the message isn't saved but is the draft.
     const saved = (await startAt(store, "chat")).log;
-    const draft = controller.state.getState().draft;
+    const draft = controller.state.getState().open.draft;
     draft.edit(big);
-    const third = controller.send();
+    const third = controller.state.getState().open.send();
     await tick();
     await tick();
     assert.equal(openChat(controller).phase.kind, "making-room");
-    assert.equal(controller.command({ kind: "stop" }), null);
+    assert.equal(
+      controller.state.getState().open.command({ kind: "stop" }),
+      null,
+    );
     assert.equal(await third, "refused");
     await tick();
     assert.equal(openChat(controller).phase.kind, "ready");
     assert.deepEqual((await startAt(store, "chat")).log, saved);
     assert.equal(requests.at(-1).signal.aborted, true);
-    assert.equal(controller.state.getState().draft.value.text, big);
+    assert.equal(controller.state.getState().open.draft.value.text, big);
     assert.equal(await store.readDraft("chat"), big);
   } finally {
     await controller.dispose();
@@ -244,7 +248,10 @@ for (const ending of ["stopped", "unsaved"])
       );
       assert.equal(accepted, null);
       if (ending === "stopped") {
-        assert.equal(controller.command({ kind: "stop" }), null);
+        assert.equal(
+          controller.state.getState().open.command({ kind: "stop" }),
+          null,
+        );
         assert.equal(await sending, false);
         assert.equal(session.getSnapshot().phase, "ready");
         assert.equal(session.getSnapshot().clip.uri, "cache/voice.m4a");
@@ -252,7 +259,10 @@ for (const ending of ["stopped", "unsaved"])
       } else {
         assert.deepEqual(removed, []);
         store.writeLog = write;
-        assert.equal(controller.command({ kind: "save-again" }), null);
+        assert.equal(
+          controller.state.getState().open.command({ kind: "save-again" }),
+          null,
+        );
         assert.equal(await sending, true);
         assert.deepEqual(removed, ["cache/voice.m4a"]);
         assert.ok((await startAt(store, "chat")).log[0].audio);
@@ -263,19 +273,26 @@ for (const ending of ["stopped", "unsaved"])
     }
   });
 
-test("a message sent while the chat compacts waits for it and is sent after it", async () => {
-  const { store, sqlite, controller, open, answer } = await setup();
+// Send isn't taken while the chat compacts: the message stays in its draft,
+// and goes once the compaction is made.
+test("a message isn't sent while the chat compacts, and stays in its draft", async () => {
+  const { store, sqlite, controller, open, answer, told } = await setup();
   try {
     assert.equal(await say(controller, "hello"), "saved");
     await answer("ok");
-    assert.equal(controller.command({ kind: "compact" }), null);
+    assert.equal(
+      controller.state.getState().open.command({ kind: "compact" }),
+      null,
+    );
     await tick();
-    const next = say(controller, "next");
-    await tick();
-    assert.equal(openChat(controller).phase.kind, "making-room");
+    const compacting = openChat(controller);
+    assert.equal(await say(controller, "next"), "refused");
+    assert.equal(told.at(-1)?.reason, refusal(compacting, "begin-send"));
+    assert.equal(openChat(controller).phase.kind, "compacting");
     assert.equal(open().length, 1, "no request of its own");
     assert.ok(isSummary(await answer("the record")));
-    assert.equal(await next, "saved");
+    assert.equal(controller.state.getState().open.draft.value.text, "next");
+    assert.equal(await controller.state.getState().open.send(), "saved");
     const reply = await answer("ok");
     assert.equal(isSummary(reply), false);
     assert.equal(reply.messages.at(-1).text, "next");
@@ -294,7 +311,10 @@ test("a chat deleted while it is compacted gets no late summary", async () => {
   try {
     assert.equal(await say(controller, "hello"), "saved");
     await answer("ok");
-    assert.equal(controller.command({ kind: "compact" }), null);
+    assert.equal(
+      controller.state.getState().open.command({ kind: "compact" }),
+      null,
+    );
     await tick();
     const [summary] = open();
     assert.ok(isSummary(summary));
@@ -328,7 +348,7 @@ test("large photos start a compaction by their bytes, and the summariser is give
   };
   const { sqlite, controller, requests, answer } = await setup();
   const send = async (text) => {
-    const draft = controller.state.getState().draft;
+    const draft = controller.state.getState().open.draft;
     await draft.addPhotos([photo]);
     return say(controller, text);
   };

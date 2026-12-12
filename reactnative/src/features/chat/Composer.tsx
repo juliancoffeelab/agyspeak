@@ -21,11 +21,7 @@ import { PhotoCamera } from "./PhotoCamera";
 import { AttachmentMenu } from "./AttachmentMenu";
 import { edited, usePhotoAttachments } from "./usePhotoAttachments";
 import { recordingSeconds } from "./runtime/compaction";
-import type {
-  AudioInput,
-  PhotoAttachment,
-  PhotoReference,
-} from "./storage/contracts";
+import type { PhotoReference } from "./storage/contracts";
 import { notify } from "../../ui/notice/ConfirmDialog";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
@@ -40,6 +36,7 @@ import {
 import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
+import type { Clip, SendCheck } from "./runtime/session";
 import { LiveAudioWaveform, audioLength } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
@@ -55,8 +52,10 @@ function Composer({
   onOpenPhoto: (reference: PhotoReference) => void;
   onSent: () => void;
 }) {
-  const { chat: commands, connection } = useChatScope();
-  const draft = useChatState((state) => state.draft);
+  const { connection } = useChatScope();
+  // The chat shown, which what is sent from here goes to.
+  const session = useChatState((state) => state.open);
+  const draft = session.draft;
   const busy = useChatState((state) => state.busy);
   // What runs in the chat is stopped from here, a message waiting for room
   // as a reply is.
@@ -68,15 +67,11 @@ function Composer({
     (state) => state.status === "ready" && state.connected,
   );
   const { audioIssue, imageIssue } = useChatModel();
-  const sent = (result: TurnResult) => {
-    if (result === "saved") onSent();
-    return result;
-  };
   return (
     <DraftComposer
       key={draft.key}
       draft={draft}
-      sendIssue={(message) => commands.sendIssue(chat, message)}
+      sendIssue={(message) => session.sendIssue(chat, message)}
       onOpenPhoto={onOpenPhoto}
       audioIssue={audioIssue}
       imageIssue={imageIssue}
@@ -84,13 +79,13 @@ function Composer({
       disabled={busy}
       connected={connected}
       pending={pending}
-      onSendText={() => commands.send().then(sent)}
+      onSendText={() => session.send()}
       onStopReply={() => {
-        const refused = commands.command({ kind: "stop" });
+        const refused = session.command({ kind: "stop" });
         if (refused !== null) showToast({ kind: "note", text: refused });
       }}
-      onStageRecording={(audio) => commands.stageRecording(audio)}
-      onSendRecording={() => commands.sendRecording().then(sent)}
+      onSendRecording={(clip) => session.sendRecording(clip)}
+      onSent={onSent}
     />
   );
 }
@@ -156,16 +151,7 @@ type Props = {
   draft: PersistentDraft;
   onOpenPhoto: (reference: PhotoReference) => void;
   // Why the chat wouldn't take this message now: the machine's answer.
-  sendIssue: (
-    message:
-      | { kind: "text"; text: string; photos: readonly PhotoAttachment[] }
-      | {
-          kind: "recording";
-          format: string;
-          encodedLength: number;
-          durationMillis: number | null;
-        },
-  ) => string | null;
+  sendIssue: (message: SendCheck) => string | null;
   audioIssue: string | null;
   imageIssue: string | null;
   active: boolean;
@@ -175,8 +161,10 @@ type Props = {
   pending: boolean;
   onSendText: () => Promise<TurnResult>;
   onStopReply: () => void;
-  onStageRecording: (audio: AudioInput) => Promise<boolean>;
-  onSendRecording: () => Promise<TurnResult>;
+  // Sends a clip just recorded, or else the draft's recording.
+  onSendRecording: (clip: Clip | null) => Promise<TurnResult>;
+  // A message sent from here is saved.
+  onSent: () => void;
 };
 
 function DraftComposer({
@@ -191,12 +179,12 @@ function DraftComposer({
   pending,
   onSendText,
   onStopReply,
-  onStageRecording,
   onSendRecording,
+  onSent,
 }: Props) {
   const colors = useColors();
   const { budget } = useChatModel();
-  const recording = useRecording(active, onStageRecording);
+  const recording = useRecording(active);
   // The draft's recording, saved; a clip just recorded is the session's
   // until it is sent, which saves it here first.
   const saved = useSyncExternalStore(draft.subscribe, draft.getRecording);
@@ -206,7 +194,9 @@ function DraftComposer({
   const sending = useSyncExternalStore(draft.subscribe, () => draft.sending);
   // A text send here: its field stays hidden until it is cleared.
   const [clearing, setClearing] = useState(false);
-  const hidden = sending || clearing;
+  // A clip being read and saved shows as it is sent, as before its chat
+  // holds it.
+  const hidden = (sending && recording.state.phase !== "sending") || clearing;
   const images = usePhotoAttachments(active, draft);
   const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<TextInputInstance>(null);
@@ -261,19 +251,21 @@ function DraftComposer({
     }
   }
 
-  async function sendRecording() {
-    if (aliveRef.current && !draft.suspended) await onSendRecording();
+  // A message from here saved is told while this composer shows it.
+  function sent(result: TurnResult) {
+    if (result === "saved" && aliveRef.current) onSent();
   }
   async function send() {
-    if (saved !== null) await sendRecording();
-    else if (hasAudio) {
-      if (await recording.send()) await sendRecording();
-    } else {
+    if (saved !== null) sent(await onSendRecording(null));
+    else if (hasAudio) sent(await recording.send(onSendRecording));
+    else {
       setClearing(true);
       try {
         // Saved, the field shows what the write left in the draft: nothing,
         // as a message's write leaves it, or else a field made with it.
-        if ((await onSendText()) === "saved" && aliveRef.current) {
+        const result = await onSendText();
+        sent(result);
+        if (result === "saved" && aliveRef.current) {
           const left = draft.value.text;
           if (left === "") inputRef.current?.clear();
           else setField((shown) => ({ key: shown.key + 1, text: left }));
@@ -331,7 +323,7 @@ function DraftComposer({
         });
         return;
       }
-      if (await recording.attach()) await sendRecording();
+      sent(await recording.attach(onSendRecording));
     } else await images.pick(source);
   }
   const blocked =

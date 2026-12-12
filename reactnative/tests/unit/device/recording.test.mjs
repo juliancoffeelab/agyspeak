@@ -103,9 +103,8 @@ test("backgrounding stops capture and preserves duration, levels, and a ready cl
   assert.equal(session.getSnapshot().durationMillis, 2300);
   assert.equal(session.getSnapshot().clip.levels.length, 1);
   session.setActive(true);
-  const accepted = await session.send(async (clip, signal) => {
+  const accepted = await session.send(async (clip) => {
     assert.equal(clip.durationMillis, 2300);
-    assert.equal(signal.aborted, false);
     return true;
   });
   assert.equal(accepted, true);
@@ -113,27 +112,29 @@ test("backgrounding stops capture and preserves duration, levels, and a ready cl
   assert.deepEqual(native.removed, ["cache/recording.m4a"]);
 });
 
-test("hiding during audio reading aborts submission and retains the unsent clip", async () => {
-  const { session } = setup();
-  await session.start(60);
-  const entered = deferred(),
-    gate = deferred();
-  let signal;
-  const sending = session.send(async (_clip, abort) => {
-    signal = abort;
-    entered.resolve();
-    await gate.promise;
-    return !abort.aborted;
+for (const saved of [true, false]) {
+  test(`a clip handed over goes on as the screen goes away, and its file goes once (${saved ? "saved" : "unsaved"})`, async () => {
+    const { native, session } = setup();
+    await session.start(60);
+    const entered = deferred(),
+      gate = deferred();
+    const sending = session.send(async () => {
+      entered.resolve();
+      await gate.promise;
+      return saved;
+    });
+    await entered.promise;
+    // What an unmount does.
+    session.setActive(false);
+    const discarding = session.discard();
+    assert.deepEqual(native.removed, []);
+    gate.resolve();
+    assert.equal(await sending, saved);
+    await discarding;
+    assert.deepEqual(native.removed, ["cache/recording.m4a"]);
+    assert.equal(session.getSnapshot().clip, null);
   });
-  await entered.promise;
-  session.setActive(false);
-  assert.equal(signal.aborted, true);
-  gate.resolve();
-  assert.equal(await sending, false);
-  assert.equal(session.getSnapshot().phase, "ready");
-  await session.discard();
-  assert.equal(session.getSnapshot().clip, null);
-});
+}
 
 test("a picker result arriving after navigation is discarded without sending", async () => {
   const { native, session } = setup();
@@ -201,7 +202,7 @@ test("discard during preparation prevents capture and cleans the prepared file",
   assert.equal(session.getSnapshot().phase, "idle");
 });
 
-test("navigation during native stop prevents the pending send", async () => {
+test("navigation during native stop still sends the clip Send was pressed for", async () => {
   const entered = deferred(),
     gate = deferred();
   let native;
@@ -223,9 +224,9 @@ test("navigation during native stop prevents the pending send", async () => {
   await entered.promise;
   session.setActive(false);
   gate.resolve();
-  assert.equal(await sending, false);
-  assert.equal(submissions, 0);
-  assert.equal(session.getSnapshot().phase, "ready");
+  assert.equal(await sending, true);
+  assert.equal(submissions, 1);
+  assert.equal(session.getSnapshot().phase, "idle");
   await session.discard();
 });
 

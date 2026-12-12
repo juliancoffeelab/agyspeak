@@ -37,6 +37,13 @@ import { createAudioArbiter } from "../../src/device/audio.ts";
 // which only the disk is counted. The open draft shows exactly what it has
 // saved at every step, a message being sent from it included, and a message
 // written from a draft names exactly the photos that draft lists.
+//
+// Storage can be held, as replies are: while it is, each call the store is
+// asked parks, and parked calls run one at a time, oldest first, as the
+// app's one connection runs them. An action whose storage call parks goes
+// on without it, its outcome taken once the call runs. Items are counted
+// only when nothing is parked. Each item is in the chat it was entered in:
+// the open draft's chat as it was typed, attached or recorded.
 
 const BUDGET = chatBudget(CONTEXT_FLOOR);
 const SUMMARY_ASKED = "Stop here and don’t reply";
@@ -100,7 +107,53 @@ const REACHED = {
   "composer unmounted while a recording's send waits, then given back": 0,
   "app closed in that window, reopened": 0,
   "a send refused when its draft can't be saved": 0,
+  "a file read finished after another chat opened, before its composer left": 0,
+  "a sent recording's composer left before its file was read": 0,
 };
+
+// Counted for the record, not required: no order the app makes reaches it.
+const SEEN = { "another chat opened while a send waited on storage": 0 };
+
+// What the person does with the composer and the chat, which they can't
+// while the composer of a chat no longer open is still to go.
+const PERSON = new Set([
+  "type",
+  "type-long",
+  "erase",
+  "clear",
+  "attach",
+  "detach",
+  "record",
+  "drop-clip",
+  "send",
+  "stop",
+  "discard",
+  "retry",
+  "compact",
+  "model",
+  "save-again",
+  "switch",
+  "delete",
+]);
+
+// The store's calls held while storage is: every call the app makes of it.
+const STORE_CALLS = [
+  "readNewChat",
+  "readChats",
+  "writeLog",
+  "stageRecording",
+  "removeRecordingDraft",
+  "readMedia",
+  "readPhoto",
+  "addPhotoDraft",
+  "removePhotoDraft",
+  "readDraft",
+  "saveDraft",
+  "activate",
+  "activateNew",
+  "setSelectedModel",
+  "remove",
+];
 
 const action = fc.oneof(
   { weight: 6, arbitrary: fc.constant({ t: "type" }) },
@@ -152,6 +205,17 @@ const action = fc.oneof(
     arbitrary: fc.record({ t: fc.constant("delete"), pick: fc.nat() }),
   },
   { weight: 1, arbitrary: fc.constant({ t: "restart" }) },
+  // Storage held: what is asked of it from now parks, until released, and
+  // so does a recording's file read, released on its own.
+  { weight: 5, arbitrary: fc.constant({ t: "hold" }) },
+  // The oldest parked call runs.
+  { weight: 4, arbitrary: fc.constant({ t: "release" }) },
+  // The oldest parked file read finishes.
+  { weight: 3, arbitrary: fc.constant({ t: "read-file" }) },
+  // The composer of a chat no longer open goes.
+  { weight: 3, arbitrary: fc.constant({ t: "unmount" }) },
+  // Storage no longer held, and every parked call and read runs.
+  { weight: 1, arbitrary: fc.constant({ t: "release-all" }) },
   // The sequences below each run in a new chat too.
   // A message sent, retried or answered cut at the cut line, the app
   // closed while its reply is written, and the reply discarded.
@@ -185,6 +249,15 @@ const action = fc.oneof(
       t: fc.constant("away"),
       end: fc.constantFrom("fail", "stop", "restart"),
     }),
+  },
+  // A message answered, then with storage held a recording sent and
+  // another chat opened: what is released next, and when the composer
+  // goes, is left to the actions after it.
+  // With `read`, the chat opens, and then the file read finishes before
+  // the composer goes.
+  {
+    weight: 2,
+    arbitrary: fc.record({ t: fc.constant("late-read"), read: fc.boolean() }),
   },
 );
 const crowd = ({ photo, typed, end }) =>
@@ -237,6 +310,151 @@ class Run {
     this.pending = new Map();
     // The chats whose last message was retried since it was sent.
     this.retried = new Set();
+    // Whether storage is held, and the calls parked, oldest first.
+    this.holding = false;
+    this.parked = [];
+    // What actions do once their parked storage call has run.
+    this.later = [];
+    // The recording file reads parked, oldest first.
+    this.reads = [];
+    // A chat is being opened or deleted, and its composer can't be used.
+    this.switching = false;
+    // Another chat is open, and the composer of the one before is still to
+    // go (see `unmount`).
+    this.leaving = false;
+    // The chats deleted: what was entered in one is removed with it.
+    this.deleted = new Set();
+    // How many times a chat was opened, and that count as each draft's
+    // message was sent.
+    this.opens = 0;
+    this.sentAt = new Map();
+    // The clips whose file was read for their send, and those whose save as
+    // their draft's recording was asked of storage, by mark: from then on
+    // the save goes on whatever closes.
+    this.fileRead = new Set();
+    this.staging = new Set();
+  }
+
+  // A call to the store that parks while storage is held, or while an
+  // older call is parked, which it may not overtake.
+  park(store, name) {
+    const call = store[name].bind(store);
+    store[name] = (...args) => {
+      if (!this.holding && this.parked.length === 0) return call(...args);
+      return new Promise((resolve) =>
+        this.parked.push(() => {
+          const done = call(...args);
+          resolve(done);
+          return done;
+        }),
+      );
+    };
+  }
+
+  // Runs the oldest parked call to its end.
+  async release() {
+    const next = this.parked.shift();
+    if (next === undefined) return;
+    await next().then(
+      () => {},
+      () => {},
+    );
+    await settle();
+  }
+
+  // A recording's file read: parks while storage is held, or while an
+  // older read is parked.
+  readFile(mark, data) {
+    if (!this.holding && this.reads.length === 0) {
+      this.fileRead.add(mark);
+      return Promise.resolve(data);
+    }
+    return new Promise((resolve) =>
+      this.reads.push(() => {
+        if (this.leaving)
+          REACHED[
+            "a file read finished after another chat opened, before its composer left"
+          ]++;
+        this.fileRead.add(mark);
+        resolve(data);
+      }),
+    );
+  }
+
+  // The oldest parked file read finishes.
+  async read() {
+    const next = this.reads.shift();
+    if (next === undefined) return;
+    next();
+    await settle();
+  }
+
+  // Whether something is parked or still to go, so an action doesn't wait.
+  get stalled() {
+    return (
+      this.holding ||
+      this.parked.length > 0 ||
+      this.reads.length > 0 ||
+      this.leaving
+    );
+  }
+
+  // Another chat is open: the composer before it goes as React commits
+  // that, which a parked file read may finish before.
+  opened() {
+    if (this.reads.length > 0) this.leaving = true;
+    else this.unmount();
+  }
+
+  // The composer of a chat no longer open goes, and the open chat's comes.
+  unmount() {
+    if (!this.leaving && !this.switching) return;
+    this.leaving = false;
+    this.switching = false;
+    this.leave(false);
+    this.compose();
+  }
+
+  // `handle`s what `started` resolves with: now, or once storage runs it.
+  async when(started, handle) {
+    if (!this.stalled) return handle(await started);
+    const handled = started.then(handle);
+    handled.catch(() => {});
+    this.later.push(handled);
+  }
+
+  // Storage no longer held: every parked call runs, and every action
+  // waiting for one finishes, which may fail an assertion of its own. A
+  // composer still to go goes before a parked read finishes.
+  async quiesce() {
+    this.holding = false;
+    for (;;) {
+      while (this.parked.length > 0) await this.release();
+      await settle();
+      const later = this.later.splice(0);
+      if (later.length > 0) await Promise.all(later);
+      else if (this.leaving) this.unmount();
+      else if (this.reads.length > 0) await this.read();
+      else if (this.parked.length === 0) return;
+      await settle();
+    }
+  }
+
+  // Waits for `promise`, running parked calls it may wait behind.
+  async drain(promise) {
+    this.holding = false;
+    let done = false;
+    const settled = promise.finally(() => {
+      done = true;
+    });
+    for (let turn = 0; !done; turn++) {
+      if (turn > 10_000) throw new Error("waits on something never released");
+      if (this.parked.length > 0) await this.release();
+      else if (this.reads.length > 0) await this.read();
+      else await tick();
+    }
+    await settled;
+    await this.quiesce();
   }
 
   // A storage call failed with an error of its own, kept to be found as
@@ -267,6 +485,10 @@ class Run {
       const draft = [...this.held].find(
         (held) => held.chatId === chatId && held.sending,
       );
+      // A message written from a draft whose send began before another
+      // chat opened.
+      if (sent !== null && draft && this.sentAt.get(draft) !== this.opens)
+        SEEN["another chat opened while a send waited on storage"]++;
       if (sent !== null && sent.audio === null) {
         const named = sent.photos.map((photo) => photo.key).join();
         const listed = draft
@@ -282,6 +504,13 @@ class Run {
     const saveDraft = store.saveDraft.bind(store);
     store.saveDraft = (...args) =>
       this.draftFull ? this.inject("disk full") : saveDraft(...args);
+    for (const name of STORE_CALLS) this.park(store, name);
+    // Asked, a recording's save goes on, parked or not.
+    const stage = store.stageRecording;
+    store.stageRecording = (...args) => {
+      this.staging.add(this.byData.get(args[1]));
+      return stage(...args);
+    };
     const port = replies();
     this.store = store;
     this.sqlite = sqlite;
@@ -295,14 +524,20 @@ class Run {
       models: { contextLength: () => CONTEXT_FLOOR },
       tell: (told) => this.tellings.push(told),
     });
+    this.controller.state.subscribe((state, previous) => {
+      if (state.open !== previous.open) this.opens++;
+    });
     if (openAt !== null) await this.controller.select(openAt);
     this.held = new Set();
     this.compose();
   }
 
-  // The composer for the open draft: the app makes one per draft.
+  // The composer for the open chat: the app makes one each time a chat
+  // opens, with that chat's session and its draft, which lives as long as
+  // the session does.
   compose() {
-    this.draft = this.controller.state.getState().draft;
+    this.shown = this.controller.state.getState().open;
+    this.draft = this.shown.draft;
     this.held.add(this.draft);
     this.clips = new Map();
     this.session = new RecordingSession({
@@ -321,24 +556,37 @@ class Run {
   }
 
   // The composer goes, as it does when another chat opens or the app
-  // closes: its clip goes with it. That is the app's choice, not the
-  // person's, so it is kept apart: a clip left so may be in the log once,
-  // if a send of it was saved, and nowhere else.
-  leave() {
+  // closes. A clip never sent goes with it: that is the app's choice, not
+  // the person's, so it is kept apart: a clip left so may be in the log
+  // once, if a send of it was saved, and nowhere else. One the person sent
+  // is still theirs, to end in its chat's draft or log, unless the app
+  // `closing` takes it before it is saved: until then it is only a file
+  // in the cache, which nothing durable names.
+  leave(closing) {
     const { clip, phase } = this.session.getSnapshot();
-    // One being sent is the draft's once saved there.
-    if (clip && phase !== "sending") this.items.get(clip.uri).fate = "left";
+    if (clip) {
+      const item = this.items.get(clip.uri);
+      const saving = phase === "sending" && this.staging.has(clip.uri);
+      if (item.sent && phase === "sending" && !this.fileRead.has(clip.uri))
+        REACHED["a sent recording's composer left before its file was read"]++;
+      if (!item.sent || (closing && !saving)) item.fate = "left";
+    }
     void this.session.discard();
   }
 
+  // An item entered in the open draft's chat.
   mark(kind) {
     const id = `${++this.marks}`;
-    this.items.set(id, { kind, fate: null });
+    this.items.set(id, { kind, fate: null, chat: this.draft.chatId });
     return id;
   }
 
   get openId() {
-    return this.controller.state.getState().open.getState().id;
+    return this.controller.state.getState().open.id;
+  }
+  // The open chat's session, which the conversation's commands go to.
+  get open() {
+    return this.controller.state.getState().open;
   }
 
   // Where every item is now: a list of places by mark.
@@ -426,6 +674,9 @@ class Run {
     );
     for (const [mark, item] of this.items) {
       const found = places.get(mark) ?? [];
+      // Gone with the chat it was entered in.
+      if (found.length === 0 && this.deleted.has(item.chat))
+        item.fate = "removed";
       const expected =
         item.fate === "removed"
           ? found.length === 0
@@ -435,6 +686,13 @@ class Run {
       assert.ok(
         expected,
         `${when}: ${item.kind} ${mark} ${item.fate ? `(${item.fate}) ` : ""}is in [${found.join(", ")}]`,
+      );
+      const chat = item.chat;
+      assert.ok(
+        found.every((p) =>
+          [`log:${chat}`, `draft:${chat}`, "clip"].includes(p),
+        ),
+        `${when}: ${item.kind} ${mark}, entered in ${chat}, is in [${found.join(", ")}]`,
       );
     }
   }
@@ -459,32 +717,47 @@ class Run {
     if (pending.photos) REACHED[`${path} photos`]++;
   }
 
-  // Sends as the composer does: the draft's recording, or the clip saved
-  // as it, if there is one, else the draft.
+  // Sends as the composer does, to the chat it shows: the draft's
+  // recording, or the clip, handed to the chat as Send is pressed, if
+  // there is one, else the draft.
   send() {
     const chatId = this.openId;
     const draft = this.draft;
+    const shown = this.shown;
     const snapshot = this.session.getSnapshot();
     const clip = snapshot.clip && snapshot.phase === "ready";
     if (clip || draft.getRecording()) {
       if (draft.sending || draft.suspended) return;
       const data = clip && this.clips.get(snapshot.clip.uri);
+      // Sent by the person: theirs to keep from now (see `leave`).
+      if (clip) this.items.get(snapshot.clip.uri).sent = true;
       const pending = { text: false, photos: false, recording: true };
       this.pending.set(chatId, pending);
       this.retried.delete(chatId);
+      this.sentAt.set(draft, this.opens);
       void (async () => {
-        const staged =
-          !clip ||
-          (await this.session.send((clip) =>
-            this.controller.stageRecording({
-              data,
-              format: clip.format,
-              durationMillis: clip.durationMillis,
-            }),
-          ));
-        // The composer that saved it may be gone by then.
-        if (!staged || this.draft !== draft || draft.suspended) return;
-        const result = await this.controller.sendRecording();
+        // As the composer does: the clip handed over, its file read by the
+        // chat, which says whether it saved it.
+        let sent = Promise.resolve("refused");
+        if (clip)
+          await this.session.send(
+            (handed) =>
+              new Promise((settled) => {
+                sent = shown.sendRecording({
+                  format: handed.format,
+                  durationMillis: handed.durationMillis,
+                  levels: handed.levels,
+                  read: () => this.readFile(handed.uri, data),
+                  // Not saved, the clip is the composer's again, unsent.
+                  settled: (saved) => {
+                    if (!saved) this.items.get(handed.uri).sent = false;
+                    settled(saved);
+                  },
+                });
+              }),
+          );
+        else sent = shown.sendRecording(null);
+        const result = await sent;
         if (result === "refused" && pending.away)
           REACHED[
             "composer unmounted while a recording's send waits, then given back"
@@ -499,13 +772,15 @@ class Run {
     const photos = draft.getPhotos().length > 0;
     const text = typed(draft.value.text);
     this.pending.set(chatId, { text, photos });
-    void this.controller.send().finally(() => this.pending.delete(chatId));
+    this.sentAt.set(draft, this.opens);
+    void shown.send().finally(() => this.pending.delete(chatId));
   }
 
   async act(next) {
     const { controller } = this;
     const draft = this.draft;
     const chat = openChat(controller);
+    if (this.leaving && PERSON.has(next.t)) return;
     switch (next.t) {
       case "type":
       case "type-long": {
@@ -543,16 +818,22 @@ class Run {
         this.byData.set(data, mark);
         const shown = draft.getPhotos();
         const sending = draft.sending;
-        const added = await draft.addPhotos([
+        const adding = draft.addPhotos([
           { data, thumbnail: "/9j/", width: 10, height: 10 },
         ]);
-        if (sending) {
-          assert.deepEqual(added, REFUSED_SENDING, "a photo is refused");
-          assert.equal(draft.getPhotos(), shown, "a refused photo isn't shown");
-          REACHED["a photo refused while a message is sent"]++;
-        }
-        // Past the draft's limit, or refused: never entered.
-        if (!added.ok || sending) this.items.get(mark).fate = "removed";
+        await this.when(adding, (added) => {
+          if (sending) {
+            assert.deepEqual(added, REFUSED_SENDING, "a photo is refused");
+            assert.equal(
+              draft.getPhotos(),
+              shown,
+              "a refused photo isn't shown",
+            );
+            REACHED["a photo refused while a message is sent"]++;
+          }
+          // Past the draft's limit, or refused: never entered.
+          if (!added.ok || sending) this.items.get(mark).fate = "removed";
+        });
         break;
       }
       case "detach": {
@@ -563,18 +844,23 @@ class Run {
           .prepare("SELECT data FROM media WHERE id = ?")
           .get(Number(photo.key));
         const sending = draft.sending;
-        const removed = await draft.removePhoto(photo.key);
-        if (sending) {
-          assert.deepEqual(removed, REFUSED_SENDING, "a removal is refused");
-          assert.equal(draft.getPhotos(), photos, "a refused removal");
-          REACHED["a photo removal refused while a message is sent"]++;
-        } else if (removed.ok && row)
-          this.items.get(this.byData.get(row.data)).fate = "removed";
+        await this.when(draft.removePhoto(photo.key), (removed) => {
+          if (sending) {
+            assert.deepEqual(removed, REFUSED_SENDING, "a removal is refused");
+            assert.equal(draft.getPhotos(), photos, "a refused removal");
+            REACHED["a photo removal refused while a message is sent"]++;
+          } else if (removed.ok && row)
+            this.items.get(this.byData.get(row.data)).fate = "removed";
+        });
         break;
       }
       case "record": {
         // The draft's recording stands where the record button would.
-        if (this.session.getSnapshot().phase !== "idle" || draft.getRecording())
+        if (
+          this.switching ||
+          this.session.getSnapshot().phase !== "idle" ||
+          draft.getRecording()
+        )
           break;
         const mark = this.mark("recording");
         const data = base64(`recording ${mark}.`);
@@ -595,15 +881,25 @@ class Run {
             .prepare("SELECT data FROM media WHERE id = ?")
             .get(Number(recording.key));
           const sending = draft.sending;
-          const removed = await draft.removeRecording();
-          if (sending) {
-            assert.deepEqual(removed, REFUSED_SENDING, "a removal is refused");
-            assert.equal(draft.getRecording(), recording, "a refused removal");
-            REACHED["a recording removal refused while a message is sent"]++;
-          } else if (removed.ok)
-            this.items.get(this.byData.get(row.data)).fate = "removed";
+          await this.when(draft.removeRecording(), (removed) => {
+            if (sending) {
+              assert.deepEqual(
+                removed,
+                REFUSED_SENDING,
+                "a removal is refused",
+              );
+              assert.equal(
+                draft.getRecording(),
+                recording,
+                "a refused removal",
+              );
+              REACHED["a recording removal refused while a message is sent"]++;
+            } else if (removed.ok)
+              this.items.get(this.byData.get(row.data)).fate = "removed";
+          });
           break;
         }
+        if (this.switching) break;
         const snapshot = this.session.getSnapshot();
         if (snapshot.phase !== "ready") break;
         this.items.get(snapshot.clip.uri).fate = "removed";
@@ -615,13 +911,13 @@ class Run {
         break;
       case "stop":
         this.givingBack("Stop gives back");
-        controller.command({ kind: "stop" });
+        this.open.command({ kind: "stop" });
         break;
       case "discard": {
         const last = chat.log.findLast((entry) => entry.kind === "user");
         const text = draft.value.text;
         const photos = draft.getPhotos();
-        if (controller.command({ kind: "discard" }) !== null) break;
+        if (this.open.command({ kind: "discard" }) !== null) break;
         await settle();
         // Only the failed reply goes: the message stays, the draft as it was.
         assert.equal(openChat(controller).log.at(-1), last);
@@ -633,17 +929,19 @@ class Run {
         break;
       }
       case "retry":
-        if (controller.command({ kind: "retry" }) === null)
+        if (this.open.command({ kind: "retry" }) === null)
           this.retried.add(this.openId);
         break;
       case "compact":
-        controller.command({ kind: "compact" });
+        this.open.command({ kind: "compact" });
         break;
-      case "model":
-        await controller
+      case "model": {
+        const choosing = this.open
           .chooseModel(chat.model.id === "test/model" ? "other" : "test/model")
           .catch(() => {});
+        await this.when(choosing, () => {});
         break;
+      }
       case "answer": {
         const request = this.waiting();
         if (!request) break;
@@ -677,41 +975,47 @@ class Run {
         break;
       case "save-again":
         this.full = false;
-        controller.command({ kind: "save-again" });
+        this.open.command({ kind: "save-again" });
         break;
       case "switch": {
+        if (this.switching) break;
         const ids = this.chats();
         const target = next.pick % (ids.length + 1);
         const pending = this.pending.get(this.openId);
         if (pending?.recording) pending.away = true;
-        this.leave();
-        // A draft left unsent is closed; one with a message being sent is
-        // kept for its chat.
-        if (!draft.sending) this.held.delete(draft);
-        await controller.select(target === ids.length ? null : ids[target]);
-        this.compose();
+        this.switching = true;
+        const selecting = controller.select(
+          target === ids.length ? null : ids[target],
+        );
+        await this.when(selecting, () => this.opened());
         break;
       }
       case "delete": {
+        if (this.switching) break;
         const ids = this.chats();
         const id = ids[next.pick % ids.length];
-        const places = await this.census();
         const opened = id === this.openId;
-        if (opened) this.leave();
-        if (!(await controller.remove(id))) break;
-        for (const held of this.held)
-          if (held.chatId === id) this.held.delete(held);
-        for (const [mark, found] of places)
-          if (found.some((place) => place.endsWith(`:${id}`)))
-            this.items.get(mark).fate = "removed";
-        if (opened) this.compose();
+        this.switching = opened;
+        await this.when(controller.remove(id), (removed) => {
+          if (!removed) {
+            this.switching = false;
+            return;
+          }
+          // What was entered in it goes with it (see `check`).
+          this.deleted.add(id);
+          for (const held of this.held)
+            if (held.chatId === id) this.held.delete(held);
+          if (opened) this.opened();
+        });
         break;
       }
       case "write-fails":
+        await this.quiesce();
         await this.fresh();
         for (const t of ["disk-full", "type", "send"]) await this.step({ t });
         break;
       case "give-up":
+        await this.quiesce();
         await this.fresh();
         for (const part of [
           next.with === "recording"
@@ -724,22 +1028,51 @@ class Run {
           await this.step(part);
         break;
       case "crowd":
+        await this.quiesce();
         await this.fresh();
         for (const part of crowd(next)) await this.step(part);
         break;
       case "close-mid-reply":
+        await this.quiesce();
         await this.fresh();
         for (const part of closeMidReply(next)) await this.step(part);
         break;
       case "away":
+        await this.quiesce();
         await this.away(next);
         break;
       case "fails-before":
+        await this.quiesce();
         await this.failsBefore();
+        break;
+      case "late-read":
+        await this.quiesce();
+        await this.fresh();
+        for (const t of ["type", "send", "answer"]) await this.step({ t });
+        await this.step({ t: "record", long: false });
+        for (const t of ["hold", "send"]) await this.act({ t });
+        await this.act({ t: "switch", pick: this.chats().length });
+        if (next.read)
+          for (const t of ["release", "read-file"]) await this.act({ t });
         break;
       case "restart":
         REACHED["a restart"]++;
         await this.restart();
+        break;
+      case "hold":
+        this.holding = true;
+        break;
+      case "release":
+        await this.release();
+        break;
+      case "read-file":
+        await this.read();
+        break;
+      case "unmount":
+        if (this.leaving) this.unmount();
+        break;
+      case "release-all":
+        await this.quiesce();
         break;
     }
     await settle();
@@ -795,7 +1128,7 @@ class Run {
     const requests = this.requests.length;
     const log = openChat(this.controller).log;
     this.draftFull = true;
-    assert.equal(await this.controller.send(), "refused");
+    assert.equal(await this.shown.send(), "refused");
     assert.equal(openChat(this.controller).log, log, "nothing is sent");
     assert.equal(this.requests.length, requests);
     assert.equal(draft.value.text, text);
@@ -828,8 +1161,10 @@ class Run {
         : this.retried.has(openAt)
           ? "a retried reply"
           : "a first reply";
-    this.leave();
-    await this.controller.dispose();
+    this.leaving = false;
+    this.switching = false;
+    this.leave(true);
+    await this.drain(this.controller.dispose());
     this.sqlite.close();
     this.full = false;
     this.draftFull = false;
@@ -867,14 +1202,14 @@ class Run {
   }
 
   async end() {
-    this.leave();
-    await this.controller.dispose();
+    this.leave(true);
+    await this.drain(this.controller.dispose());
     this.sqlite.close();
     rmSync(this.file, { force: true });
   }
 }
 
-test("nothing the person enters is lost or doubled, whatever happens", async () => {
+test("nothing the person enters is lost or doubled, whatever happens", async (t) => {
   const property = fc.asyncProperty(
     fc.array(action, { minLength: 10, maxLength: 50, size: "max" }),
     async (actions) => {
@@ -883,8 +1218,14 @@ test("nothing the person enters is lost or doubled, whatever happens", async () 
       try {
         for (const [index, next] of actions.entries()) {
           await run.act(next);
-          await run.check(`after ${index}: ${next.t}`);
+          // Counted only with nothing parked.
+          if (!run.stalled) {
+            await run.quiesce();
+            await run.check(`after ${index}: ${next.t}`);
+          }
         }
+        await run.quiesce();
+        await run.check("released at the end");
         await run.checkListed("at the end");
         await run.restart();
         await run.check("after a restart at the end");
@@ -900,4 +1241,6 @@ test("nothing the person enters is lost or doubled, whatever happens", async () 
     await assertBatch(property, 40, batch);
   for (const [path, count] of Object.entries(REACHED))
     assert.ok(count > 0, unreached(path, batch));
+  t.diagnostic(`reached: ${JSON.stringify(REACHED)}`);
+  t.diagnostic(`seen: ${JSON.stringify(SEEN)}`);
 });

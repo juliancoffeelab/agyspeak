@@ -68,13 +68,16 @@ export type Cut = {
 };
 export type Phase =
   | { kind: "ready" }
+  // A message of the draft being sent, from Send pressed until the chat
+  // takes it or it is refused: what it is waits for the draft's edits and
+  // its save, a recording's also for being read and saved. Nothing of it is
+  // in the log or saved with it: a chat closed in it opens as it was.
+  | { kind: "sending"; message: SentPart }
   // A message waiting on the compaction that makes room for it. It goes
   // after the log's first `base` entries: all of them for a new message, or
   // those before it for one retried, which stays where it is in the log
   // until it is sent again. `passes` are the compactions made for it so
-  // far, written with it. `retry` is set for a retried message. `adopted`
-  // is set while the compaction running is the one the chat was making
-  // when the message was sent, planned for the chat rather than for it.
+  // far, written with it. `retry` is set for a retried message.
   | {
       kind: "making-room";
       message: UserEntry;
@@ -82,12 +85,10 @@ export type Phase =
       passes: CompactionEntry[];
       retry: boolean;
       incoming: number;
-      adopted: boolean;
       compaction: Compacting;
     }
   | { kind: "writing"; reply: Writing }
-  // Compacting after a reply or when asked; a message sent meanwhile waits
-  // for it (see `making-room`).
+  // Compacting after a reply or when asked.
   | { kind: "compacting"; why: "due" | "asked"; compaction: Compacting }
   // Compacting to continue a reply.
   | { kind: "continuing"; compaction: Compacting; cut: Cut }
@@ -140,7 +141,13 @@ export type ReturnEffect = { kind: "return"; message: UserEntry };
 export type Effect =
   RequestEffect | WriteEffect | ReturnEffect | { kind: "abort"; id: number };
 
+// What of the draft a message sent from it is: its text and photos, or
+// its recording.
+export type SentPart = "text" | "recording";
+
 export type Command =
+  // Send pressed: the message is sent once it is ready (see `sending`).
+  | { kind: "begin-send"; message: SentPart }
   | { kind: "send"; text: string; photos: PhotoRef[] }
   | { kind: "send-recording"; audio: AudioRef }
   | { kind: "retry" }
@@ -176,6 +183,9 @@ export type Report =
     }
   | { kind: "saved" }
   | { kind: "save-failed"; cause: Error }
+  // The message being sent wasn't sent: refused, or it couldn't be made
+  // ready.
+  | { kind: "unsent" }
   // What is known about the chat's model changed, as when the catalog is
   // refreshed or an alias moves.
   | { kind: "capabilities"; model: ModelFacts };
@@ -235,21 +245,16 @@ export const NOT_CUT_OFF =
   "Only a reply cut off at its length limit can be continued.";
 const NOTHING_TO_COMPACT = "There’s nothing to compact yet.";
 const EMPTY_MESSAGE = "Write a message or add a photo first.";
+const STILL_SAVING = "Another change is still being saved.";
 
 // The commands each phase takes.
 const COMMANDS: Record<Phase["kind"], readonly CommandKind[]> = {
-  ready: [
-    "send",
-    "send-recording",
-    "retry",
-    "continue",
-    "compact",
-    "change-model",
-  ],
+  ready: ["begin-send", "retry", "continue", "compact", "change-model"],
+  // The model may change as the message waits; it is checked as it is sent.
+  sending: ["send", "send-recording", "change-model"],
   "making-room": ["stop"],
   writing: ["stop"],
-  // A message sent while the chat compacts waits for the compaction.
-  compacting: ["send", "send-recording", "stop"],
+  compacting: ["stop"],
   continuing: ["stop"],
   failed: ["retry", "change-model", "discard"],
   "compaction-failed": ["compact", "change-model"],
@@ -277,6 +282,7 @@ function phaseReason(phase: Phase, kind: CommandKind): string {
   if (kind === "save-again") return ALL_SAVED;
   if (phase.kind === "unsaved") return UNSAVED;
   if (kind === "stop") return NOTHING_RUNNING;
+  if (phase.kind === "sending") return STILL_SAVING;
   if (
     phase.kind === "making-room" ||
     phase.kind === "writing" ||
@@ -311,6 +317,8 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
     replyParts(log).length === 0
   )
     return NOTHING_TO_RETRY;
+  // The draft sends one message at a time.
+  if (kind === "begin-send" && draftHeld(chat) !== null) return STILL_SAVING;
   if (kind === "continue") {
     if (!continuable(log)) return NOT_CUT_OFF;
     const plan = compactionPlan(log, chat.model, { kind: "continue" });
@@ -324,6 +332,29 @@ export function refusal(chat: Chat, kind: CommandKind): string | null {
   )
     return phase.blocked.reason;
   return null;
+}
+
+// What of the draft a message sent from it holds, from Send pressed until
+// the write of it commits, or it is refused or given back: the draft holds
+// the message until then. Null when none is being sent.
+export function draftHeld(chat: Chat): SentPart | null {
+  const phase = chat.phase.kind === "unsaved" ? chat.phase.resume : chat.phase;
+  if (phase.kind === "sending") return phase.message;
+  const kind = (message: UserEntry) =>
+    message.audio !== null ? "recording" : "text";
+  // Given back once the write before it is done.
+  const returned = [
+    ...(chat.saving?.then ?? []),
+    ...(chat.phase.kind === "unsaved" ? chat.phase.then : []),
+  ].find((effect) => effect.kind === "return");
+  if (returned !== undefined) return kind(returned.message);
+  const message =
+    phase.kind === "making-room" && !phase.retry
+      ? phase.message
+      : chat.log.findLast((entry) => entry.kind === "user");
+  // A message in the log is the draft's until it is saved.
+  if (message === undefined || chat.store.includes(message)) return null;
+  return kind(message);
 }
 
 // A chat opened from a saved log, which must be one this code works with.
@@ -771,10 +802,9 @@ function compactionFailed(
 }
 
 // Sends a message once there is room for it, compacting again until there
-// is. A final pass planned for the message (`own`) leaves room for any
-// message within its share, so one that doesn't fails rather than
-// compacting again; one the message waited for was planned without it.
-function makeRoom(chat: Chat, phase: MakingRoom, own: boolean): Outcome {
+// is. A final pass planned for the message leaves room for any message
+// within its share, so one that doesn't fails rather than compacting again.
+function makeRoom(chat: Chat, phase: MakingRoom): Outcome {
   const view = roomView(chat, phase);
   const occasion = {
     kind: "send",
@@ -784,7 +814,7 @@ function makeRoom(chat: Chat, phase: MakingRoom, own: boolean): Outcome {
   if (!compactionDue(view, chat.model, occasion))
     return startReply(chat, [...view, phase.message], 0, 0);
   const plan =
-    own && phase.passes.at(-1)?.pass === "final"
+    phase.passes.at(-1)?.pass === "final"
       ? null
       : compactionPlan(view, chat.model, occasion);
   if (plan === null)
@@ -836,11 +866,7 @@ function summaryCompleted(
     instruction: plan.instruction,
   };
   if (phase.kind === "making-room")
-    return makeRoom(
-      chat,
-      { ...phase, passes: [...phase.passes, entry], adopted: false },
-      !phase.adopted,
-    );
+    return makeRoom(chat, { ...phase, passes: [...phase.passes, entry] });
   if (phase.kind === "continuing") {
     const { cut } = phase;
     const passes = [...cut.passes, entry];
@@ -936,8 +962,7 @@ function stop(chat: Chat, elapsedMillis: number | null): Outcome {
 
 // Sends `message` after the log's first `base` entries: checked on the
 // request it makes before anything is written, then sent, after a
-// compaction when it needs room. A message sent while the chat compacts
-// waits for that compaction, then for any more it needs.
+// compaction when it needs room.
 function admit(
   chat: Chat,
   base: number,
@@ -970,22 +995,6 @@ function admit(
   const log = chat.log.slice(0, base);
   const issue = replyMediaRefusal([...log, message], facts);
   if (issue !== null) return refuse(chat, issue.reason);
-  if (chat.phase.kind === "compacting")
-    return go(
-      chat,
-      chat.log,
-      {
-        kind: "making-room",
-        message,
-        base,
-        passes: [],
-        retry,
-        incoming,
-        adopted: true,
-        compaction: chat.phase.compaction,
-      },
-      [],
-    );
   const occasion = { kind: "send", message, incoming } as const;
   if (!compactionDue(log, facts, occasion)) {
     const prepared = prepareReply([...log, message], facts, 0);
@@ -1006,7 +1015,6 @@ function admit(
       passes: [],
       retry,
       incoming,
-      adopted: false,
       compaction: made.compacting,
     },
     [made.effect],
@@ -1081,6 +1089,11 @@ function command(chat: Chat, event: Command): Outcome {
   const refused = refusal(chat, event.kind);
   if (refused !== null) return refuse(chat, refused);
   switch (event.kind) {
+    case "begin-send":
+      return unchanged({
+        ...chat,
+        phase: { kind: "sending", message: event.message },
+      });
     case "send": {
       const text = event.text.trim();
       if (!text && event.photos.length === 0)
@@ -1154,7 +1167,8 @@ function command(chat: Chat, event: Command): Outcome {
 }
 
 // While unsaved, the phase it interrupted still takes its requests'
-// results; what they would write or send waits for the save.
+// results, and a message being sent that wasn't; what they would write or
+// send waits for the save.
 function whileUnsaved(
   chat: Chat,
   phase: Extract<Phase, { kind: "unsaved" }>,
@@ -1203,7 +1217,8 @@ function stepAt(chat: Chat, event: Event): Outcome {
     (event.kind === "chunk" ||
       event.kind === "completed" ||
       event.kind === "request-failed" ||
-      event.kind === "capabilities")
+      event.kind === "capabilities" ||
+      event.kind === "unsent")
   )
     return whileUnsaved(chat, phase, event);
   switch (event.kind) {
@@ -1283,6 +1298,9 @@ function stepAt(chat: Chat, event: Event): Outcome {
     case "capabilities":
       if (event.model.id !== chat.model.id) return unchanged(chat);
       return withModel(chat, event.model);
+    case "unsent":
+      if (phase.kind !== "sending") return unchanged(chat);
+      return unchanged({ ...chat, phase: { kind: "ready" } });
     default:
       return command(chat, event);
   }
@@ -1292,6 +1310,7 @@ function stepAt(chat: Chat, event: Event): Outcome {
 export const testExports = {
   ALL_SAVED,
   COMMANDS,
+  STILL_SAVING,
   COMPACTING,
   CONTINUING,
   EMPTY_MESSAGE,

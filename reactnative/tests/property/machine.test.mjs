@@ -135,6 +135,15 @@ const action = fc.oneof(
     }),
   },
   { weight: 1, arbitrary: fc.record({ t: fc.constant("stop") }) },
+  // Send pressed, and what follows comes as the message is made ready.
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      t: fc.constant("press"),
+      message: fc.constantFrom("text", "recording"),
+    }),
+  },
+  { weight: 1, arbitrary: fc.record({ t: fc.constant("unsent") }) },
   // The app closes, a write in flight saved or not, and opens the chat.
   {
     weight: 2,
