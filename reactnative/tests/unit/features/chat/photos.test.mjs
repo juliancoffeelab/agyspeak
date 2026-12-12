@@ -11,6 +11,7 @@ import {
   workspace,
   savedPhotos,
   say,
+  draftRecording,
 } from "../../../helpers/sqlite.mjs";
 import { requestMessages } from "../../../../src/providers/openrouter/transport.ts";
 import { validatePhotos } from "../../../../src/features/chat/runtime/inputLimits.ts";
@@ -349,7 +350,7 @@ test("photo drafts survive reopening, stay with their chat, and go with it", asy
     });
     assert.deepEqual(await store.readPhoto(metadata[0]), MOCK_JPEG_PHOTO);
     // A voice message saves the chat and leaves its draft with it.
-    const { key } = await store.stageRecording(id, "UklGRg==", {
+    const { key } = await draftRecording(store, id, "UklGRg==", {
       format: "wav",
       durationMillis: null,
       levels: null,

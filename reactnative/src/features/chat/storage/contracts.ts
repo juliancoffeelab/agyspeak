@@ -13,6 +13,15 @@ export type AudioMetadata = {
   levels?: number[];
 };
 export type AudioInput = AudioMetadata & { data: string };
+// A recording a draft holds by its file, a URI, until its bytes are saved:
+// what its message's audio will name but the bytes. `levels` are the bars
+// a message shows, or null when none were measured.
+export type KeptRecording = {
+  file: string;
+  format: string;
+  durationMillis: number | null;
+  levels: number[] | null;
+};
 // A photo to show whole, of a draft or a message, by its media key.
 export type PhotoReference = { key: string; width: number; height: number };
 export type PhotoInput = {

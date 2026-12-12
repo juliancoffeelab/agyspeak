@@ -10,7 +10,12 @@ import {
   imageInputIssue,
 } from "../features/chat/runtime/capability";
 import { loadTokenizer } from "../features/chat/runtime/compaction";
-import { ChatWorkspace } from "../features/chat/runtime/workspace";
+import { ChatWorkspace, type Told } from "../features/chat/runtime/workspace";
+import {
+  recoverRecordings,
+  type RecordingFiles,
+} from "../features/chat/runtime/recordings";
+import { removeFile } from "../device/files";
 import { ChatRepository } from "../features/chat/storage/repository";
 import { orderedDatabase, type OrderedDatabase } from "../storage/database";
 import { createAudioArbiter, type AudioArbiter } from "../device/audio";
@@ -129,6 +134,18 @@ export async function openResources(
     const store = new ChatRepository(db, randomUUID);
     await store.initialize();
     orThrow(await tokenizer);
+    const tell = (told: Told) => {
+      if (told.kind === "notice")
+        notify({ title: told.title, reason: told.reason });
+      else showToast(told);
+    };
+    const files: RecordingFiles = {
+      exists: (uri) => new File(uri).exists,
+      read: (uri) => new File(uri).base64(),
+      remove: removeFile,
+    };
+    // A recording a draft holds in its file is saved before its chat opens.
+    await recoverRecordings(store, files, tell);
     const catalog = () =>
       queryClient.getQueryData<RouterModel[]>(MODEL_CATALOG_KEY);
     const controller = new ChatWorkspace({
@@ -145,11 +162,8 @@ export async function openResources(
         audioIssue: (model) => audioInputIssue(model, catalog()),
         imageIssue: (model) => imageInputIssue(model, catalog()),
       },
-      tell: (told) => {
-        if (told.kind === "notice")
-          notify({ title: told.title, reason: told.reason });
-        else showToast(told);
-      },
+      tell,
+      files,
       now: Date.now,
     });
     // The saved chats are listed after the new chat opens; History shows
@@ -189,7 +203,7 @@ export async function openResources(
       responseSpeech,
     };
     const background = AppState.addEventListener("change", (status) => {
-      if (status !== "active") void controller.flushDraft();
+      if (status !== "active") void controller.flushDrafts();
     });
     // What a model takes is read from the catalog, and a chat without its
     // own model answers with the default.

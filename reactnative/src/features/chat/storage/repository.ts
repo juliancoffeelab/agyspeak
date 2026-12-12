@@ -9,8 +9,10 @@ import type {
   PhotoAttachment,
   PhotoReference,
   ChatSummary,
+  KeptRecording,
 } from "./contracts.ts";
 import { MissingChatError, summarizeDraft } from "./contracts.ts";
+import { present } from "../../../utils/invariant.ts";
 import {
   encodedLength,
   megabytes,
@@ -39,17 +41,43 @@ const toAttachment = (row: PhotoRow): PhotoAttachment => ({
 
 type RecordingRow = Row<
   "draft_recordings",
-  "media_id" | "format" | "encoded_length" | "duration_millis" | "levels"
+  | "file"
+  | "media_id"
+  | "format"
+  | "encoded_length"
+  | "duration_millis"
+  | "levels"
 >;
+const RECORDING_COLUMNS =
+  "file, media_id, format, encoded_length, duration_millis, levels";
 // A recording's loudness bars, stored as JSON.
 const levels = z.array(z.number());
-const toRecording = (row: RecordingRow): AudioRef => ({
-  key: String(row.media_id),
-  format: row.format,
-  encodedLength: row.encoded_length,
-  durationMillis: row.duration_millis,
-  levels: row.levels === null ? null : levels.parse(JSON.parse(row.levels)),
-});
+// Why a recording row without a file has its bytes' facts.
+const SAVED_ROW = "A recording row names its file or its saved bytes.";
+const toRecording = (row: RecordingRow): DraftRecording => {
+  const facts = {
+    format: row.format,
+    durationMillis: row.duration_millis,
+    levels: row.levels === null ? null : levels.parse(JSON.parse(row.levels)),
+  };
+  return row.file !== null
+    ? { kind: "file", kept: { file: row.file, ...facts } }
+    : {
+        kind: "saved",
+        audio: {
+          key: String(present(row.media_id, SAVED_ROW)),
+          encodedLength: present(row.encoded_length, SAVED_ROW),
+          ...facts,
+        },
+      };
+};
+
+// The recording a draft holds: its bytes saved, as the message sending it
+// will name them, or still only in its file.
+export type DraftRecording =
+  { kind: "saved"; audio: AudioRef } | { kind: "file"; kept: KeptRecording };
+// A draft's recording still in its file.
+export type KeptDraftRecording = { chatId: string; kept: KeptRecording };
 
 // What a chat's draft holds: its text, its photos, and the recording a
 // message sending it is made of until that message is written, or that was
@@ -57,7 +85,7 @@ const toRecording = (row: RecordingRow): AudioRef => ({
 export type DraftContents = {
   text: string;
   photos: PhotoAttachment[];
-  recording: AudioRef | null;
+  recording: DraftRecording | null;
 };
 
 // One chat as storage committed it: its log, checked against the stored
@@ -135,6 +163,7 @@ export class ChatRepository {
             FROM entries, json_each(entries.body, '$.photos') AS photo
           UNION ALL
           SELECT CAST(media_id AS TEXT) FROM draft_recordings
+            WHERE media_id IS NOT NULL
           UNION ALL
           SELECT CAST(media_id AS TEXT) FROM draft_photos
         )`,
@@ -239,6 +268,15 @@ export class ChatRepository {
   }
 
   // Mutations and the result they return succeed or roll back together.
+  // Throws `MissingChatError` unless chat `chatId` is saved.
+  private async requireChat(tx: Connection, chatId: string) {
+    const chat = await tx.getFirstAsync<Row<"chats", "id">>(
+      "SELECT id FROM chats WHERE id = ?",
+      chatId,
+    );
+    if (chat === null) throw new MissingChatError();
+  }
+
   private transaction<T>(action: (tx: Connection) => Promise<T>) {
     return this.db.run(async (db) => {
       let result: { value: T } | undefined;
@@ -337,41 +375,102 @@ export class ChatRepository {
     });
   }
 
-  // Saves a recording as the draft's, for a message about to send it; it
-  // stays the draft's until the message's write takes it (see `writeLog`).
+  // Makes the recording in `kept.file` the draft's, from the moment it
+  // ended: the file stays where it is until `saveRecording` has its bytes.
   // A draft holds one recording.
-  stageRecording(
-    chatId: string,
-    data: string,
-    audio: Omit<AudioRef, "key" | "encodedLength">,
-  ): Promise<AudioRef> {
+  keepRecording(chatId: string, kept: KeptRecording): Promise<void> {
     return this.transaction(async (tx) => {
-      const result = await tx.runAsync(
-        `INSERT INTO media (chat_id, data, thumbnail)
-          SELECT ?, ?, NULL WHERE EXISTS (SELECT 1 FROM chats WHERE id = ?)`,
-        chatId,
-        data,
-        chatId,
-      );
-      if (result.changes !== 1) throw new MissingChatError();
+      await this.requireChat(tx, chatId);
       await tx.runAsync(
         `INSERT INTO draft_recordings
-          (chat_key, media_id, format, encoded_length, duration_millis, levels)
-          VALUES (?, ?, ?, ?, ?, ?)`,
+          (chat_key, file, media_id, format, encoded_length, duration_millis, levels)
+          VALUES (?, ?, NULL, ?, NULL, ?, ?)`,
         chatId,
-        result.lastInsertRowId,
-        audio.format,
-        data.length,
-        audio.durationMillis,
-        audio.levels === null ? null : JSON.stringify(audio.levels),
+        kept.file,
+        kept.format,
+        kept.durationMillis,
+        kept.levels === null ? null : JSON.stringify(kept.levels),
       );
-      const recording = await this.readRecordingDraftFrom(tx, chatId);
-      if (recording === null) throw new Error("The recording wasn’t saved.");
-      return recording;
     });
   }
 
-  // Removes the draft's recording and its bytes.
+  // Saves the bytes of the draft's recording in `kept.file`, `data`, for a
+  // message about to send it; it stays the draft's until the message's
+  // write takes it (see `writeLog`). Its file may not have been written as
+  // the draft's yet. Once this commits, the file holds nothing the draft
+  // needs.
+  saveRecording(
+    chatId: string,
+    kept: KeptRecording,
+    data: string,
+  ): Promise<AudioRef> {
+    return this.transaction(async (tx) => {
+      await this.requireChat(tx, chatId);
+      const held = await tx.getFirstAsync<Row<"draft_recordings", "file">>(
+        "SELECT file FROM draft_recordings WHERE chat_key = ?",
+        chatId,
+      );
+      if (held !== null && held.file !== kept.file)
+        throw new Error("The draft holds another recording.");
+      const media = await tx.runAsync(
+        "INSERT INTO media (chat_id, data, thumbnail) VALUES (?, ?, NULL)",
+        chatId,
+        data,
+      );
+      await tx.runAsync(
+        "DELETE FROM draft_recordings WHERE chat_key = ?",
+        chatId,
+      );
+      await tx.runAsync(
+        `INSERT INTO draft_recordings
+          (chat_key, file, media_id, format, encoded_length, duration_millis, levels)
+          VALUES (?, NULL, ?, ?, ?, ?, ?)`,
+        chatId,
+        media.lastInsertRowId,
+        kept.format,
+        data.length,
+        kept.durationMillis,
+        kept.levels === null ? null : JSON.stringify(kept.levels),
+      );
+      const recording = await this.readRecordingDraftFrom(tx, chatId);
+      if (recording?.kind !== "saved")
+        throw new Error("The recording wasn’t saved.");
+      return recording.audio;
+    });
+  }
+
+  // Drops the draft's recording in `file`, whose file is gone; a draft
+  // holding another is left as it is.
+  dropKeptRecording(chatId: string, file: string): Promise<void> {
+    return this.transaction(async (tx) => {
+      await tx.runAsync(
+        "DELETE FROM draft_recordings WHERE chat_key = ? AND file = ?",
+        chatId,
+        file,
+      );
+    });
+  }
+
+  // The drafts' recordings still only in their files.
+  readKeptRecordings(): Promise<KeptDraftRecording[]> {
+    return this.db.run(async (db) => {
+      const rows = await db.getAllAsync<
+        RecordingRow & Row<"draft_recordings", "chat_key">
+      >(
+        `SELECT chat_key, ${RECORDING_COLUMNS} FROM draft_recordings
+          WHERE file IS NOT NULL ORDER BY chat_key`,
+      );
+      return rows.flatMap((row) => {
+        const recording = toRecording(row);
+        return recording.kind === "file"
+          ? [{ chatId: row.chat_key, kept: recording.kept }]
+          : [];
+      });
+    });
+  }
+
+  // Removes the draft's recording and its saved bytes; its file, if it is
+  // still in one, is the caller's to delete once this commits.
   removeRecordingDraft(chatId: string): Promise<void> {
     return this.transaction(async (tx) => {
       await tx.runAsync(
@@ -433,7 +532,7 @@ export class ChatRepository {
   }
   private async readRecordingDraftFrom(db: Reader, chatId: string) {
     const row = await db.getFirstAsync<RecordingRow>(
-      "SELECT media_id, format, encoded_length, duration_millis, levels FROM draft_recordings WHERE chat_key = ?",
+      `SELECT ${RECORDING_COLUMNS} FROM draft_recordings WHERE chat_key = ?`,
       chatId,
     );
     return row === null ? null : toRecording(row);
@@ -451,13 +550,7 @@ export class ChatRepository {
   // `writeLog`).
   addPhotoDraft(chatId: string, photos: PhotoInput[]) {
     return this.transaction(async (tx) => {
-      if (
-        (await tx.getFirstAsync<Row<"chats", "id">>(
-          "SELECT id FROM chats WHERE id = ?",
-          chatId,
-        )) === null
-      )
-        throw new MissingChatError();
+      await this.requireChat(tx, chatId);
       const existing = await tx.getFirstAsync<{ count: number; size: number }>(
         "SELECT COUNT(*) AS count, COALESCE(SUM(encoded_length), 0) AS size FROM draft_photos WHERE chat_key = ?",
         chatId,

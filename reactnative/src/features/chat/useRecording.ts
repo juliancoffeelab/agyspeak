@@ -15,8 +15,8 @@ import { useChatScope } from "./chatContext";
 import { notify } from "../../ui/notice/ConfirmDialog";
 import { showToast } from "../../ui/notice/Toast";
 import { removeFile } from "../../device/files";
-import type { TurnResult } from "./runtime/draft";
-import type { Clip } from "./runtime/session";
+import type { KeptRecording } from "./storage/contracts";
+import { summarizeLevels } from "./runtime/log";
 import {
   AUDIO_FORMATS,
   MAX_AUDIO_BYTES,
@@ -49,9 +49,30 @@ const RECORDING_OPTIONS = {
   isMeteringEnabled: true,
 } as const;
 
-// A clip is sent by `sendClip`, which is its chat's: it reads the clip's
-// file, and says once whether the clip was saved there.
-type SendClip = (clip: Clip) => Promise<TurnResult>;
+// Takes a finished clip for its chat's draft, whose it is from then on,
+// file and all.
+type KeepClip = (kept: KeptRecording) => void;
+
+// Hands a recorder's or the picker's clip to its chat with its file, unless
+// the file holds nothing to keep, which is told. Its format and size are
+// checked here, once.
+const handOver = (keep: KeepClip) => (clip: RecordingClip) => {
+  const file = new File(clip.uri);
+  if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES) {
+    removeFile(clip.uri);
+    notify({
+      title: "Input unavailable",
+      reason: `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
+    });
+    return;
+  }
+  keep({
+    file: clip.uri,
+    format: clip.format,
+    durationMillis: clip.durationMillis ?? null,
+    levels: clip.levels === undefined ? null : summarizeLevels(clip.levels),
+  });
+};
 
 export function useRecording(active: boolean) {
   const { speech: replySpeech, audio } = useChatScope();
@@ -110,83 +131,47 @@ export function useRecording(active: boolean) {
       session.setActive(false);
     };
   }, [session, active]);
-  useEffect(
-    () => () => {
-      session.setActive(false);
-      void session.discard();
-    },
-    [session],
-  );
+  // The screen going away ends a recording, which its chat keeps.
+  useEffect(() => () => session.setActive(false), [session]);
   useEffect(() => {
     if (state.phase !== "recording") return;
     const timer = setInterval(() => session.sample(), 150);
     return () => clearInterval(timer);
   }, [session, state.phase]);
 
-  // Hands the clip to its chat, whose it is from then on, whatever the
-  // screen does: how its message was answered.
-  async function send(sendClip: SendClip): Promise<TurnResult> {
-    let sent: Promise<TurnResult> = Promise.resolve("refused");
-    await session.send(
-      (clip) =>
-        new Promise<boolean>((settled) => {
-          const file = new File(clip.uri);
-          if (!file.exists || !file.size || file.size > MAX_AUDIO_BYTES) {
-            notify({
-              title: "Input unavailable",
-              reason: `Choose a nonempty audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
-            });
-            settled(false);
-            return;
-          }
-          sent = sendClip({
-            format: clip.format,
-            durationMillis: clip.durationMillis,
-            levels: clip.levels,
-            read: () => file.base64(),
-            settled,
-          });
-        }),
-    );
-    return sent;
-  }
-  async function attach(sendClip: SendClip): Promise<TurnResult> {
-    const selected = await session.pick(
-      async (): Promise<RecordingClip | null> => {
-        const result = await getDocumentAsync({
-          type: "audio/*",
-          copyToCacheDirectory: true,
-          multiple: false,
+  // Picks an audio file for the chat `keep` is of: whether one was handed
+  // over.
+  function attach(keep: KeepClip) {
+    return session.pick(async (): Promise<RecordingClip | null> => {
+      const result = await getDocumentAsync({
+        type: "audio/*",
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      const asset = result.assets?.[0];
+      if (result.canceled || asset === undefined) return null;
+      const format = asset.name.split(".").at(-1)?.toLowerCase() ?? "";
+      if (!AUDIO_FORMATS.includes(format)) {
+        removeFile(asset.uri);
+        showToast({
+          kind: "note",
+          text: `Choose a supported audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
         });
-        const asset = result.assets?.[0];
-        if (result.canceled || asset === undefined) return null;
-        const format = asset.name.split(".").at(-1)?.toLowerCase() ?? "";
-        const file = new File(asset.uri);
-        if (
-          !AUDIO_FORMATS.includes(format) ||
-          !file.size ||
-          file.size > MAX_AUDIO_BYTES
-        ) {
-          removeFile(asset.uri);
-          showToast({
-            kind: "note",
-            text: `Choose a supported audio file under ${megabytes(MAX_AUDIO_BYTES)}.`,
-          });
-          return null;
-        }
-        return { uri: asset.uri, format };
-      },
-    );
-    return selected ? send(sendClip) : "refused";
+        return null;
+      }
+      return { uri: asset.uri, format };
+    }, handOver(keep));
   }
   return {
     state,
     // The recording stops by itself after the given seconds, or at the
-    // longest recording allowed when that is shorter.
-    start: (seconds: number) =>
-      session.start(Math.min(MAX_RECORDING_SECONDS, seconds)),
+    // longest recording allowed when that is shorter. However it ends but
+    // by `discard`, its clip is handed to `keep`.
+    start: (seconds: number, keep: KeepClip) =>
+      session.start(Math.min(MAX_RECORDING_SECONDS, seconds), handOver(keep)),
+    // Ends the recording, handing its clip over.
+    finish: () => session.finish(),
     discard: () => session.discard(),
-    send,
     attach,
   };
 }

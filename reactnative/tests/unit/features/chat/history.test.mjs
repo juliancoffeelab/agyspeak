@@ -10,6 +10,7 @@ import {
   readLatest,
   savedChats,
   startAt,
+  draftRecording,
 } from "../../../helpers/sqlite.mjs";
 
 const texts = (log) =>
@@ -112,7 +113,7 @@ test("deleting a chat deletes its entries and media, and the new chat stays", as
     await store.initialize();
     await appendTurn(store, "first", "Keep", "Reply", 1);
     await appendTurn(store, "second", "Delete", "Reply", 2);
-    await store.stageRecording("first", "UklGRg==", MOCK_CLIP);
+    await draftRecording(store, "first", "UklGRg==", MOCK_CLIP);
     await store.remove("first");
     assert.deepEqual(
       (await readHistory(store)).chats.map((chat) => chat.id),
@@ -213,13 +214,13 @@ test("a recording is kept by the entry or draft that names it; one neither names
     const audio = { data: "UklGRg==", format: "wav" };
     await store.seedChat("voice");
     await store.seedChat("other");
-    const { key } = await store.stageRecording("voice", audio.data, MOCK_CLIP);
+    const { key } = await draftRecording(store, "voice", audio.data, MOCK_CLIP);
     const unsent = String(
       sqlite
         .prepare("INSERT INTO media (chat_id, data) VALUES ('voice', 'AAAA')")
         .run().lastInsertRowid,
     );
-    const drafted = await store.stageRecording("other", "BBBB", MOCK_CLIP);
+    const drafted = await draftRecording(store, "other", "BBBB", MOCK_CLIP);
     await store.writeLog(
       "voice",
       0,
@@ -240,7 +241,10 @@ test("a recording is kept by the entry or draft that names it; one neither names
     );
     // The message's write took the recording from its draft.
     assert.equal((await store.activate("voice")).draft.recording, null);
-    assert.deepEqual((await store.activate("other")).draft.recording, drafted);
+    assert.deepEqual((await store.activate("other")).draft.recording, {
+      kind: "saved",
+      audio: drafted,
+    });
     await assert.rejects(store.readMedia([unsent]), /no longer saved/);
   } finally {
     sqlite.close();
@@ -255,7 +259,8 @@ test("opening a chat never reads its recordings' or photos' bytes; a request rea
     await store.seedChat("voice");
     const keys = [];
     for (let i = 0; i < 4; i++) {
-      const { key } = await store.stageRecording(
+      const { key } = await draftRecording(
+        store,
         "voice",
         audio.data,
         MOCK_CLIP,
@@ -316,7 +321,7 @@ test("drafts survive reopening alongside existing conversations, listed by what 
     await first.store.initialize();
     await appendTurn(first.store, "chat", "Hello", "Hi", 1);
     await appendTurn(first.store, "voice", "Say it", "Go on", 2);
-    await first.store.stageRecording("voice", "UklGRg==", MOCK_CLIP);
+    await draftRecording(first.store, "voice", "UklGRg==", MOCK_CLIP);
     first.sqlite.close();
     const second = connect(path);
     await second.store.initialize();

@@ -116,8 +116,9 @@ test("failed writes retain a dirty draft for retry; closed sessions cannot write
   draft.edit("kept");
   const failed = await draft.flush();
   assert.equal(failed.ok, false);
-  assert.equal(failed.error.operation, "save");
-  assert.match(failed.error.cause.message, /disk/);
+  assert.equal(failed.error.length, 1);
+  assert.equal(failed.error[0].operation, "save");
+  assert.match(failed.error[0].cause.message, /disk/);
   fail = false;
   await draft.flush();
   draft.close();
@@ -139,7 +140,7 @@ test("drafts stay isolated per chat, and a draft alone does not make the new cha
     const snapshot = controller.state.getState();
     snapshot.open.draft.edit("New chat draft");
     assert.equal(controller.state.getState(), snapshot);
-    await controller.flushDraft();
+    assert.equal(await controller.flushDrafts(), true);
     assert.deepEqual(
       (await savedChats(store)).map((chat) => chat.id),
       ["existing"],
@@ -202,7 +203,12 @@ for (const kind of ["text", "audio"])
         const sending =
           kind === "text"
             ? controller.state.getState().open.send()
-            : sendAudio(controller, { data: "UklGRg==", format: "wav" });
+            : sendAudio(controller, {
+                data: "UklGRg==",
+                format: "wav",
+                durationMillis: null,
+                levels: null,
+              });
         let result = null;
         sending.then((value) => (result = value));
         await writing;
@@ -258,7 +264,12 @@ test("audio Send keeps a text draft instead of consuming it", async () => {
     const draft = controller.state.getState().open.draft;
     draft.edit("text for later");
     await draft.flush();
-    await sendAudio(controller, { data: "UklGRg==", format: "wav" });
+    await sendAudio(controller, {
+      data: "UklGRg==",
+      format: "wav",
+      durationMillis: null,
+      levels: null,
+    });
     assert.deepEqual(
       (await savedChats(store)).map((chat) => chat.id),
       [draft.chatId],
@@ -324,7 +335,7 @@ test("a draft whose save fails is kept across navigation and reused on return", 
     assert.equal(state.open.draft, draft, "returning reuses the kept draft");
     assert.equal(state.open.draft.value.text, "unsaved scratch");
     state.open.draft.edit("unsaved scratch, edited");
-    await controller.flushDraft();
+    assert.equal(await controller.flushDrafts(), true);
     assert.equal(
       await store.readDraft(draft.chatId),
       "unsaved scratch, edited",

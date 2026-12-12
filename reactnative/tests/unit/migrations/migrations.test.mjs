@@ -5,7 +5,12 @@ import test from "node:test";
 import { logIssue } from "../../../src/features/chat/runtime/log.ts";
 import * as v16 from "../../../src/migrations/history/v16.ts";
 import { testExports as migrationTests } from "../../../src/migrations/index.ts";
-import { backups, connect, readHistory } from "../../helpers/sqlite.mjs";
+import {
+  backups,
+  connect,
+  draftRecording,
+  readHistory,
+} from "../../helpers/sqlite.mjs";
 
 const { historyRows } = migrationTests;
 
@@ -437,10 +442,17 @@ test("the undo takes the upgraded baseline and version 16's logs back to version
   const { store, sqlite } = atVersion16();
   writeLogs(sqlite, V16_LOGS);
   await store.initialize();
-  const { key } = await store.stageRecording("empty", "UklGRg==", {
+  const { key } = await draftRecording(store, "empty", "UklGRg==", {
     format: "wav",
     durationMillis: 1200,
     levels: [0.5, 1],
+  });
+  // A recording kept by its file, its bytes not saved yet.
+  await store.keepRecording("asked", {
+    file: "file:///cache/recording.m4a",
+    format: "m4a",
+    durationMillis: 900,
+    levels: null,
   });
   const photo = { data: "/9j/later", thumbnail: "/9j/t", width: 3, height: 4 };
   await store.addPhotoDraft("empty", [photo]);
@@ -449,8 +461,9 @@ test("the undo takes the upgraded baseline and version 16's logs back to version
   assert.equal(version(sqlite), 16);
   assert.equal(schema(sqlite), schema(fixture.sqlite));
   assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
-  // The declared loss: the draft's recording, its bytes left for version
-  // 16 to delete at its next start. The drafts' photos are back in
+  // The declared loss: the drafts' recordings, the bytes of one saved left
+  // for version 16 to delete at its next start, and the file of one not
+  // saved left in the cache. The drafts' photos are back in
   // `draft_photos`, in the order they were attached, numbered from 1.
   const expected = cells(fixture.sqlite);
   assert.deepEqual(cells(sqlite), {

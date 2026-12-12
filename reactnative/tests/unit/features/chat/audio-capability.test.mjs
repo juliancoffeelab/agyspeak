@@ -31,7 +31,12 @@ const MOCK_TEXT_AND_AUDIO_MODELS = [
     outputPrice: null,
   },
 ];
-const MOCK_RECORDING_TO_SEND = { data: "UklGRg==", format: "wav" };
+const MOCK_RECORDING_TO_SEND = {
+  data: "UklGRg==",
+  format: "wav",
+  durationMillis: null,
+  levels: null,
+};
 const said = (text, audio = null) => ({
   kind: "user",
   text,
@@ -93,7 +98,7 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
     await tick();
     const draft = controller.state.getState().open.draft;
     draft.edit("Keep this draft");
-    await controller.flushDraft();
+    assert.equal(await controller.flushDrafts(), true);
     await controller.state.getState().open.chooseModel("text");
     const before = await readLatest(store);
     assert.equal(await controller.state.getState().open.send(), "refused");
@@ -102,6 +107,9 @@ test("a chat whose request carries audio refuses sends and retries on a text mod
       await sendAudio(controller, MOCK_RECORDING_TO_SEND),
       "refused",
     );
+    // The recording is the draft's until it is sent or discarded.
+    assert.ok(draft.getRecording());
+    assert.equal((await draft.removeRecording()).ok, true);
     assert.match(
       controller.state.getState().open.command({ kind: "retry" }),
       /support audio/,

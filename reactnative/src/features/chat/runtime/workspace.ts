@@ -2,7 +2,15 @@ import { createStore, type StoreApi } from "zustand/vanilla";
 
 import { providerMessages } from "./chatRuntime.ts";
 import { replyRequest, type Log, type ModelFacts } from "./log.ts";
-import { ChatSession, BUSY, DRAFT_UNSAVED, type Told } from "./session.ts";
+import {
+  ChatSession,
+  BUSY,
+  DRAFT_UNSAVED,
+  unsavedTold,
+  type Told,
+} from "./session.ts";
+import type { Flushed } from "./PersistentDraft.ts";
+import type { RecordingFiles } from "./recordings.ts";
 import type {
   ChatList,
   ChatRepository,
@@ -59,6 +67,7 @@ export type WorkspaceOptions = {
   models: ModelInfo;
   now: () => number;
   tell: (told: Told) => void;
+  files: RecordingFiles;
 };
 
 const RUNNING = ["making-room", "writing", "compacting", "continuing"];
@@ -129,6 +138,7 @@ export class ChatWorkspace {
       facts: (model) => this.facts(model),
       now: options.now,
       tell: options.tell,
+      files: options.files,
       onList: (list) => this.applyList(list),
       onPhase: () => this.refreshRunning(),
       hold: () => {
@@ -158,6 +168,14 @@ export class ChatWorkspace {
   private failed(message: string, cause: Error) {
     this.options.tell({ kind: "failure", message, cause });
   }
+  // Tells what a save of a draft left unsaved, as of the open chat's
+  // draft or another's.
+  private unsaved(flushed: Flushed, open: boolean) {
+    if (flushed.ok) return;
+    const text = open ? DRAFT_UNSAVED : KEPT_DRAFT_UNSAVED;
+    for (const failure of flushed.error)
+      this.options.tell(unsavedTold(failure, text));
+  }
 
   // What a model takes may have changed: the catalog loaded, or the default
   // model changed. Every chat is told what is known of its model now.
@@ -178,11 +196,16 @@ export class ChatWorkspace {
     );
   }
 
-  // Saves the open chat's draft: whether it was, the failure told.
-  async flushDraft() {
-    const flushed = await this.current.open.draft.flush();
-    if (!flushed.ok) this.failed(DRAFT_UNSAVED, flushed.error.cause);
-    return flushed.ok;
+  // Saves every chat's draft, as the app leaves the screen: whether all
+  // were, each failure told.
+  async flushDrafts() {
+    let all = true;
+    for (const session of [...this.sessions.values()]) {
+      const flushed = await session.draft.flush();
+      this.unsaved(flushed, session === this.current.open);
+      all &&= flushed.ok;
+    }
+    return all;
   }
 
   private open(workspace: Workspace) {
@@ -211,11 +234,7 @@ export class ChatWorkspace {
           : store.activate(id));
         this.open(workspace);
       });
-      if (!flushed.ok)
-        this.failed(
-          this.current.open !== previous ? KEPT_DRAFT_UNSAVED : DRAFT_UNSAVED,
-          flushed.error.cause,
-        );
+      this.unsaved(flushed, this.current.open === previous);
       if (opened.ok) return true;
       console.error("Couldn’t open the chat.", opened.error);
       previous.resume();
@@ -282,14 +301,8 @@ export class ChatWorkspace {
   async dispose() {
     this.disposed = true;
     const open = this.current.open;
-    for (const session of this.sessions.values()) {
-      const flushed = await session.dispose();
-      if (flushed.ok) continue;
-      this.failed(
-        session === open ? DRAFT_UNSAVED : KEPT_DRAFT_UNSAVED,
-        flushed.error.cause,
-      );
-    }
+    for (const session of this.sessions.values())
+      this.unsaved(await session.dispose(), session === open);
     this.sessions.clear();
   }
 }

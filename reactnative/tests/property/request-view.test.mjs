@@ -126,6 +126,7 @@ function turn(heavy) {
           data: sizes.audio,
           format: fc.constantFrom("wav", "mp3", "m4a"),
           durationMillis: fc.constant(1000),
+          levels: fc.constant(null),
         }),
       }),
     },
