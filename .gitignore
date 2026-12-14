@@ -19,3 +19,6 @@ wheels/
 # permissions and session files stay on this machine.
 /.claude/*
 !/.claude/skills
+
+# editors
+nvim.log
