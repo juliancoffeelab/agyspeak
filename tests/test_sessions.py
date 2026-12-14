@@ -2,14 +2,15 @@ import json
 from pathlib import Path
 
 import pytest
-import typer
 
-from agyspeak import cli
-from agyspeak.sessions import SessionPreferences, write_last_session
+from agyspeak import sessions
+from agyspeak.providers.contract import Failed, Selection
+from agyspeak.result import Ok
+from agyspeak.sessions import Change, SavedConversation, write_last_session
 
 
 @pytest.fixture
-def sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     path = tmp_path / "sessions.jsonl"
     rows = [
         {"id": "aaaa1111-x", "model": "m", "title": "", "started": "1", "updated": "1"},
@@ -17,38 +18,35 @@ def sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         {"id": "bbbb3333-x", "model": "m", "title": "", "started": "3", "updated": "3"},
     ]
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    monkeypatch.setattr(cli, "SESSIONS", path)
+    monkeypatch.setattr(sessions, "SESSIONS", path)
     return path
 
 
-def test_unique_prefix_expands(sessions: Path) -> None:
-    assert cli._resolve_conversation("bbbb") == "bbbb3333-x"
+def test_unique_prefix_expands(registry: Path) -> None:
+    assert sessions.resolve_conversation("bbbb").value.remote_id == "bbbb3333-x"
 
 
-def test_unknown_prefix_is_refused(sessions: Path) -> None:
-    with pytest.raises(typer.Exit):
-        cli._resolve_conversation("bbbbb3333")  # the typo that bit us
+def test_unknown_prefix_is_refused(registry: Path) -> None:
+    # the typo that bit us
+    assert sessions.resolve_conversation("bbbbb3333").error == Failed("no saved session starts with 'bbbbb3333'", None)
 
 
-def test_ambiguous_prefix_is_refused(sessions: Path) -> None:
-    with pytest.raises(typer.Exit):
-        cli._resolve_conversation("aaaa")
+def test_ambiguous_prefix_is_refused(registry: Path) -> None:
+    assert sessions.resolve_conversation("aaaa").error == Failed("ambiguous prefix 'aaaa', matches 2 sessions", None)
 
 
 def test_save_session_includes_voice_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     last_session = tmp_path / "last_session.json"
-    monkeypatch.setattr(cli, "LAST_SESSION", last_session)
-    monkeypatch.setattr(cli, "STATE_DIR", tmp_path)
-    client = cli.AgyClient.__new__(cli.AgyClient)
-    client.conversation_id = "conversation-id"
-    client.model = "model-id"
-
-    cli._save_session(client, cli.VoiceMode(voice="bm_fable", enabled=True))
+    monkeypatch.setattr(sessions, "LAST_SESSION", last_session)
+    monkeypatch.setattr(sessions, "STATE_DIR", tmp_path)
+    sessions.save(Change(Selection("antigravity", "model-id", "medium"), "conversation-id", "bm_fable", True, None))
 
     assert json.loads(last_session.read_text()) == {
+        "provider": "antigravity",
         "conversation_id": "conversation-id",
         "model": "model-id",
         "effort": "medium",
+        "selection": {"provider": "antigravity", "conversation_id": None, "model": "model-id", "effort": "medium"},
         "voice": "bm_fable",
         "voice_mode": True,
     }
@@ -59,25 +57,25 @@ def test_voice_change_before_first_turn_preserves_last_conversation(
 ) -> None:
     last_session = tmp_path / "last_session.json"
     last_session.write_text(json.dumps({"conversation_id": "keep-me", "model": "old"}))
-    monkeypatch.setattr(cli, "LAST_SESSION", last_session)
-    monkeypatch.setattr(cli, "STATE_DIR", tmp_path)
-    client = cli.AgyClient.__new__(cli.AgyClient)
-    client.conversation_id = None
-    client.model = "new"
-
-    cli._save_session(client, cli.VoiceMode(voice="am_echo", enabled=False))
+    monkeypatch.setattr(sessions, "LAST_SESSION", last_session)
+    monkeypatch.setattr(sessions, "STATE_DIR", tmp_path)
+    sessions.save(Change(Selection("antigravity", "new", None), None, "am_echo", False, None))
 
     assert json.loads(last_session.read_text())["conversation_id"] == "keep-me"
 
 
-def test_legacy_model_suffix_migrates_to_separate_preferences():
-    assert SessionPreferences.from_record({'id': 'old-chat', 'model': 'gemini-3.8-flash-high'}) == (
-        SessionPreferences('old-chat', 'gemini-3.8-flash', 'high')
-    )
+def test_saved_conversation_is_read_as_written_or_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(sessions, 'LAST_SESSION', tmp_path / 'last.json')
+    def resume(record):
+        sessions.LAST_SESSION.write_text(json.dumps(record))
+        return sessions.read_last_session().resume
+    record = {'provider': 'codex', 'conversation_id': 'chat', 'model': 'gemini-3.8-flash-high'}
+    assert resume(record) == Ok(SavedConversation(Selection('codex', 'gemini-3.8-flash-high', None), 'chat'))
+    assert 'malformed' in resume({**record, 'model': 7}).error.message
+    assert 'no provider' in resume({'conversation_id': 'chat', 'model': 'gemini-3.8-flash'}).error.message
 
 
 def test_failed_atomic_save_preserves_previous_record(monkeypatch, tmp_path):
-    from agyspeak import sessions
     path = tmp_path / 'last.json'
     path.write_text('{"effort":"high"}')
     def fail_replace(*args):

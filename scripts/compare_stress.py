@@ -20,7 +20,33 @@ from google import genai
 from google.genai import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from agyspeak.backend import AgyClient
+from agyspeak import speech
+from agyspeak.providers.antigravity import AgyClient, resolve_binary
+from agyspeak.result import Err, Ok
+from agyspeak.providers.contract import Conversation, McpServer, Selection
+
+
+def _client(turn_timeout: float) -> AgyClient:
+    """A one-off client with no preamble. Its speech tools have no harness to
+    reach, so they fail if the model calls them."""
+    command, args, env = speech.mcp_launch(Path(tempfile.gettempdir()) / "agyspeak-no-speech.sock")
+    match resolve_binary(None):
+        case Err(missing):
+            raise SystemExit(missing.message)
+        case Ok(binary):
+            pass
+    return AgyClient(
+        binary=binary, speech_tools=McpServer(speech.MCP_SERVER, command, tuple(args), env),
+        preamble=None, yolo=False, turn_timeout=turn_timeout, on_force_stop=None,
+    )
+
+
+def _send(client: AgyClient, prompt: str, audio: Path | None):
+    """The turn, or its failure's cause raised."""
+    return client.send(
+        Conversation(Selection(client.name, None, None), None, False), prompt, audio,
+        on_event=lambda event: None, on_permission=lambda call: False,
+    ).map_err(lambda failed: failed.cause).or_raise()
 
 
 PROMPT = (
@@ -93,8 +119,8 @@ def main():
                               "Use the native file-viewing tool (view_file or read_file) to open BOTH files "
                               "and listen to their returned native audio. Do not use shell commands or "
                               "external transcription tools. If audio is unavailable, answer unclear.")
-                    with AgyClient(preamble=None, turn_timeout=120) as client:
-                        turn = client.send(cli_prompt)
+                    with _client(120) as client:
+                        turn = _send(client, cli_prompt, None)
                     text = turn.response.strip()
                     result.update(status=turn.status, denied_actions=len(turn.denied_actions), log=str(turn.log_path))
                     if text.startswith("```"):

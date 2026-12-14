@@ -1,4 +1,4 @@
-"""Install Google's official ACP runtime: python -m agyspeak.acp_runtime.
+"""Install Google's official ACP runtime: python -m agyspeak.providers.acp_runtime.
 
 Downloads software only; does not authenticate or request model inference.
 """

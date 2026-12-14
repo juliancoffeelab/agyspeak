@@ -15,13 +15,23 @@ import time
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
-from typing import BinaryIO, TextIO
+from typing import BinaryIO, Protocol, TextIO
 
 
 class AcpError(RuntimeError):
     def __init__(self, error: dict):
         self.code = error.get("code")
         super().__init__(error.get("message", "ACP request failed"))
+
+
+class AcpHandler(Protocol):
+    """Receives what the agent sends while one request is running."""
+
+    def notify(self, method: str, params: dict) -> None: ...
+
+    def answer(self, method: str, params: dict) -> dict:
+        """The result for the agent's request; raise AcpError to refuse it."""
+        ...
 
 
 class ConnectionState(Enum):
@@ -31,7 +41,11 @@ class ConnectionState(Enum):
 
 
 class AcpConnection:
-    def __init__(self, binary: str, cwd: Path, diagnostic_log: Path | None = None):
+    def __init__(
+        self, binary: str, cwd: Path, diagnostic_log: Path | None, on_force_stop: Callable[[], bool] | None,
+    ):
+        # Asked before force-stopping a process group that is still saving; None means never.
+        self.on_force_stop = on_force_stop
         self.diagnostic_log = diagnostic_log
         if diagnostic_log:
             diagnostic_log.parent.mkdir(parents=True, exist_ok=True)
@@ -47,10 +61,9 @@ class AcpConnection:
         os.set_blocking(self.process.stdin.fileno(), False)
         self.messages: queue.Queue[tuple[str, str | None]] = queue.Queue()
         self.sequence = 0
+        # The current turn's raw log, while one is running.
         self.log: TextIO | None = None
-        self.on_notification: Callable[[str, dict], None] = lambda method, params: None
-        self.on_request: Callable[[str, dict], dict] | None = None
-        self.on_force_stop: Callable[[], bool] | None = None
+        self._answering: str | int | None = None
         self.readers = []
         self.state = ConnectionState.OPEN
         self._partial_write = False
@@ -98,7 +111,10 @@ class AcpConnection:
         except (BrokenPipeError, OSError) as exc:
             raise RuntimeError("Antigravity ACP connection closed") from exc
 
-    def request(self, method: str, params: dict, timeout: float | None = None) -> dict:
+    def request(self, method: str, params: dict, timeout: float | None, handler: AcpHandler | None) -> dict:
+        """Send one request and return its result. Messages the agent sends
+        meanwhile go to `handler`; without one, notifications are dropped and
+        requests refused."""
         if not self.usable:
             raise RuntimeError(f"Antigravity ACP connection is {self.state.value} or disconnected")
         if self._request_active:
@@ -108,49 +124,16 @@ class AcpConnection:
         request_id = self.sequence
         deadline = time.monotonic() + timeout if timeout is not None else None
         sent = False
-        permission_id = None
+        self._answering = None
         try:
             self._write({"id": request_id, "method": method, "params": params}, deadline)
             sent = True
             while True:
-                remaining = deadline - time.monotonic() if deadline is not None else None
-                if remaining is not None and remaining <= 0:
-                    raise TimeoutError(f"Antigravity ACP timed out during {method}")
-                try:
-                    stream, line = self.messages.get(timeout=remaining)
-                except queue.Empty:
-                    raise TimeoutError(f"Antigravity ACP timed out during {method}") from None
-                if line is None:
-                    if stream == "stderr":
-                        continue
-                    details = f". Details: {self.diagnostic_log}" if self.diagnostic_log else ""
-                    raise RuntimeError(f"Antigravity ACP exited during {method}{details}")
-                if self.log:
-                    self.log.write(line if stream == "stdout" else f"stderr: {line}")
-                    self.log.flush()
-                if stream == "stderr":
+                message = self._receive(method, deadline)
+                if message is None:
                     continue
-                try:
-                    message = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    raise RuntimeError("Invalid JSON from Antigravity ACP") from exc
                 if "method" in message:
-                    if "id" in message:
-                        if self.on_request:
-                            permission_id = message["id"] if message["method"] == "session/request_permission" else None
-                            try:
-                                result = self.on_request(message["method"], message.get("params", {}))
-                            except AcpError as exc:
-                                self._write({"id": message["id"], "error": {"code": exc.code, "message": str(exc)}}, deadline)
-                            else:
-                                self._write({"id": message["id"], "result": result}, deadline)
-                            permission_id = None
-                        else:
-                            self._write({"id": message["id"], "error": {
-                                "code": -32601, "message": "Client method not supported",
-                            }}, deadline)
-                    else:
-                        self.on_notification(message["method"], message.get("params", {}))
+                    self._dispatch(message, handler, deadline)
                 elif message.get("id") == request_id:
                     if "error" in message:
                         raise AcpError(message["error"])
@@ -162,14 +145,60 @@ class AcpConnection:
             # Forced termination still requires the caller's confirmation.
             try:
                 if sent and method == "session/prompt":
-                    self.cancel(params["sessionId"], permission_id)
+                    self.cancel(params["sessionId"], self._answering)
             finally:
                 self.close()
             raise
         finally:
             self._request_active = False
 
-    def cancel(self, session_id: str, permission_id: str | int | None = None) -> None:
+    def _receive(self, method: str, deadline: float | None) -> dict | None:
+        """The agent's next JSON-RPC message, logged; None for a line of diagnostics."""
+        remaining = deadline - time.monotonic() if deadline is not None else None
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError(f"Antigravity ACP timed out during {method}")
+        try:
+            stream, line = self.messages.get(timeout=remaining)
+        except queue.Empty:
+            raise TimeoutError(f"Antigravity ACP timed out during {method}") from None
+        if line is None:
+            if stream == "stderr":
+                return None
+            details = f". Details: {self.diagnostic_log}" if self.diagnostic_log else ""
+            raise RuntimeError(f"Antigravity ACP exited during {method}{details}")
+        if self.log:
+            self.log.write(line if stream == "stdout" else f"stderr: {line}")
+            self.log.flush()
+        if stream == "stderr":
+            return None
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Invalid JSON from Antigravity ACP") from exc
+
+    def _dispatch(self, message: dict, handler: AcpHandler | None, deadline: float | None) -> None:
+        """Hand a notification to the handler, or answer the agent's request."""
+        params = message.get("params", {})
+        if "id" not in message:
+            if handler:
+                handler.notify(message["method"], params)
+            return
+        if handler is None:
+            self._write({"id": message["id"], "error": {
+                "code": -32601, "message": "Client method not supported",
+            }}, deadline)
+            return
+        # A permission being asked can still be cancelled if this is interrupted.
+        self._answering = message["id"] if message["method"] == "session/request_permission" else None
+        try:
+            result = handler.answer(message["method"], params)
+        except AcpError as exc:
+            self._write({"id": message["id"], "error": {"code": exc.code, "message": str(exc)}}, deadline)
+        else:
+            self._write({"id": message["id"], "result": result}, deadline)
+        self._answering = None
+
+    def cancel(self, session_id: str, permission_id: str | int | None) -> None:
         """Best-effort cancellation before EOF; never append to a partial upload."""
         if self._partial_write:
             return
