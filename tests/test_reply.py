@@ -1,35 +1,23 @@
-from agyspeak.speech_text import (
+import pytest
+from rich.console import Console
+
+from agyspeak.reply import (
     NARRATION_CHUNK_LIMIT,
-    chunks,
-    for_speech,
+    StreamingSpeech,
+    TerminalMarkdown,
     narration_chunks,
     normalize_for_speech,
-    StreamingSpeech,
 )
-import pytest
 
 
-def test_for_speech_removes_markdown_but_keeps_prose() -> None:
-    source = """### Result
+def render(source: str) -> str:
+    console = Console(record=True, width=120, color_system=None)
+    console.print(TerminalMarkdown(source))
+    return console.export_text()
 
-**Energy** is $E = mc^2$. Read [the explanation](https://example.com).
 
-```python
-print("do not read this")
-```
-
-- First point.
-- Second point.
-"""
-
-    spoken = for_speech(source)
-
-    assert "Result" in spoken
-    assert "Energy is ee equals mc squared." in spoken
-    assert "the explanation" in spoken
-    assert "https://" not in spoken
-    assert "print" not in spoken
-    assert "**" not in spoken
+def chunks(markdown: str, limit: int = NARRATION_CHUNK_LIMIT) -> list[str]:
+    return [chunk.text for chunk in narration_chunks(markdown, limit)]
 
 
 def test_chunks_keep_sentences_in_one_markdown_block() -> None:
@@ -210,3 +198,124 @@ def test_streaming_malformed_final_scope_reports_error_without_speaking_tag():
     assert stream.feed('Safe paragraph.\n\n<speak voice="Lars">unfinished') == narration_chunks('Safe paragraph.')
     with pytest.raises(ValueError, match='unclosed'):
         stream.finish()
+
+
+def test_converts_display_math_to_terminal_text() -> None:
+    source = (
+        "Before\n\n"
+        r"$$\text{Lips Pucker (W)} \longrightarrow "
+        r"\text{Front Floor (EE)} \longrightarrow \text{Roof Tap (D)}$$"
+        "\n\nAfter"
+    )
+
+    rendered = render(source)
+
+    assert "$$" not in rendered
+    assert "\\text" not in rendered
+    assert "Lips Pucker (W) → Front Floor (EE) → Roof Tap (D)" in rendered
+
+
+def test_converts_common_math_constructs() -> None:
+    rendered = render(r"$$\frac{a}{b} \approx \sqrt{x} \times \pi$$")
+
+    assert rendered.strip() == "a/b ≈ √(x) × π"
+
+
+def test_normalizes_styled_math_letters_that_break_terminal_spacing() -> None:
+    rendered = render(r"$$\mathbf{/wɪərd/} = \mathbf{[fiːəl]}$$")
+
+    assert rendered.strip() == "/wɪərd/ = [fiːəl]"
+
+
+def test_leaves_currency_and_renders_normal_markdown() -> None:
+    rendered = render("That costs $5. From $5 to $10. **Still cheap.**")
+
+    assert rendered.strip() == "That costs $5. From $5 to $10. Still cheap."
+
+
+def test_converts_inline_dollar_math() -> None:
+    rendered = render(r"Energy is $E = mc^2$; sound is $F_1 = 300\text{ Hz}$.")
+
+    assert rendered.strip() == "Energy is E = mc^2; sound is F_1 = 300 Hz."
+
+
+def test_converts_bracketed_and_parenthesized_latex() -> None:
+    source = "The result is " + r"\(x \geq 2\)." + "\n\n" + r"\[x \rightarrow \infty\]"
+
+    rendered = render(source)
+
+    assert "The result is x ≥ 2." in rendered
+    assert "x → ∞" in rendered
+
+
+def test_math_delimiters_inside_markdown_code_are_not_parsed() -> None:
+    source = (
+        "Inline (`$...$`) vs block (`$$...$$`); look for `$$`.\n\n"
+        r"$$F_1 = 300 \text{ Hz}$$" "\n"
+        r"$$\text{Pitch} = \frac{1}{\text{Period}}$$" "\n"
+        r"$$\alpha + \beta = \gamma$$"
+    )
+
+    rendered = render(source)
+
+    assert "$...$" in rendered
+    assert "$$...$$" in rendered
+    assert "$$" in rendered
+    assert "F_1 = 300 Hz" in rendered
+    assert "Pitch = 1/Period" in rendered
+    assert "α+ β = γ" in rendered
+    assert r"\text" not in rendered
+
+
+def test_scopes_inherit_and_restore_voice_and_speed():
+    parts = narration_chunks('Before <speak voice="Lars" speed="0.9">Hej <speak voice="Elsa">världen</speak> igen</speak> after.')
+    assert [(p.text, p.voice, p.speed, p.language) for p in parts] == [
+        ('Before', None, None, 'en'), ('Hej', 'Lars', .9, 'sv'),
+        ('världen', 'Elsa', .9, 'sv'), ('igen', 'Lars', .9, 'sv'), ('after.', None, None, 'en')]
+
+
+def test_explicit_block_preserves_poetry_and_avoids_arbitrary_chunks():
+    poem = 'En rad\nEn annan rad\n\n' + 'En längre rad. ' * 40
+    parts = narration_chunks(f'<speak voice="Lars">\n{poem}\n</speak>')
+    assert len(parts) == 1
+    assert parts[0].text == poem.strip()
+
+
+def test_render_hides_controls_and_preserves_markdown_and_literal_code():
+    text = render('<speak voice="Lars">\n**Hej**\n\nVärlden\n</speak>\n\n`<speak voice="Elsa">`\n\n```xml\n<swedish>hej</swedish>\n```')
+    assert 'Hej' in text and 'Världen' in text
+    assert '<speak voice="Lars">' not in text
+    assert '<speak voice="Elsa">' in text
+    assert '<swedish>hej</swedish>' in text
+    assert '\ue000' not in text
+
+
+@pytest.mark.parametrize('source', [
+    '<speak speed="nan">Hej</speak>', '<speak typo="Lars">Hej</speak>',
+    '<speak voice="Lars"/>', '<speak>Hej', '</speak>',
+    '<speak><swedish>Hej</speak></swedish>', '<speak speed="2">Hej</speak>',
+])
+
+
+def test_invalid_controls_report_error(source):
+    with pytest.raises(ValueError):
+        narration_chunks(source)
+
+
+def test_code_example_does_not_switch_voice():
+    parts = narration_chunks('`<speak voice="Lars">` means a scope.\n\n```xml\n<speak>\n```\n\nHello.')
+    assert all(p.voice is None and p.language == 'en' for p in parts)
+
+
+def test_display_preserves_scoped_poetry_line_breaks_and_restores_prose():
+    source = ('Before\nprose.\n\n<speak voice="Lars">\n'
+              '**First** line\n<speak voice="Elsa">Second line</speak>\n'
+              'Third line\n\nFourth line\n</speak>\n\nAfter\nprose.')
+    lines = [line.strip() for line in render(source).splitlines() if line.strip()]
+    assert lines == ['Before prose.', 'First line', 'Second line',
+                     'Third line', 'Fourth line', 'After prose.']
+
+
+def test_literal_speech_tag_does_not_change_prose_line_breaks():
+    lines = [line.strip() for line in render('`<speak>` example\ncontinues here.').splitlines() if line.strip()]
+    assert lines == ['<speak> example continues here.']

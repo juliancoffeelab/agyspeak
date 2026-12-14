@@ -8,8 +8,33 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from agyspeak.backend import AgyClient
-from agyspeak.sessions import DEFAULT_MODEL, DEFAULT_EFFORT
+from agyspeak import speech
+from agyspeak.providers.antigravity import AgyClient, resolve_binary
+from agyspeak.result import Err, Ok
+from agyspeak.providers.contract import Conversation, McpServer, Selection
+
+
+def _client(turn_timeout: float) -> AgyClient:
+    """A one-off client with no preamble. Its speech tools have no harness to
+    reach, so they fail if the model calls them."""
+    command, args, env = speech.mcp_launch(Path(tempfile.gettempdir()) / "agyspeak-no-speech.sock")
+    match resolve_binary(None):
+        case Err(missing):
+            raise SystemExit(missing.message)
+        case Ok(binary):
+            pass
+    return AgyClient(
+        binary=binary, speech_tools=McpServer(speech.MCP_SERVER, command, tuple(args), env),
+        preamble=None, yolo=False, turn_timeout=turn_timeout, on_force_stop=None,
+    )
+
+
+def _send(client: AgyClient, prompt: str, audio: Path | None):
+    """The turn, or its failure's cause raised."""
+    return client.send(
+        Conversation(Selection(client.name, None, None), None, False), prompt, audio,
+        on_event=lambda event: None, on_permission=lambda call: False,
+    ).map_err(lambda failed: failed.cause).or_raise()
 
 
 def main():
@@ -37,13 +62,14 @@ def main():
                   " Give brief acoustic evidence for the observation; do not invent details. "
                   "If the target word is absent or unintelligible, answer unclear. "
                   "Return only a JSON object with three string fields: transcript, observation, evidence.")
-        result = dict(slug=case["slug"], model=DEFAULT_MODEL, effort=DEFAULT_EFFORT, route="Antigravity ACP", repeat=repeat)
+        result = dict(slug=case["slug"], route="Antigravity ACP", repeat=repeat)
         try:
-            with AgyClient(preamble=None, turn_timeout=90) as client:
-                turn = client.send(prompt, audio=audio_paths[case["slug"]])
+            with _client(90) as client:
+                turn = _send(client, prompt, audio_paths[case["slug"]])
                 text = turn.response.strip()
                 if text.startswith("```"):
                     text = "\n".join(text.splitlines()[1:-1])
+                result.update(model=turn.conversation.selection.model, effort=turn.conversation.selection.effort)
                 result.update(answer=json.loads(text), total_seconds=turn.duration,
                               status=turn.status, log=str(turn.log_path))
         except Exception as exc:

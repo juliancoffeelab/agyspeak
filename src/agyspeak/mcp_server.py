@@ -1,7 +1,7 @@
-"""MCP server exposing AGSpeak's local speech tools to Antigravity.
+"""MCP server exposing AGSpeak's local speech tools to the chat providers.
 
-Register once with:
-    agy mcp add agyspeak /path/to/.venv/bin/agyspeak-mcp
+agyspeak passes it to every Antigravity session and Codex thread it opens, with
+the harness's speech socket in the server's environment (see speech.mcp_launch).
 
 Audio is rendered and played by the parent agyspeak harness because the agent may
 restart this MCP server between turns.
@@ -10,27 +10,39 @@ restart this MCP server between turns.
 from __future__ import annotations
 
 import json
+import wave
+from datetime import datetime
+from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from agyspeak import library, player, tts, worker
+from agyspeak.audio import RECORDINGS_DIR
+from agyspeak.result import Err, Ok
+from agyspeak.speech import SPEECH_DIR, request
+from agyspeak.synth import DEFAULT_KOKORO_VOICE, DEFAULT_SAY_VOICE, Say
 
 server = MCPServer("agyspeak")
 
 
-def _reason(exc: Exception) -> str:
-    text = str(exc)
+def _reason(text: str) -> str:
     if any(k in text for k in ("404", "Entry Not Found", "local cache")):
         return "unknown voice"
-    if isinstance(exc, ValueError) and "unknown voice" in text:
-        return text
-    return text.splitlines()[0] if text else type(exc).__name__
+    return text.splitlines()[0] if text else "unknown error"
+
+
+def _harness(payload: dict) -> dict:
+    """The harness's answer; an unreachable harness answers as a refusal."""
+    match request(payload):
+        case Ok(response):
+            return response
+        case Err(unavailable):
+            return {"ok": False, "error": unavailable.message, "unavailable": True}
 
 
 @server.tool()
 def speak(
     text: str,
-    voice: str = tts.DEFAULT_KOKORO_VOICE,
+    voice: str = DEFAULT_KOKORO_VOICE,
     speed: float = 1.0,
     engine: str = "auto",
     instruct: str | None = None,
@@ -65,20 +77,22 @@ def speak(
         instruct: Qwen only. Free-text emotion or style direction.
         language: Swedish selects kokoro-sv; otherwise Qwen only. Language name such as "Japanese", or "auto".
     """
-    try:
-        if engine == "say":
-            say_voice = voice if "_" not in voice else tts.DEFAULT_SAY_VOICE
-            player.stop()
-            tts.say(text, voice=say_voice, rate=int(175 * speed) if speed != 1.0 else None)
-            return f"spoke {len(text.split())} words with say/{say_voice}"
-        line = {"text": text, "voice": voice, "speed": speed, "instruct": instruct, "language": language}
-        if engine != "auto":
-            line["engine"] = engine
-        _, seconds = player.start([line])
-        used = tts.line_engine(line)
-        return f"speaking {len(text.split())} words with {used}/{voice}, about {seconds:.0f}s"
-    except Exception as exc:  # report to the model instead of crashing the server
-        return f"speak failed ({engine}/{voice}): {_reason(exc)}"
+    if engine == "say":
+        say_voice = voice if "_" not in voice else DEFAULT_SAY_VOICE
+        _harness({"command": "stop"})
+        try:
+            Say.speak(text, say_voice, int(175 * speed) if speed != 1.0 else None)
+        except (OSError, RuntimeError) as exc:  # report to the model instead of crashing the server
+            return f"speak failed ({engine}/{voice}): {_reason(str(exc))}"
+        return f"spoke {len(text.split())} words with say/{say_voice}"
+    line = {"text": text, "voice": voice, "speed": speed, "instruct": instruct, "language": language}
+    if engine != "auto":
+        line["engine"] = engine
+    response = _harness({"command": "play", "lines": [line], "pause": 0.4})
+    if not response.get("ok"):
+        return f"speak failed ({engine}/{voice}): {_reason(response.get('error', ''))}"
+    used = response["engines"][0]
+    return f"speaking {len(text.split())} words with {used}/{voice}, about {response['seconds']:.0f}s"
 
 
 @server.tool()
@@ -110,15 +124,14 @@ def narrate(lines: list[dict], pause: float = 0.4) -> str:
             the narrator.
         pause: Silence between lines in seconds.
     """
-    try:
-        _, seconds = player.start(lines, pause=pause)
-        voices = sorted({str(l.get("voice") or tts.DEFAULT_KOKORO_VOICE) for l in lines})
-        return (
-            f"narrating {len(lines)} lines with voices {', '.join(voices)}; "
-            f"playback runs in the background for about {seconds:.0f}s"
-        )
-    except Exception as exc:
-        return f"narrate failed: {_reason(exc)}"
+    response = _harness({"command": "play", "lines": lines, "pause": pause})
+    if not response.get("ok"):
+        return f"narrate failed: {_reason(response.get('error', ''))}"
+    voices = sorted({str(line.get("voice") or DEFAULT_KOKORO_VOICE) for line in lines})
+    return (
+        f"narrating {len(lines)} lines with voices {', '.join(voices)}; "
+        f"playback runs in the background for about {response['seconds']:.0f}s"
+    )
 
 
 @server.tool()
@@ -126,7 +139,7 @@ def stop_speaking() -> str:
     """Stop any speech or narration currently playing. Call when the user asks
     to stop, pause, or be quiet. Models remain loaded. If a line is currently
     rendering, it finishes silently before the harness accepts more speech."""
-    return "stopped" if player.stop() else "nothing was playing"
+    return "stopped" if _harness({"command": "stop"}).get("stopped") else "nothing was playing"
 
 
 @server.tool()
@@ -137,9 +150,9 @@ def list_audio(kind: str = "all", limit: int = 10) -> str:
     older item. `kind` is "all", "recording", or "speech". Returns newest first.
     """
     try:
-        return json.dumps(library.list_audio(kind, limit), ensure_ascii=False)
-    except Exception as exc:
-        return f"list audio failed: {_reason(exc)}"
+        return json.dumps(cached_audio(kind, limit, RECORDINGS_DIR, SPEECH_DIR), ensure_ascii=False)
+    except ValueError as exc:
+        return f"list audio failed: {_reason(str(exc))}"
 
 
 @server.tool()
@@ -151,11 +164,13 @@ def replay_audio(kind: str, audio_id: str = "latest") -> str:
     "latest". Playback runs in the background and replaces current speech.
     """
     try:
-        path = library.resolve_audio(kind, audio_id)
-        worker.replay(path)
-        return f"replaying {kind}/{audio_id}"
-    except Exception as exc:
-        return f"replay failed: {_reason(exc)}"
+        path = resolve_audio(kind, audio_id, RECORDINGS_DIR, SPEECH_DIR)
+    except ValueError as exc:
+        return f"replay failed: {_reason(str(exc))}"
+    response = _harness({"command": "replay", "path": str(path)})
+    if not response.get("ok"):
+        return f"replay failed: {_reason(response.get('error', ''))}"
+    return f"replaying {kind}/{audio_id}"
 
 
 @server.tool()
@@ -165,9 +180,102 @@ def unload_speech() -> str:
     Call only when the user asks to unload, shut down, or free speech-model
     memory. The harness remains available, so a later speech call reloads it.
     """
-    if player.unload():
+    response = _harness({"command": "unload"})
+    if response.get("ok"):
         return "speech models queued for unloading"
-    return "speech service was not running"
+    if response.get("unavailable"):
+        return "speech service was not running"
+    return f"unload failed: {_reason(response.get('error', ''))}"
+
+
+# The audio cache
+
+def _duration(path: Path) -> float | None:
+    try:
+        with wave.open(str(path), "rb") as wav:
+            return round(wav.getnframes() / wav.getframerate(), 2)
+    except (OSError, EOFError, wave.Error, ZeroDivisionError):
+        return None
+
+
+def cached_audio(kind: str, limit: int, recordings: Path, speech: Path) -> list[dict]:
+    if kind not in {"all", "recording", "speech"}:
+        raise ValueError("kind must be all, recording, or speech")
+    entries: list[dict] = []
+    if kind in {"all", "recording"}:
+        for path in recordings.glob("clip_*.wav"):
+            entries.append(
+                {
+                    "kind": "recording",
+                    "id": path.stem.removeprefix("clip_"),
+                    "created_at": datetime.fromtimestamp(path.stat().st_mtime)
+                    .astimezone()
+                    .isoformat(),
+                    "duration_seconds": _duration(path),
+                }
+            )
+    if kind in {"all", "speech"}:
+        for path in speech.glob("speech_*.json"):
+            try:
+                metadata = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                continue
+            entries.append(
+                {
+                    "kind": "speech",
+                    "id": metadata.get("id", path.stem.removeprefix("speech_")),
+                    "created_at": metadata.get("created_at"),
+                    "duration_seconds": metadata.get("duration_seconds"),
+                    "status": metadata.get("status", "unknown"),
+                    "voices": sorted(
+                        {
+                            str(line.get("voice") or DEFAULT_KOKORO_VOICE)
+                            for line in metadata.get("lines", [])
+                        }
+                    ),
+                }
+            )
+    entries.sort(key=lambda entry: entry.get("created_at") or "", reverse=True)
+    return entries[: max(1, min(limit, 50))]
+
+
+def resolve_audio(kind: str, audio_id: str, recordings: Path, speech: Path) -> Path:
+    if kind == "recording":
+        root = recordings
+        if audio_id == "latest":
+            path = root / "latest.wav"
+        else:
+            stem = audio_id if audio_id.startswith("clip_") else f"clip_{audio_id}"
+            path = root / f"{stem}.wav"
+    elif kind == "speech":
+        root = speech
+        if audio_id == "latest":
+            candidates = []
+            for metadata_path in root.glob("speech_*.json"):
+                try:
+                    metadata = json.loads(metadata_path.read_text())
+                except (OSError, json.JSONDecodeError):
+                    continue
+                audio_path = metadata_path.with_suffix(".wav")
+                if metadata.get("status") == "completed" and audio_path.exists():
+                    candidates.append(audio_path)
+            candidates.sort(key=lambda item: item.stat().st_mtime)
+            if not candidates:
+                raise ValueError("no generated speech found")
+            path = candidates[-1]
+        else:
+            stem = audio_id if audio_id.startswith("speech_") else f"speech_{audio_id}"
+            path = root / f"{stem}.wav"
+    else:
+        raise ValueError("kind must be recording or speech")
+
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"audio not found: {kind}/{audio_id}") from exc
+    if resolved.parent != root.resolve():
+        raise ValueError("audio id points outside the agyspeak cache")
+    return resolved
 
 
 def main() -> None:

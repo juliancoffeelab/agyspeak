@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agyspeak import library
+from agyspeak.mcp_server import cached_audio, resolve_audio
 
 
 def _wav(path: Path, frames: int = 8000, rate: int = 16000) -> None:
@@ -16,7 +16,7 @@ def _wav(path: Path, frames: int = 8000, rate: int = 16000) -> None:
         audio.writeframes(b"\0\0" * frames)
 
 
-def test_lists_recordings_and_speech(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lists_recordings_and_speech(tmp_path: Path) -> None:
     recordings = tmp_path / "recordings"
     speech = tmp_path / "speech"
     recording = recordings / "clip_20260916-120000.wav"
@@ -34,33 +34,26 @@ def test_lists_recordings_and_speech(tmp_path: Path, monkeypatch: pytest.MonkeyP
             }
         )
     )
-    monkeypatch.setattr(library.audio, "RECORDINGS_DIR", recordings)
-    monkeypatch.setattr(library.tts, "SPEECH_DIR", speech)
-
-    entries = library.list_audio()
+    entries = cached_audio("all", 10, recordings, speech)
 
     by_kind = {entry["kind"]: entry for entry in entries}
     assert by_kind["speech"]["voices"] == ["Ryan"]
     assert by_kind["recording"]["duration_seconds"] == 0.5
 
 
-def test_resolves_latest_recording_without_allowing_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_resolves_latest_recording_without_allowing_paths(tmp_path: Path) -> None:
     recordings = tmp_path / "recordings"
     recording = recordings / "clip_20260916-120000.wav"
     _wav(recording)
     (recordings / "latest.wav").symlink_to(recording.name)
-    monkeypatch.setattr(library.audio, "RECORDINGS_DIR", recordings)
+    speech = tmp_path / "speech"
 
-    assert library.resolve_audio("recording") == recording
+    assert resolve_audio("recording", "latest", recordings, speech) == recording
     with pytest.raises(ValueError):
-        library.resolve_audio("recording", "../../outside")
+        resolve_audio("recording", "../../outside", recordings, speech)
 
 
-def test_latest_speech_ignores_failed_render(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_latest_speech_ignores_failed_render(tmp_path: Path) -> None:
     speech = tmp_path / "speech"
     completed = speech / "speech_old.wav"
     failed = speech / "speech_new.wav"
@@ -68,6 +61,4 @@ def test_latest_speech_ignores_failed_render(
     _wav(failed)
     completed.with_suffix(".json").write_text(json.dumps({"status": "completed"}))
     failed.with_suffix(".json").write_text(json.dumps({"status": "failed"}))
-    monkeypatch.setattr(library.tts, "SPEECH_DIR", speech)
-
-    assert library.resolve_audio("speech") == completed
+    assert resolve_audio("speech", "latest", tmp_path / "recordings", speech) == completed

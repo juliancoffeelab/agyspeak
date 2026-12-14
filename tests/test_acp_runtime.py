@@ -3,7 +3,7 @@ import zipfile
 
 import pytest
 
-from agyspeak import acp_runtime
+from agyspeak.providers import acp_runtime
 
 
 @pytest.fixture

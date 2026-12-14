@@ -14,7 +14,7 @@ runtime, so it runs on your Antigravity subscription with no API key.
 - The Antigravity ACP runtime, installed once with:
 
   ```sh
-  uv run python -m agyspeak.acp_runtime
+  uv run python -m agyspeak.providers.acp_runtime
   ```
 
 The first message opens your browser to sign in to Antigravity.

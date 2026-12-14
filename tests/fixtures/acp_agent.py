@@ -109,7 +109,11 @@ while True:
             if settings.get('partial_permission'):
                 notify({'sessionUpdate': 'tool_call', 'toolCallId': 'call-1', 'title': 'Read recording', 'rawInput': {'Path': '/tmp/clip.wav'}})
             write({'id': 'permission-1', 'method': 'session/request_permission', 'params': {
-                'sessionId': session, 'toolCall': {'toolCallId': 'call-1'} if settings.get('partial_permission') else {'toolCallId': 'call-1', 'title': 'Read recording'},
+                'sessionId': session, 'toolCall': {'toolCallId': 'call-1'} if settings.get('partial_permission') else (
+                    # As Antigravity 1.4.5 presents an MCP tool call, eager or lazy.
+                    {'toolCallId': 'call-1', 'title': f"{settings['mcp_server']}_speak", 'rawInput': {'text': 'ok'},
+                     '_meta': {'mcp': {'tool': 'speak', 'server': settings['mcp_server']}, 'is_mcp_tool_call': True}}
+                    if settings.get('mcp_server') else {'toolCallId': 'call-1', 'title': 'Read recording'}),
                 'options': [{'optionId': 'yes', 'kind': 'allow_once', 'name': 'Allow once'},
                             {'optionId': 'no', 'kind': 'reject_once', 'name': 'Reject'}],
             }})
