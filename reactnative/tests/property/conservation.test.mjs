@@ -26,6 +26,7 @@ import {
 } from "../../src/features/chat/runtime/compaction.ts";
 import { refusal } from "../../src/features/chat/runtime/machine.ts";
 import { recoverRecordings } from "../../src/features/chat/runtime/recordings.ts";
+import { summarizeDraft } from "../../src/features/chat/storage/contracts.ts";
 import { RecordingSession } from "../../src/device/recording/RecordingSession.ts";
 import { createAudioArbiter } from "../../src/device/audio.ts";
 
@@ -1229,12 +1230,23 @@ class Run {
   // History lists the open draft as saved, which is as it holds it once
   // nothing of it is unsaved or being sent. Listing the chats is slow, so
   // this is asked only where a run ends.
+  // A recording whose file a failed write left unwritten as the draft's is
+  // held and shown all the same, and written by the draft's next save: it is
+  // listed once it is.
   async checkListed(when) {
     if (this.draft.sending || this.draft.unsaved) return;
     const { chats } = await this.store.readChats();
+    const listed = chats.find((chat) => chat.id === this.draft.chatId).draft;
+    const unwritten =
+      this.draft.getRecording()?.kind === "file" &&
+      !this.sqlite
+        .prepare("SELECT 1 FROM draft_recordings WHERE chat_key = ?")
+        .get(this.draft.chatId);
     assert.deepEqual(
-      this.draft.summary,
-      chats.find((chat) => chat.id === this.draft.chatId).draft,
+      unwritten
+        ? summarizeDraft({ ...this.draft.summary, recording: false })
+        : this.draft.summary,
+      listed,
       `${when}: History lists the draft as it holds it`,
     );
   }
