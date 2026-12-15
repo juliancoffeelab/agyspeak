@@ -4,6 +4,7 @@ import fc from "fast-check";
 import { assertBatch, unreached } from "../helpers/seed.mjs";
 import { openChat } from "../../src/features/chat/runtime/machine.ts";
 import {
+  MOCK_LEVELS,
   MOCK_MODELS,
   MOCK_OVERSIZED,
   reached,
@@ -174,6 +175,13 @@ const action = fc.oneof(
       index: fc.integer({ min: 0, max: MOCK_MODELS.length - 1 }),
     }),
   },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      t: fc.constant("reasoning"),
+      index: fc.integer({ min: 0, max: MOCK_LEVELS.length - 1 }),
+    }),
+  },
 );
 
 // On the small model, two exchanges answered, then a long message: a pass
@@ -243,7 +251,12 @@ test("the chat machine keeps its invariants whatever happens", () => {
       for (const next of [...first, ...actions]) world.act(next);
       world.drain();
       // A chat opens again from what was saved.
-      openChat(world.stored, world.chat.model, world.clock);
+      openChat(
+        world.stored,
+        world.chat.model,
+        world.chat.reasoning,
+        world.clock,
+      );
     },
   );
   // The rarer paths are reached by chance: the runs go on, a batch at a

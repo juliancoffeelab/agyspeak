@@ -55,6 +55,7 @@ export function SpeechLanguagePicker({
   return (
     <Overlay
       placement="center"
+      keyboard="dismiss"
       closeLabel="Dismiss language picker"
       onClose={onClose}
     >

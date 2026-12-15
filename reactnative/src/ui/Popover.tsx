@@ -1,14 +1,17 @@
 import { useState, type ReactNode } from "react";
 import {
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   useWindowDimensions,
   View,
 } from "react-native";
+import Animated, { useAnimatedStyle } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Overlay } from "./Overlay";
+import { useKeyboardHeight } from "./Screen";
 import { useColors } from "./theme";
 
 // Where on the window a popover's button is, as `measureInWindow` reports it.
@@ -20,17 +23,20 @@ const EDGE = 8;
 const WIDTH = 260;
 
 // A small card next to the button that opened it: below it, or above when
-// there isn't room, kept within the window. It appears and goes at once: a
+// there isn't room, kept within the window and above the keyboard, which it
+// `dismiss`es or `keep`s as `Overlay` does. It appears and goes at once: a
 // fade shows the card's shadow through it on Android. It claims the screen
 // as an overlay does: a press anywhere else or the back button closes it,
-// which `closeLabel` names.
+// which `closeLabel` names. Taller than the room it has, it scrolls.
 export function Popover({
   anchor,
+  keyboard,
   closeLabel,
   onClose,
   children,
 }: {
   anchor: Anchor;
+  keyboard: "dismiss" | "keep";
   closeLabel: string;
   onClose: () => void;
   children: ReactNode;
@@ -38,8 +44,14 @@ export function Popover({
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const window = useWindowDimensions();
+  const raised = useKeyboardHeight();
   // The card is placed once its height is known; until then it is unseen.
   const [height, setHeight] = useState<number | null>(null);
+  // How far the keyboard was up as the card opened. Beside a keyboard it
+  // keeps, its button rides that keyboard, so the card moves by as much as
+  // the keyboard has since.
+  const [opened] = useState(() => raised.get());
+  const rides = keyboard === "keep";
   const width = Math.min(WIDTH, window.width - 2 * EDGE);
   const left = Math.max(
     insets.left + EDGE,
@@ -50,38 +62,60 @@ export function Popover({
     ),
   );
   const below = anchor.y + anchor.height + GAP;
-  const bottom = window.height - insets.bottom - EDGE;
-  const top =
-    height === null || below + height <= bottom
-      ? below
-      : Math.max(insets.top + EDGE, anchor.y - GAP - height);
+  const above = anchor.y - GAP;
+  const ceiling = insets.top + EDGE;
+  const floor = window.height - insets.bottom;
+  const place = useAnimatedStyle(() => {
+    const moved = rides ? opened - raised.get() : 0;
+    const bottom = Math.min(floor, window.height - raised.get()) - EDGE;
+    return {
+      top:
+        height === null || below + moved + height <= bottom
+          ? below + moved
+          : Math.max(ceiling, above + moved - height),
+      maxHeight: bottom - ceiling,
+      // Seen only from the frame it is placed in: set with its place, not
+      // beside it, where it would show a frame early at the wrong one.
+      opacity: height === null ? 0 : 1,
+    };
+  });
   return (
-    <Overlay placement="popover" closeLabel={closeLabel} onClose={onClose}>
+    <Overlay
+      placement="popover"
+      keyboard={keyboard}
+      closeLabel={closeLabel}
+      onClose={onClose}
+    >
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={closeLabel}
         onPress={onClose}
         style={StyleSheet.absoluteFill}
       />
-      <View
+      <Animated.View
         accessibilityViewIsModal
         onAccessibilityEscape={onClose}
         onLayout={(event) => setHeight(event.nativeEvent.layout.height)}
         style={[
           styles.card,
           {
-            top,
             left,
             width,
-            maxHeight: bottom - insets.top - EDGE,
-            opacity: height === null ? 0 : 1,
             backgroundColor: colors.surface,
             borderColor: colors.line,
           },
+          place,
         ]}
       >
-        {children}
-      </View>
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.content}
+          keyboardShouldPersistTaps="handled"
+          alwaysBounceVertical={false}
+        >
+          {children}
+        </ScrollView>
+      </Animated.View>
     </Overlay>
   );
 }
@@ -155,7 +189,6 @@ const styles = StyleSheet.create({
     position: "absolute",
     borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingVertical: 6,
     overflow: "hidden",
     elevation: 6,
     shadowColor: "#000",
@@ -163,6 +196,9 @@ const styles = StyleSheet.create({
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 4 },
   },
+  // Sized to its content, within the card's height.
+  scroll: { flexGrow: 0 },
+  content: { paddingVertical: 6 },
   info: {
     flexDirection: "row",
     alignItems: "center",

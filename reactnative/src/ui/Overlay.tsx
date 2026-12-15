@@ -28,8 +28,10 @@ import { useColors } from "./theme";
 
 // Everything shown over the routes: dialogs, sheets, pickers and full-screen
 // tools. Overlays render in the app's own window, above the navigator, so
-// opening one never moves window focus. Opening one closes the keyboard once;
-// only an overlay's own input raises it again.
+// opening one never moves window focus. One that `dismiss`es the keyboard
+// closes it once as it opens, and only its own input raises it again; one
+// that `keep`s it leaves the keyboard as it is, for the input it was opened
+// beside.
 
 type OverlayProps = {
   // `center` is a card and `bottom` a sheet, both over a dimmed backdrop
@@ -37,6 +39,7 @@ type OverlayProps = {
   // `Screen`. `popover` is a small card its owner places, with nothing dimmed;
   // it appears and goes at once, where the others fade.
   placement: "center" | "bottom" | "fill" | "popover";
+  keyboard: "dismiss" | "keep";
   // What the backdrop says it does, for screen readers.
   closeLabel: string;
   // Closing by the backdrop or the back button.
@@ -94,7 +97,12 @@ export function OverlayHost({ children }: { children: ReactNode }) {
       <CoveredContext value={covered}>
         <View
           style={styles.fill}
-          importantForAccessibility={covered ? "no-hide-descendants" : "auto"}
+          // Hidden from accessibility, a focused input loses its focus and
+          // its keyboard on Android, so an overlay that keeps the keyboard
+          // leaves the routes reachable.
+          importantForAccessibility={
+            top?.keyboard === "dismiss" ? "no-hide-descendants" : "auto"
+          }
         >
           {children}
         </View>
@@ -123,7 +131,10 @@ function Shown({ entry, top }: { entry: Entry; top: boolean }) {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const close = useEffectEvent(() => entry.onClose());
-  useEffect(() => Keyboard.dismiss(), []);
+  const dismisses = entry.keyboard === "dismiss";
+  useEffect(() => {
+    if (dismisses) Keyboard.dismiss();
+  }, [dismisses]);
   const { closing } = entry;
   const fades = entry.placement !== "popover";
   const opacity = useSharedValue(fades ? 0 : 1);

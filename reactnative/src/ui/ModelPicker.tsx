@@ -62,7 +62,12 @@ export function ModelPicker({
     if (!saving) onClose();
   }
   return (
-    <Overlay placement="fill" closeLabel="Close model picker" onClose={close}>
+    <Overlay
+      keyboard="dismiss"
+      placement="fill"
+      closeLabel="Close model picker"
+      onClose={close}
+    >
       <Screen keyboard="pad" background={colors.background}>
         <View style={styles.header}>
           <Text style={[styles.title, { color: colors.text }]}>{title}</Text>

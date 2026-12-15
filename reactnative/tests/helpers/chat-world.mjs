@@ -49,6 +49,7 @@ const {
   MODEL_IN_USE,
   NOT_COMPACTED,
   NOTHING_RUNNING,
+  REASONING_IN_USE,
   NOTHING_TO_RETRY,
   ONLY_FAILED,
   STILL_SAVING,
@@ -64,6 +65,8 @@ const MOCK_MEDIA_REFUSED = {
 };
 // The chat's models: a large one, the same id after its alias moved, a
 // small text-only one with a short output limit, and one below the floor.
+// Each reasons its own way: at efforts it may turn off, at efforts it
+// can't, on or off, always, and not at all.
 export const MOCK_MODELS = [
   {
     id: "a",
@@ -71,6 +74,7 @@ export const MOCK_MODELS = [
     contextLength: 128_000,
     maxOutput: 100_000,
     issues: MOCK_MEDIA_TAKEN,
+    reasoning: { kind: "efforts", efforts: ["high", "medium", "low", "none"] },
   },
   {
     id: "a",
@@ -78,6 +82,7 @@ export const MOCK_MODELS = [
     contextLength: 128_000,
     maxOutput: 100_000,
     issues: MOCK_MEDIA_TAKEN,
+    reasoning: { kind: "efforts", efforts: ["xhigh", "high", "minimal"] },
   },
   {
     id: "b",
@@ -85,6 +90,7 @@ export const MOCK_MODELS = [
     contextLength: 4_000,
     maxOutput: 400,
     issues: MOCK_MEDIA_REFUSED,
+    reasoning: { kind: "toggle" },
   },
   {
     id: "b",
@@ -92,6 +98,7 @@ export const MOCK_MODELS = [
     contextLength: 4_000,
     maxOutput: 400,
     issues: MOCK_MEDIA_TAKEN,
+    reasoning: { kind: "fixed" },
   },
   {
     id: "c",
@@ -99,8 +106,19 @@ export const MOCK_MODELS = [
     contextLength: 3_000,
     maxOutput: 1_000,
     issues: MOCK_MEDIA_TAKEN,
+    reasoning: { kind: "none" },
   },
 ];
+// The levels a run may choose, some offered by no model.
+export const MOCK_LEVELS = ["xhigh", "high", "low", "none", "on", "ultra"];
+// What a request asks of reasoning, at `chosen`: the level where the model
+// offers it, else its lowest, and nothing when it offers no choice.
+function reasoningAsked(reasoning, chosen) {
+  if (reasoning.kind === "toggle") return { enabled: chosen === "on" };
+  if (reasoning.kind !== "efforts") return null;
+  const { efforts } = reasoning;
+  return { effort: efforts.includes(chosen) ? chosen : efforts.at(-1) };
+}
 // The first of them in the smallest window a chat works within, where a few
 // short messages reach every line of the budget.
 export const MOCK_SMALL_WINDOW = { ...MOCK_MODELS[0], contextLength: 4_000 };
@@ -424,6 +442,7 @@ const PHASE_REASONS = new Set([
   MODEL_IN_USE,
   NOT_COMPACTED,
   NOTHING_RUNNING,
+  REASONING_IN_USE,
   ONLY_FAILED,
   STILL_SAVING,
   UNSAVED,
@@ -566,7 +585,7 @@ export let reached = {
 export class World {
   constructor(model, scale, log) {
     this.scale = scale;
-    this.chat = openChat(log, model, 0);
+    this.chat = openChat(log, model, null, 0);
     this.clock = 0;
     this.stored = log;
     this.pending = new Map();
@@ -783,6 +802,7 @@ export class World {
       if (effect.kind === "request" && !this.facts.has(effect.id))
         this.facts.set(effect.id, {
           model: chat.model,
+          reasoning: chat.reasoning,
           log: planned({ ...chat, phase }),
           occasion: occasionOf(phase),
         });
@@ -828,6 +848,7 @@ export class World {
     const phase = running(this.chat.phase);
     const known = this.facts.get(effect.id) ?? {
       model: this.chat.model,
+      reasoning: this.chat.reasoning,
       log: planned({ ...this.chat, phase }),
       occasion: occasionOf(phase),
     };
@@ -835,6 +856,15 @@ export class World {
     const budget = chatBudget(model.contextLength);
     const { messages, maxTokens } = effect;
     assert.equal(effect.model, model.id);
+    // A reply asks for the level chosen as it was made; a summary, the
+    // lowest.
+    assert.deepEqual(
+      effect.reasoning,
+      reasoningAsked(
+        model.reasoning,
+        effect.purpose === "reply" ? known.reasoning : null,
+      ),
+    );
     // b. A request is read from the log, fits, and carries only what the
     // model takes.
     assert.equal(requestIssue(messages, model.issues), null);
@@ -1051,6 +1081,11 @@ export class World {
           kind: "capabilities",
           model: MOCK_MODELS[action.index],
         });
+      case "reasoning":
+        return this.apply({
+          kind: "change-reasoning",
+          level: MOCK_LEVELS[action.index],
+        });
       case "allowed": {
         // One of the commands the phase takes, as a user who reads the
         // screen would choose.
@@ -1232,7 +1267,12 @@ export class World {
     const interrupted =
       phase.kind === "writing" && this.pending.has(phase.reply.request);
     const makingRoom = phase.kind === "continuing" && chat.saving === null;
-    const reopened = openChat(this.stored, chat.model, this.clock);
+    const reopened = openChat(
+      this.stored,
+      chat.model,
+      chat.reasoning,
+      this.clock,
+    );
     if (makingRoom) {
       const { part, passes } = phase.cut;
       reached[

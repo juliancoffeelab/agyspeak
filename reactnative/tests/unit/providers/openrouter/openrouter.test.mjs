@@ -29,6 +29,7 @@ const MOCK_REQUEST_SETTINGS = {
   model: "openrouter/free",
   sessionId: "0b5c2f3e-8d4a-4c1e-9f7a-2e6d1b3c5a90",
   maxTokens: 27_000,
+  reasoning: null,
 };
 const MOCK_USER_MESSAGE = {
   id: 1,
@@ -57,6 +58,8 @@ test("request is bounded, authenticated, and parsed without a live API call", as
       assert.equal(body.stream, true);
       assert.equal(body.session_id, MOCK_REQUEST_SETTINGS.sessionId);
       assert.deepEqual(body.messages, [{ role: "user", content: "Hello" }]);
+      // No reasoning asked: the model's default.
+      assert.equal("reasoning" in body, false);
       return streamResponse("Hi!", "chosen/free-model", 0);
     },
   );
@@ -389,12 +392,27 @@ test("a recording is sent as its audio and reads an ordinary text answer", async
         },
       ]);
       assert.equal(body.response_format, undefined);
-      assert.deepEqual(body.reasoning, { effort: "low" });
       return streamResponse("Hej!", MOCK_REQUEST_SETTINGS.model, 0.001);
     },
   );
   assert.equal(result.text, "Hej!");
   assert.equal(result.usage.costUSD, 0.001);
+});
+
+test("the reasoning a request asks for is sent as asked", async () => {
+  for (const reasoning of [{ effort: "xhigh" }, { enabled: false }]) {
+    const result = await completeReply(
+      [MOCK_USER_MESSAGE],
+      { ...MOCK_REQUEST_SETTINGS, reasoning },
+      signal(),
+      () => {},
+      async (_url, options) => {
+        assert.deepEqual(JSON.parse(options.body).reasoning, reasoning);
+        return streamResponse("Hi!", MOCK_REQUEST_SETTINGS.model, 0);
+      },
+    );
+    assert.equal(result.text, "Hi!");
+  }
 });
 
 test("invalid audio never reaches the network", async () => {

@@ -7,6 +7,7 @@ const MOCK_REQUEST_SETTINGS = {
   model: "test/model",
   sessionId: "0b5c2f3e-8d4a-4c1e-9f7a-2e6d1b3c5a90",
   maxTokens: 27_000,
+  reasoning: null,
 };
 const UNREPORTED_USAGE = {
   costUSD: null,

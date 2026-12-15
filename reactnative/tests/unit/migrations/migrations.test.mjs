@@ -4,13 +4,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { logIssue } from "../../../src/features/chat/runtime/log.ts";
 import * as v16 from "../../../src/migrations/history/v16.ts";
+import * as v17 from "../../../src/migrations/history/v17.ts";
 import { testExports as migrationTests } from "../../../src/migrations/index.ts";
-import {
-  backups,
-  connect,
-  draftRecording,
-  readHistory,
-} from "../../helpers/sqlite.mjs";
+import { backups, connect, readHistory } from "../../helpers/sqlite.mjs";
 
 const { historyRows } = migrationTests;
 
@@ -89,12 +85,15 @@ function assertRowTypes(sqlite) {
       assert.deepEqual(historyRows[table].strict().parse(row), row, table);
 }
 
-// The baseline's tables after version 16's declared change, and version
-// 17's, which changes none of its chats: the messages and photos tables
-// become a log of entries and the media they name. A failed reply with a
-// message after it is dropped; the reply the app closed before finishing
-// ends its chat, and is kept as failed. Version 17 moves the draft's photo
-// into `media`.
+// The baseline's tables after version 16's declared change, version 17's,
+// which changes none of its chats, and version 18's: the messages and
+// photos tables become a log of entries and the media they name. A failed
+// reply with a message after it is dropped; the reply the app closed before
+// finishing ends its chat, and is kept as failed. Version 17 moves the
+// draft's photo into `media`; version 18 gives every chat no reasoning
+// level.
+const unchosen = (chats) =>
+  chats.map((chat) => ({ ...chat, reasoning_level: null }));
 function upgradedCells(before) {
   const kept = { ...before };
   delete kept.messages;
@@ -169,6 +168,7 @@ function upgradedCells(before) {
   ];
   return {
     ...kept,
+    chats: unchosen(before.chats),
     entries: entries.map(([chat_id, body], index) => ({
       chat_id,
       position: index - entries.findIndex(([chat]) => chat === chat_id),
@@ -191,7 +191,7 @@ function upgradedCells(before) {
 test("an empty database is created at the current version, with the upgraded baseline's schema", async () => {
   const { store, sqlite } = connect();
   await store.initialize({ systemLanguage: "uk" });
-  assert.equal(version(sqlite), 17);
+  assert.equal(version(sqlite), 18);
   // No chat is made until one is opened.
   assert.deepEqual(cells(sqlite).chats, []);
   const upgraded = seeded(baseline);
@@ -210,7 +210,7 @@ test("the baseline database upgrades with only the declared change, after a copy
   const before = cells(sqlite);
   const copies = readdirSync(backups);
   await store.initialize();
-  assert.equal(version(sqlite), 17);
+  assert.equal(version(sqlite), 18);
   const after = cells(sqlite);
   after.entries = after.entries.map((row) => ({
     ...row,
@@ -229,6 +229,7 @@ test("the baseline database upgrades with only the declared change, after a copy
   assert.deepEqual(await store.readNewChat(), {
     id: "d040f704c42df3fe7154f42b3a647daf",
     selectedModel: "draft/model",
+    reasoningLevel: null,
     draft: { text: "  new chat draft\n", photos: [], recording: null },
   });
   assert.deepEqual(cells(sqlite), stored, "opening it creates nothing");
@@ -259,7 +260,7 @@ test("the current version opens unchanged, without a copy", async () => {
   const before = cells(sqlite);
   const copies = readdirSync(backups);
   await store.initialize();
-  assert.equal(version(sqlite), 17);
+  assert.equal(version(sqlite), 18);
   assert.deepEqual(cells(sqlite), before);
   assert.deepEqual(readdirSync(backups), copies);
 });
@@ -267,7 +268,7 @@ test("the current version opens unchanged, without a copy", async () => {
 test("other versions, unversioned tables and failed upgrades are rejected unchanged", async () => {
   for (const [setup, error] of [
     [baseline.replace(/user_version = 15/, "user_version = 14"), /version 14/],
-    [baseline.replace(/user_version = 15/, "user_version = 18"), /version 18/],
+    [baseline.replace(/user_version = 15/, "user_version = 19"), /version 19/],
     [baseline.replace(/PRAGMA user_version = 15;/, ""), /no version/],
     // A failing statement rolls back the statements before it.
     [`${baseline}\nCREATE TABLE media (id INTEGER);`, /already exists/],
@@ -391,7 +392,7 @@ test("version 16's chats ending on a message upgrade with their reply failed as 
   writeLogs(sqlite, V16_LOGS);
   const before = cells(sqlite);
   await store.initialize();
-  assert.equal(version(sqlite), 17);
+  assert.equal(version(sqlite), 18);
   const expected = Object.fromEntries(
     Object.entries(V16_LOGS).map(([chat, log]) => [
       chat,
@@ -422,6 +423,7 @@ test("version 16's chats ending on a message upgrade with their reply failed as 
     { ...after, entries: after.entries.filter((row) => !added.includes(row)) },
     {
       ...before,
+      chats: unchosen(before.chats),
       ...draftPhotosMoved(before.draft_photos, before.media),
       draft_recordings: [],
     },
@@ -429,104 +431,38 @@ test("version 16's chats ending on a message upgrade with their reply failed as 
   assertRowTypes(sqlite);
 });
 
-// The pending version's undo, for development: it takes a version-17
-// database back to version 16, with the losses it declares.
+// The baseline at version 17, as its steps left it.
+const atVersion17 = () => {
+  const connection = atVersion16();
+  for (const { sql, params } of v17.upgrade)
+    connection.sqlite.prepare(sql).run(...params);
+  connection.sqlite.exec("PRAGMA user_version = 17");
+  return connection;
+};
+
+// The pending version's undo, for development: it takes a version-18
+// database back to version 17, with the losses it declares.
 const undo = readFileSync(
-  new URL("../../../src/migrations/history/v17.down.sql", import.meta.url),
+  new URL("../../../src/migrations/history/v18.down.sql", import.meta.url),
   "utf8",
 );
 
-test("the undo takes the upgraded baseline and version 16's logs back to version 16", async () => {
-  const fixture = atVersion16();
-  writeLogs(fixture.sqlite, V16_LOGS);
-  const { store, sqlite } = atVersion16();
-  writeLogs(sqlite, V16_LOGS);
+test("the undo takes the upgraded baseline back to version 17, losing only the chats' reasoning levels", async () => {
+  const fixture = atVersion17();
+  const { store, sqlite } = seeded(baseline);
   await store.initialize();
-  const { key } = await draftRecording(store, "empty", "UklGRg==", {
-    format: "wav",
-    durationMillis: 1200,
-    levels: [0.5, 1],
-  });
-  // A recording kept by its file, its bytes not saved yet.
-  await store.keepRecording("asked", {
-    file: "file:///cache/recording.m4a",
-    format: "m4a",
-    durationMillis: 900,
-    levels: null,
-  });
-  const photo = { data: "/9j/later", thumbnail: "/9j/t", width: 3, height: 4 };
-  await store.addPhotoDraft("empty", [photo]);
+  await store.setReasoningLevel("chat-a", "high");
+  assert.equal((await store.activate("chat-a")).chat.reasoningLevel, "high");
   assertRowTypes(sqlite);
   sqlite.exec(undo);
-  assert.equal(version(sqlite), 16);
+  assert.equal(version(sqlite), 17);
   assert.equal(schema(sqlite), schema(fixture.sqlite));
   assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
-  // The declared loss: the drafts' recordings, the bytes of one saved left
-  // for version 16 to delete at its next start, and the file of one not
-  // saved left in the cache. The drafts' photos are back in
-  // `draft_photos`, in the order they were attached, numbered from 1.
-  const expected = cells(fixture.sqlite);
-  assert.deepEqual(cells(sqlite), {
-    ...expected,
-    draft_photos: [
-      ...expected.draft_photos,
-      {
-        id: expected.draft_photos.length + 1,
-        chat_key: "empty",
-        ...photo,
-        encoded_length: photo.data.length,
-      },
-    ],
-    media: [
-      ...expected.media,
-      {
-        id: Number(key),
-        chat_id: "empty",
-        data: "UklGRg==",
-        thumbnail: null,
-      },
-    ],
-  });
-});
-
-test("a log the app wrote goes back to version 16 and upgrades again, its discarded reply failed as the app closed on it", async () => {
-  const { store, sqlite } = connect();
+  assert.deepEqual(cells(sqlite), cells(fixture.sqlite));
+  // It upgrades again, the level lost.
   await store.initialize();
-  const logs = {
-    // The app closed while a reply, a retry or a continuation was written.
-    writing: [user("Q"), INTERRUPTED],
-    retrying: [user("Q"), reply("complete", "A", null), user("Q"), INTERRUPTED],
-    continuing: [
-      user("Q"),
-      reply("cut", "First, ", null),
-      compaction("Go on."),
-      INTERRUPTED,
-    ],
-    // A reply discarded, its message kept.
-    discarded: [user("Q"), reply("complete", "A", null), user("Q")],
-    stopped: [user("Q"), reply("stopped", "Part", "stopped")],
-  };
-  for (const [chat, log] of Object.entries(logs)) {
-    assert.equal(logIssue(log), null, chat);
-    await store.seedChat(chat);
-    await store.writeLog(chat, 0, log, null, "vendor/model-a", 1);
-  }
-  sqlite.exec(undo);
-  assert.equal(version(sqlite), 16);
-  const undone = {
-    ...logs,
-    writing: logs.writing.slice(0, -1),
-    retrying: logs.retrying.slice(0, -1),
-  };
-  for (const [chat, log] of Object.entries(undone))
-    assert.deepEqual(logOf(sqlite, chat), log, chat);
-  await store.initialize();
-  assert.equal(version(sqlite), 17);
-  // The declared loss: a discarded reply comes back as one the app closed
-  // on, to be discarded again.
-  const again = { ...logs, discarded: [...logs.discarded, INTERRUPTED] };
-  for (const [chat, log] of Object.entries(again))
-    assert.deepEqual(logOf(sqlite, chat), log, chat);
+  assert.equal(version(sqlite), 18);
+  assert.equal((await store.activate("chat-a")).chat.reasoningLevel, null);
   assertRowTypes(sqlite);
 });
 

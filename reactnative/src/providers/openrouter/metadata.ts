@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { parseReasoning, type Reasoning } from "./reasoning.ts";
 
 export type RouterModel = {
   id: string;
@@ -14,6 +15,8 @@ export type RouterModel = {
   // The model this one is an alias of, which answers its requests and is
   // named in their replies; null when it isn't an alias.
   aliasTarget: string | null;
+  // How the model reasons, and at which levels it may be asked to.
+  reasoning: Reasoning;
 };
 export type RouterUsage = {
   daily: number;
@@ -68,6 +71,7 @@ const catalogItem = z.object({
     .optional()
     .catch(undefined),
   alias_target: z.object({ slug: modelId }).nullable().optional(),
+  reasoning: z.unknown().optional(),
 });
 const catalogResponse = z.object({ data: z.array(z.unknown()) });
 
@@ -90,6 +94,7 @@ export function parseModels(value: unknown): RouterModel[] {
       maxOutput: item.top_provider?.max_completion_tokens ?? null,
       contextLength: item.context_length ?? null,
       aliasTarget: item.alias_target?.slug ?? null,
+      reasoning: parseReasoning(item.reasoning),
       id: item.id,
       name: item.name,
       image: Boolean(inputs?.includes("image")),
@@ -118,6 +123,16 @@ export function contextLength(
   models: RouterModel[] | undefined,
 ): number | null {
   return models?.find((item) => item.id === model)?.contextLength ?? null;
+}
+// How `model` reasons, as the catalog says; none when the catalog doesn't
+// list it, so a request leaves its reasoning as the model's default.
+export function modelReasoning(
+  model: string,
+  models: RouterModel[] | undefined,
+): Reasoning {
+  return (
+    models?.find((item) => item.id === model)?.reasoning ?? { kind: "none" }
+  );
 }
 // The model that answers requests to `model`: the one the catalog says it
 // is an alias of, else `model` itself, as when the catalog isn't loaded.

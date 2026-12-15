@@ -337,6 +337,7 @@ test("drafts survive reopening alongside existing conversations, listed by what 
     assert.deepEqual(await third.store.readNewChat(), {
       id: fresh,
       selectedModel: null,
+      reasoningLevel: null,
       draft: { text: "new unfinished", photos: [], recording: null },
     });
     assert.equal((await readLatest(third.store)).log.length, 2);

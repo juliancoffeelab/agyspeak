@@ -18,6 +18,7 @@ import {
 } from "./compaction.ts";
 import { MAX_REPLY_TOKENS } from "../../../providers/openrouter/metadata.ts";
 import type { Usage } from "../../../providers/openrouter/transport.ts";
+import type { Reasoning } from "../../../providers/openrouter/reasoning.ts";
 
 // A request carries at most this much media, the newest.
 const MEDIA_BUDGET_BYTES = 12 * 1024 * 1024;
@@ -170,6 +171,8 @@ export type ModelFacts = {
   contextLength: number | null;
   maxOutput: number;
   issues: InputIssues;
+  // How the model reasons, and at which levels it may be asked to.
+  reasoning: Reasoning;
 };
 
 // Why a log isn't one this code works with, or null. Logs are checked where

@@ -35,6 +35,10 @@ import {
   type UserEntry,
 } from "./log.ts";
 import type { Completion } from "../../../providers/openrouter/transport.ts";
+import {
+  reasoningRequest,
+  type ReasoningRequest,
+} from "../../../providers/openrouter/reasoning.ts";
 
 // One chat's state as a pure machine: `step(chat, event, now)` returns the
 // next state and the effects to carry out, which a runtime executes and
@@ -125,6 +129,8 @@ export type RequestEffect = {
   model: string;
   messages: RequestMessage[];
   maxTokens: number;
+  // What the request asks of the model's reasoning; null to leave it be.
+  reasoning: ReasoningRequest;
 };
 // The saved log becomes its first `keep` entries, then `entries`; a write
 // is atomic. `sent` is the message sent from the chat that the write saves
@@ -154,6 +160,7 @@ export type Command =
   | { kind: "continue" }
   | { kind: "compact" }
   | { kind: "change-model"; model: ModelFacts }
+  | { kind: "change-reasoning"; level: string }
   // `elapsedMillis` is how long the reply request in flight has run, as the
   // runtime measured it; null when none is in flight.
   | { kind: "stop"; elapsedMillis: number | null }
@@ -197,6 +204,9 @@ export type Chat = {
   store: Log;
   phase: Phase;
   model: ModelFacts;
+  // The reasoning level chosen for the chat's replies, or null when none
+  // was: a reply asks for it where the model offers it (see `request`).
+  reasoning: string | null;
   // Requests made so far; each gets the next number.
   requests: number;
   // A write in flight, and the effects that wait for it.
@@ -227,6 +237,8 @@ export const ENDINGS: Record<Ending, string> = {
 };
 const MODEL_IN_USE =
   "The model can’t be changed while this chat is replying or compacting.";
+const REASONING_IN_USE =
+  "The reasoning level can’t be changed while this chat is replying or compacting.";
 const WRITING = "A reply is being written.";
 const MAKING_ROOM =
   "The conversation is being compacted to make room for a message.";
@@ -249,15 +261,22 @@ const STILL_SAVING = "Another change is still being saved.";
 
 // The commands each phase takes.
 const COMMANDS: Record<Phase["kind"], readonly CommandKind[]> = {
-  ready: ["begin-send", "retry", "continue", "compact", "change-model"],
+  ready: [
+    "begin-send",
+    "retry",
+    "continue",
+    "compact",
+    "change-model",
+    "change-reasoning",
+  ],
   // The model may change as the message waits; it is checked as it is sent.
-  sending: ["send", "send-recording", "change-model"],
+  sending: ["send", "send-recording", "change-model", "change-reasoning"],
   "making-room": ["stop"],
   writing: ["stop"],
   compacting: ["stop"],
   continuing: ["stop"],
-  failed: ["retry", "change-model", "discard"],
-  "compaction-failed": ["compact", "change-model"],
+  failed: ["retry", "change-model", "change-reasoning", "discard"],
+  "compaction-failed": ["compact", "change-model", "change-reasoning"],
   unsaved: ["save-again"],
 };
 
@@ -290,6 +309,7 @@ function phaseReason(phase: Phase, kind: CommandKind): string {
     phase.kind === "continuing"
   ) {
     if (kind === "change-model") return MODEL_IN_USE;
+    if (kind === "change-reasoning") return REASONING_IN_USE;
     return {
       "making-room": MAKING_ROOM,
       writing: WRITING,
@@ -358,7 +378,12 @@ export function draftHeld(chat: Chat): SentPart | null {
 }
 
 // A chat opened from a saved log, which must be one this code works with.
-export function openChat(log: Log, model: ModelFacts, now: number): Chat {
+export function openChat(
+  log: Log,
+  model: ModelFacts,
+  reasoning: string | null,
+  now: number,
+): Chat {
   const issue = logIssue(log);
   if (issue !== null) throw new Error(`This chat can’t be opened: ${issue}`);
   return {
@@ -366,6 +391,7 @@ export function openChat(log: Log, model: ModelFacts, now: number): Chat {
     store: log,
     phase: settledPhase(log),
     model,
+    reasoning,
     requests: 0,
     saving: null,
     now,
@@ -491,6 +517,11 @@ function request(
       model: chat.model.id,
       messages,
       maxTokens,
+      // A summary is asked at the model's lowest level, whatever was chosen.
+      reasoning: reasoningRequest(
+        chat.model.reasoning,
+        purpose === "reply" ? chat.reasoning : null,
+      ),
     },
   };
 }
@@ -1136,6 +1167,8 @@ function command(chat: Chat, event: Command): Outcome {
       return compact(chat);
     case "change-model":
       return withModel(chat, event.model);
+    case "change-reasoning":
+      return unchanged({ ...chat, reasoning: event.level });
     case "stop":
       return stop(chat, event.elapsedMillis);
     // The failed reply is dropped: every part of it and the compactions
@@ -1318,6 +1351,7 @@ export const testExports = {
   MAKING_ROOM,
   MODEL_IN_USE,
   NOT_COMPACTED,
+  REASONING_IN_USE,
   NOTHING_RUNNING,
   NOTHING_TO_COMPACT,
   NOTHING_TO_RETRY,

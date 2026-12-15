@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { modelId, type RouterModel } from "./metadata.ts";
+import { reasoningShape } from "./reasoning.ts";
 
 const named = z.string().refine((value) => value.trim().length > 0);
 const price = z.number().nonnegative().nullable();
@@ -18,6 +19,7 @@ const catalogCache = z
       maxOutput: z.number().int().positive().nullable(),
       contextLength: z.number().int().positive().nullable(),
       aliasTarget: modelId.nullable(),
+      reasoning: reasoningShape,
     }),
   )
   .min(1);

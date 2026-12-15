@@ -38,6 +38,7 @@ import {
 } from "../preferences/preferences";
 import {
   answeringModel,
+  modelReasoning,
   contextLength,
   replyTokenLimit,
   type RouterModel,
@@ -159,6 +160,7 @@ export async function openResources(
         answering: (model) => answeringModel(model, catalog()),
         contextLength: (model) => contextLength(model, catalog()),
         maxOutput: (model) => replyTokenLimit(model, catalog()),
+        reasoning: (model) => modelReasoning(model, catalog()),
         audioIssue: (model) => audioInputIssue(model, catalog()),
         imageIssue: (model) => imageInputIssue(model, catalog()),
       },

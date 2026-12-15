@@ -11,7 +11,9 @@ import { Keyboard, StyleSheet } from "react-native";
 import { useIsFocused } from "expo-router";
 import Animated, {
   useAnimatedStyle,
+  useDerivedValue,
   useSharedValue,
+  type DerivedValue,
   type SharedValue,
 } from "react-native-reanimated";
 import {
@@ -89,6 +91,22 @@ function subscribeToKeyboard(notify: () => void) {
     hide.remove();
   };
 }
+// How far this layer's keyboard is open, from 0 closed to 1 open, frame by
+// frame: what its dock shows of itself follows it. A keyboard raised by
+// another layer's input is not this layer's, and reads 0.
+export function useOwnKeyboardProgress(): DerivedValue<number> {
+  const { follows } = useLayer();
+  const { progress } = useReanimatedKeyboardAnimation();
+  return useDerivedValue(() => (follows ? progress.get() : 0));
+}
+
+// How far the keyboard has risen from the window's bottom edge, frame by
+// frame, whichever input raised it.
+export function useKeyboardHeight(): DerivedValue<number> {
+  const { height } = useReanimatedKeyboardAnimation();
+  return useDerivedValue(() => -height.get());
+}
+
 // Open from the moment the keyboard starts to show until it has hidden.
 const keyboardOpen = () => KeyboardController.isVisible();
 

@@ -1,6 +1,7 @@
 import { createParser } from "eventsource-parser";
 import { z } from "zod";
 import { capture, captureAsync, discard } from "../../utils/result.ts";
+import type { ReasoningRequest } from "./reasoning.ts";
 
 // Provider-owned request types. Chat maps its records into these.
 export type AudioPayload = { data: string; format: string };
@@ -17,10 +18,13 @@ export type ProviderMessage = {
 export type ReplyRequest = { apiKey: string; model: string };
 // `sessionId` keeps one conversation's requests together, so OpenRouter
 // routes them to one provider and its prompt cache can be reused.
-// `maxTokens` is the most the reply may write.
+// `maxTokens` is the most the reply may write, its reasoning included.
+// `reasoning` is what the request asks of the model's reasoning; null
+// leaves the model's default, and sends nothing.
 export type SessionRequest = ReplyRequest & {
   sessionId: string;
   maxTokens: number;
+  reasoning: ReasoningRequest;
 };
 // What a reply reports about itself; each is null when it went unreported.
 // Cached tokens are prompt tokens read from the provider's prompt cache.
@@ -51,7 +55,6 @@ export type StreamReply = (
 const SILENCE_LIMIT_MILLIS = 120_000;
 const REPLY_LIMIT_MILLIS = 600_000;
 
-export const AUDIO_MODEL = "google/gemini-3.8-flash";
 export const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
 export const AUDIO_FORMATS = [
   "m4a",
@@ -338,10 +341,9 @@ export async function completeReply(
           messages: context,
           max_tokens: settings.maxTokens,
           stream: true,
-          reasoning:
-            settings.model === AUDIO_MODEL
-              ? { effort: "low" }
-              : { enabled: false },
+          ...(settings.reasoning !== null
+            ? { reasoning: settings.reasoning }
+            : {}),
         }),
       };
       const sent = await captureAsync([Error], () =>

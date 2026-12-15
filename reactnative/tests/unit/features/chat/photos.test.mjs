@@ -346,6 +346,7 @@ test("photo drafts survive reopening, stay with their chat, and go with it", asy
     assert.deepEqual(await store.readNewChat(), {
       id,
       selectedModel: null,
+      reasoningLevel: null,
       draft: { text: "caption", photos: metadata, recording: null },
     });
     assert.deepEqual(await store.readPhoto(metadata[0]), MOCK_JPEG_PHOTO);

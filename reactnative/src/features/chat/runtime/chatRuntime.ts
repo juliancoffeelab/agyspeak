@@ -223,6 +223,7 @@ export class ChatRuntime {
             model: effect.model,
             sessionId: this.view.getState().id,
             maxTokens: effect.maxTokens,
+            reasoning: effect.reasoning,
           },
           abort.signal,
           (text) => {

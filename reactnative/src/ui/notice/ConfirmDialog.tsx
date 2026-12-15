@@ -40,7 +40,12 @@ function Dialog({
 }) {
   const colors = useColors();
   return (
-    <Overlay placement="center" closeLabel={closeLabel} onClose={onClose}>
+    <Overlay
+      keyboard="dismiss"
+      placement="center"
+      closeLabel={closeLabel}
+      onClose={onClose}
+    >
       <View accessibilityRole="alert" style={styles.card}>
         <Text style={[styles.title, { color: colors.text }]}>{title}</Text>
         <Text style={[styles.message, { color: colors.muted }]}>{message}</Text>

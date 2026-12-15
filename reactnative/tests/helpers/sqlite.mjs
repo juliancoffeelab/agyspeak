@@ -206,6 +206,7 @@ export async function workspace({ openAt, store, models, ...options }) {
       // at the size it was written for whatever the cap is.
       contextLength: () => CONTEXT_FLOOR,
       maxOutput: () => 1_000_000,
+      reasoning: () => ({ kind: "none" }),
       // Nor an alias: it answers as itself.
       answering: (model) => model,
       audioIssue: () => null,

@@ -26,7 +26,7 @@ import {
   messageEstimate,
 } from "../../../../src/features/chat/runtime/compaction.ts";
 
-const { MODEL_IN_USE, NOTHING_RUNNING } = machineTests;
+const { MODEL_IN_USE, NOTHING_RUNNING, REASONING_IN_USE } = machineTests;
 
 // A chat's workspace against real SQLite, with a reply port the test
 // answers by hand.
@@ -569,6 +569,51 @@ test("a chat keeps its model while it replies; a switch after it keeps the draft
       requests.map((request) => request.settings.model),
       ["alpha", "beta"],
     );
+  } finally {
+    await workspace.dispose();
+    sqlite.close();
+  }
+});
+
+test("a chat keeps its reasoning level, which can't change while it replies", async () => {
+  const { store, sqlite, requests, told, workspace } = await setup({
+    models: {
+      reasoning: () => ({ kind: "efforts", efforts: ["high", "low", "none"] }),
+    },
+  });
+  const open = () => workspace.state.getState().open;
+  const level = async () => (await store.activate("chat")).chat.reasoningLevel;
+  try {
+    assert.equal(openChat(workspace).reasoning, null);
+    assert.equal(await open().chooseReasoning("high"), true);
+    assert.equal(openChat(workspace).reasoning, "high");
+    assert.equal(await say(workspace, "hello"), "saved");
+    await tick();
+    assert.equal(await open().chooseReasoning("low"), false);
+    assert.deepEqual(told.at(-1), { kind: "note", text: REASONING_IN_USE });
+    assert.equal(openChat(workspace).reasoning, "high");
+    assert.deepEqual(requests[0].settings.reasoning, { effort: "high" });
+    requests[0].answer("done");
+    await tick();
+    assert.equal(await level(), "high");
+    sqlite.exec(`CREATE TRIGGER fail_level BEFORE UPDATE OF reasoning_level ON chats
+      BEGIN SELECT RAISE(ABORT, 'disk'); END;`);
+    await assert.rejects(open().chooseReasoning("none"), /disk/);
+    sqlite.exec("DROP TRIGGER fail_level");
+    // The chat took the level before its save failed, and keeps it until
+    // it is opened again.
+    assert.equal(openChat(workspace).reasoning, "none");
+    assert.equal(await level(), "high");
+    assert.equal(workspace.state.getState().busy, false);
+    // A message sent while a level is being saved asks for that level.
+    const choosing = open().chooseReasoning("low");
+    assert.equal(await say(workspace, "again"), "saved");
+    assert.equal(await choosing, true);
+    await tick();
+    assert.equal(await level(), "low");
+    assert.deepEqual(requests[1].settings.reasoning, { effort: "low" });
+    requests[1].answer("done");
+    await tick();
   } finally {
     await workspace.dispose();
     sqlite.close();

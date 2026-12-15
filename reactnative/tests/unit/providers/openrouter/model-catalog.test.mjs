@@ -13,6 +13,7 @@ const MOCK_SAVED_MODELS = [
     maxOutput: 65_536,
     contextLength: 1_048_576,
     aliasTarget: null,
+    reasoning: { kind: "efforts", efforts: ["high", "low", "none"] },
   },
   {
     id: "~test/model-latest",
@@ -24,6 +25,7 @@ const MOCK_SAVED_MODELS = [
     maxOutput: 65_536,
     contextLength: 1_048_576,
     aliasTarget: "test/model",
+    reasoning: { kind: "none" },
   },
 ];
 
@@ -44,6 +46,10 @@ test("a catalog in any other shape is rejected for a fresh download", () => {
     // Saved before aliases were read.
     [{ ...MOCK_SAVED_MODELS[0], aliasTarget: undefined }],
     [{ ...MOCK_SAVED_MODELS[0], aliasTarget: "" }],
+    // Saved before reasoning was read.
+    [{ ...MOCK_SAVED_MODELS[0], reasoning: undefined }],
+    [{ ...MOCK_SAVED_MODELS[0], reasoning: { kind: "efforts", efforts: [] } }],
+    [{ ...MOCK_SAVED_MODELS[0], reasoning: { kind: "sometimes" } }],
     [{ ...MOCK_SAVED_MODELS[0], audio: "yes" }],
     [{ ...MOCK_SAVED_MODELS[0], inputPrice: -1 }],
     [{ ...MOCK_SAVED_MODELS[0], outputPrice: "0" }],

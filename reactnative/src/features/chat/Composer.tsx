@@ -8,6 +8,7 @@ import {
   Text,
   TextInput,
   View,
+  type HostInstance,
   type TextInputInstance,
 } from "react-native";
 import ArrowUp from "lucide-react-native/icons/arrow-up";
@@ -15,16 +16,20 @@ import Mic from "lucide-react-native/icons/mic";
 import Plus from "lucide-react-native/icons/plus";
 import Square from "lucide-react-native/icons/square";
 import X from "lucide-react-native/icons/x";
+import Animated, { useAnimatedStyle } from "react-native-reanimated";
 
 import { useRecording } from "./useRecording";
 import { PhotoCamera } from "./PhotoCamera";
 import { AttachmentMenu } from "./AttachmentMenu";
+import { ReasoningMenu, ReasoningPill } from "./ReasoningMenu";
 import { edited, usePhotoAttachments } from "./usePhotoAttachments";
 import { recordingSeconds } from "./runtime/compaction";
 import type { KeptRecording, PhotoReference } from "./storage/contracts";
 import { notify } from "../../ui/notice/ConfirmDialog";
 import { showToast } from "../../ui/notice/Toast";
 import { useColors } from "../../ui/theme";
+import { useOwnKeyboardProgress } from "../../ui/Screen";
+import type { Anchor } from "../../ui/Popover";
 import { captureAsync } from "../../utils/result";
 import { useStore } from "zustand";
 import {
@@ -37,6 +42,7 @@ import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
 import type { SendCheck } from "./runtime/session";
+import type { Reasoning } from "../../providers/openrouter/reasoning";
 import { LiveAudioWaveform, audioLength } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
@@ -66,7 +72,7 @@ function Composer({
     connection.state,
     (state) => state.status === "ready" && state.connected,
   );
-  const { audioIssue, imageIssue } = useChatModel();
+  const { audioIssue, imageIssue, reasoning, reasoningLevel } = useChatModel();
   return (
     <DraftComposer
       key={draft.key}
@@ -75,6 +81,10 @@ function Composer({
       onOpenPhoto={onOpenPhoto}
       audioIssue={audioIssue}
       imageIssue={imageIssue}
+      reasoning={reasoning}
+      reasoningLevel={reasoningLevel}
+      reasoningIssue={refusal(chat, "change-reasoning")}
+      onChooseReasoning={(level) => session.chooseReasoning(level)}
       active={active}
       disabled={busy}
       connected={connected}
@@ -155,6 +165,13 @@ type Props = {
   sendIssue: (message: SendCheck) => string | null;
   audioIssue: string | null;
   imageIssue: string | null;
+  reasoning: Reasoning;
+  // The level the chat's replies ask for; null when there is no choice.
+  reasoningLevel: string | null;
+  // Why the level can't change now: the machine's answer.
+  reasoningIssue: string | null;
+  // Resolves false when the change was refused, and told.
+  onChooseReasoning: (level: string) => Promise<boolean>;
   active: boolean;
   disabled: boolean;
   // Whether a saved key is ready to send with; only sending waits for it.
@@ -176,6 +193,10 @@ function DraftComposer({
   sendIssue,
   audioIssue,
   imageIssue,
+  reasoning,
+  reasoningLevel,
+  reasoningIssue,
+  onChooseReasoning,
   active,
   disabled,
   connected,
@@ -202,8 +223,23 @@ function DraftComposer({
   const [clearing, setClearing] = useState(false);
   const hidden = sending || clearing;
   const images = usePhotoAttachments(active, draft);
-  const [menuOpen, setMenuOpen] = useState(false);
+  // The menu open by the button it opened from, if one is.
+  const [attachments, setAttachments] = useState<Anchor | null>(null);
+  const [levels, setLevels] = useState<Anchor | null>(null);
   const inputRef = useRef<TextInputInstance>(null);
+  const attachRef = useRef<HostInstance>(null);
+  // As the keyboard opens for the field, the field takes the first row to
+  // itself and the controls open a second row under it; as it closes they
+  // fold back beside the field. Nothing else decides it.
+  const keyboard = useOwnKeyboardProgress();
+  const fieldInset = useAnimatedStyle(() => ({
+    paddingHorizontal:
+      FOLDED_INSET + (OPEN_INSET - FOLDED_INSET) * keyboard.get(),
+  }));
+  const secondRow = useAnimatedStyle(() => ({
+    height: ROW_HEIGHT * keyboard.get(),
+    opacity: keyboard.get(),
+  }));
   // The field owns what is typed, and the draft only copies it. React Native
   // hands `defaultValue` to the native field on every render, not once, so
   // the live draft there would write the field's own text back to it a
@@ -239,16 +275,20 @@ function DraftComposer({
     };
   }, []);
 
-  // Runs one action of the composer at a time; what it throws is told as
-  // `failure`.
+  // Runs `action`; what it throws is told as `failure`.
+  async function attempt(action: () => Promise<unknown>, failure: string) {
+    const done = await captureAsync([Error], action);
+    if (!done.ok)
+      showToast({ kind: "failure", message: failure, cause: done.error });
+  }
+  // Runs one action of the composer at a time, its controls dimmed
+  // meanwhile.
   async function run(action: () => Promise<void>, failure: string) {
     if (lockRef.current) return;
     lockRef.current = true;
     setWorking(true);
     try {
-      const done = await captureAsync([Error], action);
-      if (!done.ok)
-        showToast({ kind: "failure", message: failure, cause: done.error });
+      await attempt(action, failure);
     } finally {
       lockRef.current = false;
       if (aliveRef.current) setWorking(false);
@@ -308,7 +348,7 @@ function DraftComposer({
         )
       : textIssue;
   async function chooseAttachment(source: "camera" | "photos" | "audio") {
-    setMenuOpen(false);
+    setAttachments(null);
     const issue = source === "audio" ? audioIssue : imageIssue;
     if (issue !== null) {
       explain(issue);
@@ -335,6 +375,82 @@ function DraftComposer({
   // A send stays in progress until its message is saved, and Stop is how
   // one that waits for room is taken back, so only `disabled` blocks Stop.
   const primaryBlocked = pending ? disabled : blocked || !connected;
+  const editable = !draft.suspended && !hidden;
+  const attach = (
+    <Pressable
+      ref={attachRef}
+      accessibilityRole="button"
+      accessibilityLabel={shownAudio ? "Discard recording" : "Add attachment"}
+      disabled={blocked || pending}
+      onPress={() => {
+        if (held !== null)
+          void run(async () => {
+            edited(
+              await draft.removeRecording(),
+              "Couldn’t discard the recording.",
+            );
+          }, "Couldn’t discard the recording.");
+        else if (hasAudio) void recording.discard();
+        else
+          attachRef.current?.measureInWindow((x, y, width, height) =>
+            setAttachments({ x, y, width, height }),
+          );
+      }}
+      style={[styles.iconButton, { opacity: blocked || pending ? 0.35 : 1 }]}
+    >
+      {shownAudio ? (
+        <X size={22} strokeWidth={2} color={colors.muted} />
+      ) : (
+        <Plus size={22} strokeWidth={2} color={colors.muted} />
+      )}
+    </Pressable>
+  );
+  const primaryButton = (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={
+        pending
+          ? "Stop reply"
+          : canSend
+            ? hasAudio
+              ? "Send recording"
+              : "Send message"
+            : "Record voice message"
+      }
+      disabled={primaryBlocked}
+      accessibilityHint={primaryIssue ?? undefined}
+      onPress={() => {
+        if (pending) onStopReply();
+        else if (primaryIssue !== null) explain(primaryIssue);
+        else if (canSend) void run(send, "Couldn’t send the message.");
+        else {
+          Keyboard.dismiss();
+          void recording.start(recordingSeconds(budget), onKeepRecording);
+        }
+      }}
+      style={({ pressed }) => [
+        styles.primary,
+        {
+          opacity:
+            primaryBlocked || primaryIssue !== null ? 0.35 : pressed ? 0.6 : 1,
+        },
+      ]}
+    >
+      <View style={[styles.buttonFace, { backgroundColor: colors.button }]}>
+        {pending ? (
+          <Square
+            size={17}
+            fill={colors.buttonText}
+            color={colors.buttonText}
+          />
+        ) : canSend ? (
+          <ArrowUp size={23} strokeWidth={2.25} color={colors.buttonText} />
+        ) : (
+          <Mic size={21} strokeWidth={2} color={colors.buttonText} />
+        )}
+      </View>
+    </Pressable>
+  );
   return (
     <>
       {images.cameraOpen && active && (
@@ -344,15 +460,33 @@ function DraftComposer({
         />
       )}
 
-      {menuOpen && active && (
+      {attachments !== null && active && (
         <AttachmentMenu
+          anchor={attachments}
           audioIssue={audioIssue}
           imageIssue={imageIssue}
-          onClose={() => setMenuOpen(false)}
+          onClose={() => setAttachments(null)}
           onChoose={(source) => {
             void run(
               () => chooseAttachment(source),
               "Couldn’t add the attachment.",
+            );
+          }}
+        />
+      )}
+      {levels !== null && active && (
+        <ReasoningMenu
+          anchor={levels}
+          reasoning={reasoning}
+          level={reasoningLevel}
+          onClose={() => setLevels(null)}
+          onChoose={(level) => {
+            setLevels(null);
+            // The chat takes one change at a time by itself; the composer
+            // isn't held for it, so nothing dims as a level is chosen.
+            void attempt(
+              () => onChooseReasoning(level),
+              "Couldn’t change the reasoning level.",
             );
           }}
         />
@@ -401,129 +535,86 @@ function DraftComposer({
         </ScrollView>
       )}
 
-      <View style={styles.row}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={
-            shownAudio ? "Discard recording" : "Add attachment"
-          }
-          disabled={blocked || pending}
-          onPress={() => {
-            if (held !== null)
-              void run(async () => {
-                edited(
-                  await draft.removeRecording(),
-                  "Couldn’t discard the recording.",
-                );
-              }, "Couldn’t discard the recording.");
-            else if (hasAudio) void recording.discard();
-            else setMenuOpen(true);
-          }}
-          style={[
-            styles.iconButton,
-            { opacity: blocked || pending ? 0.35 : 1 },
-          ]}
-        >
-          {shownAudio ? (
-            <X size={22} strokeWidth={2} color={colors.muted} />
-          ) : (
-            <Plus size={22} strokeWidth={2} color={colors.muted} />
-          )}
-        </Pressable>
-        {shownAudio && (
-          <View style={styles.recording}>
-            <View style={styles.wave}>
-              <LiveAudioWaveform
-                levels={
-                  heldAudio !== null ? (heldAudio.levels ?? []) : capture.levels
-                }
-                color={colors.text}
-              />
+      <View>
+        <Animated.View style={[styles.fieldRow, fieldInset]}>
+          {shownAudio && (
+            <View style={styles.recording}>
+              <View style={styles.wave}>
+                <LiveAudioWaveform
+                  levels={
+                    heldAudio !== null
+                      ? (heldAudio.levels ?? [])
+                      : capture.levels
+                  }
+                  color={colors.text}
+                />
+              </View>
+              <Text style={[styles.timer, { color: colors.muted }]}>
+                {heldAudio !== null
+                  ? audioLength(heldAudio.durationMillis, heldAudio.format)
+                  : audioLength(capture.durationMillis, "m4a")}
+              </Text>
             </View>
-            <Text style={[styles.timer, { color: colors.muted }]}>
-              {heldAudio !== null
-                ? audioLength(heldAudio.durationMillis, heldAudio.format)
-                : audioLength(capture.durationMillis, "m4a")}
+          )}
+          {hidden && (
+            <Text
+              style={[
+                styles.input,
+                styles.placeholder,
+                { color: colors.muted },
+              ]}
+            >
+              Message…
             </Text>
+          )}
+          <TextInput
+            key={fieldKey}
+            ref={inputRef}
+            defaultValue={fieldText}
+            editable={editable}
+            accessibilityLabel="Message"
+            placeholder="Message…"
+            placeholderTextColor={colors.muted}
+            underlineColorAndroid="transparent"
+            onChangeText={(text) => draft.edit(text)}
+            multiline
+            textAlignVertical="top"
+            style={[
+              styles.input,
+              { color: colors.text },
+              (hasAudio || hidden) && styles.hiddenInput,
+            ]}
+          />
+        </Animated.View>
+        <Animated.View style={[styles.secondRow, secondRow]}>
+          <View style={styles.controls}>
+            <ReasoningPill
+              reasoning={reasoning}
+              level={reasoningLevel}
+              blocked={blocked}
+              expanded={levels !== null}
+              onPress={(anchor) => {
+                if (reasoningIssue !== null)
+                  showToast({ kind: "note", text: reasoningIssue });
+                else setLevels(anchor);
+              }}
+            />
           </View>
-        )}
-        {hidden && (
-          <Text
-            style={[styles.input, styles.placeholder, { color: colors.muted }]}
-          >
-            Message…
-          </Text>
-        )}
-        <TextInput
-          key={fieldKey}
-          ref={inputRef}
-          defaultValue={fieldText}
-          editable={!draft.suspended && !hidden}
-          accessibilityLabel="Message"
-          placeholder="Message…"
-          placeholderTextColor={colors.muted}
-          underlineColorAndroid="transparent"
-          onChangeText={(text) => draft.edit(text)}
-          multiline
-          textAlignVertical="top"
-          style={[
-            styles.input,
-            { color: colors.text },
-            (hasAudio || hidden) && styles.hiddenInput,
-          ]}
-        />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={
-            pending
-              ? "Stop reply"
-              : canSend
-                ? hasAudio
-                  ? "Send recording"
-                  : "Send message"
-                : "Record voice message"
-          }
-          disabled={primaryBlocked}
-          accessibilityHint={primaryIssue ?? undefined}
-          onPress={() => {
-            if (pending) onStopReply();
-            else if (primaryIssue !== null) explain(primaryIssue);
-            else if (canSend) void run(send, "Couldn’t send the message.");
-            else {
-              Keyboard.dismiss();
-              void recording.start(recordingSeconds(budget), onKeepRecording);
-            }
-          }}
-          style={({ pressed }) => [
-            styles.primary,
-            {
-              opacity:
-                primaryBlocked || primaryIssue !== null
-                  ? 0.35
-                  : pressed
-                    ? 0.6
-                    : 1,
-            },
-          ]}
-        >
-          <View style={[styles.buttonFace, { backgroundColor: colors.button }]}>
-            {pending ? (
-              <Square
-                size={17}
-                fill={colors.buttonText}
-                color={colors.buttonText}
-              />
-            ) : canSend ? (
-              <ArrowUp size={23} strokeWidth={2.25} color={colors.buttonText} />
-            ) : (
-              <Mic size={21} strokeWidth={2} color={colors.buttonText} />
-            )}
-          </View>
-        </Pressable>
+        </Animated.View>
+        <View style={[styles.corner, styles.start]}>{attach}</View>
+        <View style={[styles.corner, styles.end]}>{primaryButton}</View>
       </View>
     </>
   );
 }
+
+const ROW_HEIGHT = 48;
+// The buttons keep the frame's bottom corners: beside the field while the
+// rows are folded, in the second row while it is open. The field leaves
+// them their room, and alone in its row keeps clear of the rounded ends.
+const BUTTON_WIDTH = 44;
+const FOLDED_INSET = BUTTON_WIDTH + 2;
+const OPEN_INSET = 8;
 
 const styles = StyleSheet.create({
   previewStrip: { maxHeight: 108, flexGrow: 0 },
@@ -541,7 +632,7 @@ const styles = StyleSheet.create({
   },
   container: { paddingHorizontal: 12, paddingTop: 8, paddingBottom: 10 },
   frame: { borderWidth: 1, borderRadius: 26, padding: 4 },
-  row: { flexDirection: "row", alignItems: "center", gap: 2 },
+  row: { flexDirection: "row", alignItems: "center", gap: 2, minHeight: 48 },
   input: {
     flex: 1,
     minHeight: 44,
@@ -583,6 +674,17 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  fieldRow: { flexDirection: "row", alignItems: "center", minHeight: 48 },
+  secondRow: { overflow: "hidden" },
+  controls: {
+    flexDirection: "row",
+    alignItems: "center",
+    height: ROW_HEIGHT,
+    paddingHorizontal: FOLDED_INSET,
+  },
+  corner: { position: "absolute", bottom: 0 },
+  start: { left: 0 },
+  end: { right: 0 },
   timer: {
     flexShrink: 0,
     textAlign: "right",

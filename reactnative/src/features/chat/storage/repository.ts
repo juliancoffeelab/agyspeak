@@ -94,6 +94,8 @@ export type Conversation = {
   id: string;
   log: Log;
   selectedModel: string | null;
+  // The reasoning level chosen for the chat, or null when none was.
+  reasoningLevel: string | null;
   thumbnails: Record<string, string>;
 };
 // Results name the records they affect. `seq` orders results by when their
@@ -105,6 +107,7 @@ export type WrittenLog = { list: ChatList; draft: DraftContents };
 export type NewChat = {
   id: string;
   selectedModel: string | null;
+  reasoningLevel: string | null;
   draft: DraftContents;
 };
 export type Workspace = ChatList & {
@@ -176,13 +179,13 @@ export class ChatRepository {
   readNewChat(): Promise<NewChat> {
     return this.transaction(async (tx) => {
       const id = await this.newChatId(tx);
-      const chat = await tx.getFirstAsync<Row<"chats", "selected_model">>(
-        "SELECT selected_model FROM chats WHERE id = ?",
-        id,
-      );
+      const chat = await tx.getFirstAsync<
+        Row<"chats", "selected_model" | "reasoning_level">
+      >("SELECT selected_model, reasoning_level FROM chats WHERE id = ?", id);
       return {
         id,
         selectedModel: chat?.selected_model ?? null,
+        reasoningLevel: chat?.reasoning_level ?? null,
         draft: await this.readDraftContents(tx, id),
       };
     });
@@ -236,10 +239,9 @@ export class ChatRepository {
     db: Reader,
     id: string,
   ): Promise<Conversation> {
-    const chat = await db.getFirstAsync<Row<"chats", "selected_model">>(
-      "SELECT selected_model FROM chats WHERE id = ?",
-      id,
-    );
+    const chat = await db.getFirstAsync<
+      Row<"chats", "selected_model" | "reasoning_level">
+    >("SELECT selected_model, reasoning_level FROM chats WHERE id = ?", id);
     if (chat === null) throw new MissingChatError();
     const rows = await db.getAllAsync<Row<"entries", "position" | "body">>(
       "SELECT position, body FROM entries WHERE chat_id = ? ORDER BY position",
@@ -261,6 +263,7 @@ export class ChatRepository {
       id,
       log,
       selectedModel: chat.selected_model,
+      reasoningLevel: chat.reasoning_level,
       thumbnails: Object.fromEntries(
         thumbnails.map((row) => [String(row.id), row.thumbnail]),
       ),
@@ -655,6 +658,17 @@ export class ChatRepository {
       const result = await tx.runAsync(
         "UPDATE chats SET selected_model = ? WHERE id = ?",
         model,
+        chatId,
+      );
+      if (result.changes !== 1) throw new MissingChatError();
+    });
+  }
+
+  setReasoningLevel(chatId: string, level: string): Promise<void> {
+    return this.transaction(async (tx) => {
+      const result = await tx.runAsync(
+        "UPDATE chats SET reasoning_level = ? WHERE id = ?",
+        level,
         chatId,
       );
       if (result.changes !== 1) throw new MissingChatError();

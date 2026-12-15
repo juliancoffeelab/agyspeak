@@ -172,7 +172,11 @@ test("a message being sent waits in its draft until it is saved", () => {
     assert.equal(refusal(sending, kind), testExports.STILL_SAVING);
   assert.equal(refusal(sending, "stop"), testExports.NOTHING_RUNNING);
   assert.equal(refusal(sending, "change-model"), null);
-  assert.equal(openChat(world.stored, sending.model, 0).phase.kind, "ready");
+  assert.equal(refusal(sending, "change-reasoning"), null);
+  assert.equal(
+    openChat(world.stored, sending.model, null, 0).phase.kind,
+    "ready",
+  );
   world.act({ t: "unsent" });
   assert.equal(world.chat.phase.kind, "ready");
   assert.equal(draftHeld(world.chat), null);

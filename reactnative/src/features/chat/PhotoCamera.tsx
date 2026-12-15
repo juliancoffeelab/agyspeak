@@ -123,7 +123,12 @@ export function PhotoCamera({
     setError(null);
   }
   return (
-    <Overlay placement="fill" closeLabel="Close camera" onClose={onClose}>
+    <Overlay
+      keyboard="dismiss"
+      placement="fill"
+      closeLabel="Close camera"
+      onClose={onClose}
+    >
       <Screen keyboard="pad" background="black">
         <StatusBar style="light" />
         <View style={styles.header}>

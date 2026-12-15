@@ -177,6 +177,7 @@ export const MessageActions = memo(function MessageActions({
       {menu?.id === id && (
         <Popover
           anchor={menu.anchor}
+          keyboard="dismiss"
           closeLabel="Close message menu"
           onClose={() => setMenu(null)}
         >

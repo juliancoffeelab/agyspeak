@@ -135,7 +135,12 @@ export class ChatSession {
     const { store } = ports;
     this.runtime = new ChatRuntime(
       id,
-      openChat(log, ports.facts(model), ports.now()),
+      openChat(
+        log,
+        ports.facts(model),
+        conversation.reasoningLevel,
+        ports.now(),
+      ),
       conversation.thumbnails,
       {
         apiKey: ports.apiKey,
@@ -419,6 +424,20 @@ export class ChatSession {
       model: this.ports.facts(model),
     });
     return refused !== null ? this.refuse(refused) : true;
+  }
+
+  // Gives the chat's reasoning level to its machine and saves it: false
+  // when it can't be changed now, which is told. The machine takes it
+  // first, so a reply started while it is saved asks for the level the
+  // person chose, and one refused is never saved. A failed save rejects;
+  // the caller shows that, and the chat keeps the level until it is opened
+  // again. The chats aren't held for it: it is one value of this chat.
+  async chooseReasoning(level: string): Promise<boolean> {
+    if (this.disposed) return this.refuse(BUSY);
+    const refused = this.runtime.dispatch({ kind: "change-reasoning", level });
+    if (refused !== null) return this.refuse(refused);
+    await this.ports.store.setReasoningLevel(this.id, level);
+    return true;
   }
 
   // What a model takes may have changed: the chat is told what is known of

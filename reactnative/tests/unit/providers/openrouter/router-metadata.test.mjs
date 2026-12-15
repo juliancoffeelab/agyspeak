@@ -241,3 +241,66 @@ test("an alias is answered by the model it points at; any other model by itself"
     "~vendor/model-latest",
   );
 });
+
+test("a model's reasoning is read as none, fixed, on or off, or its efforts", () => {
+  const entry = (id, reasoning) => ({
+    id,
+    name: id,
+    endpoints: ["/api/v1/chat/completions"],
+    reasoning,
+  });
+  const ALL = ["max", "xhigh", "high", "medium", "low", "minimal", "none"];
+  const models = parseModels({
+    data: [
+      entry("listed", {
+        mandatory: false,
+        supported_efforts: ["high", "medium", "low", "none"],
+        default_effort: "medium",
+      }),
+      entry("listed-mandatory", {
+        mandatory: true,
+        supported_efforts: ["xhigh", "high", "low"],
+      }),
+      entry("every", { mandatory: false, supported_efforts: null }),
+      entry("every-mandatory", { mandatory: true, supported_efforts: null }),
+      entry("toggle", { mandatory: false, default_enabled: true }),
+      entry("fixed", { mandatory: true, supports_max_tokens: true }),
+      entry("missing", undefined),
+      entry("null", null),
+      entry("no-mandatory", { supported_efforts: ["high"] }),
+      entry("unknown-effort", {
+        mandatory: false,
+        supported_efforts: ["ultra"],
+      }),
+      entry("unordered", {
+        mandatory: false,
+        supported_efforts: ["low", "high"],
+      }),
+      entry("only-off", { mandatory: false, supported_efforts: ["none"] }),
+      entry("mandatory-off", {
+        mandatory: true,
+        supported_efforts: ["high", "none"],
+      }),
+      entry("not-a-list", { mandatory: false, supported_efforts: "high" }),
+    ],
+  });
+  const read = Object.fromEntries(
+    models.map((model) => [model.id, model.reasoning]),
+  );
+  assert.deepEqual(read, {
+    listed: { kind: "efforts", efforts: ["high", "medium", "low", "none"] },
+    "listed-mandatory": { kind: "efforts", efforts: ["xhigh", "high", "low"] },
+    every: { kind: "efforts", efforts: ALL },
+    "every-mandatory": { kind: "efforts", efforts: ALL.slice(0, -1) },
+    toggle: { kind: "toggle" },
+    fixed: { kind: "fixed" },
+    missing: { kind: "none" },
+    null: { kind: "none" },
+    "no-mandatory": { kind: "none" },
+    "unknown-effort": { kind: "none" },
+    unordered: { kind: "none" },
+    "only-off": { kind: "none" },
+    "mandatory-off": { kind: "none" },
+    "not-a-list": { kind: "none" },
+  });
+});

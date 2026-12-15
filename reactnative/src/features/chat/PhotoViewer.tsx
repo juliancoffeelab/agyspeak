@@ -35,7 +35,12 @@ export function PhotoViewer({
     retry: false,
   });
   return (
-    <Overlay placement="fill" closeLabel="Close photo" onClose={onClose}>
+    <Overlay
+      keyboard="dismiss"
+      placement="fill"
+      closeLabel="Close photo"
+      onClose={onClose}
+    >
       <Screen keyboard="pad" background="black">
         <StatusBar style="light" />
         <View style={styles.header}>

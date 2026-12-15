@@ -19,7 +19,12 @@ export function KeyScanner({
   const [error, setError] = useState<string | null>(null);
   const scannedRef = useRef(false);
   return (
-    <Overlay placement="fill" closeLabel="Close key scanner" onClose={onClose}>
+    <Overlay
+      keyboard="dismiss"
+      placement="fill"
+      closeLabel="Close key scanner"
+      onClose={onClose}
+    >
       <Screen keyboard="pad" background={colors.background}>
         <ChatHeader
           mode="settings"

@@ -10,6 +10,7 @@ import type { ConnectionState } from "../../connections/openrouter";
 import type { ChatWorkspace, WorkspaceState } from "./runtime/workspace";
 import type { ChatView } from "./runtime/chatRuntime";
 import { budgetOf } from "./runtime/log";
+import { reasoningLevel } from "../../providers/openrouter/reasoning";
 import type { DraftSummary } from "./storage/contracts";
 import type { PreferencesOwner } from "../../preferences/preferences";
 import type { AudioArbiter } from "../../device/audio";
@@ -120,14 +121,18 @@ export function useOpenChatModelName() {
   return catalog.models.find((item) => item.id === model)?.name ?? model;
 }
 
-// The open chat's model and what it can't take.
+// The open chat's model, what it can't take and how it reasons.
 export function useChatModel() {
   const facts = useOpenChat((view) => view.chat.model);
+  const chosen = useOpenChat((view) => view.chat.reasoning);
   return {
     model: facts.id,
     // What the chat's requests are sized within.
     budget: budgetOf(facts),
     audioIssue: facts.issues.audio,
     imageIssue: facts.issues.image,
+    reasoning: facts.reasoning,
+    // The level the chat's replies ask for; null when the model offers none.
+    reasoningLevel: reasoningLevel(facts.reasoning, chosen),
   };
 }

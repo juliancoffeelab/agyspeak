@@ -53,7 +53,12 @@ export function RequestView({
   });
   const messages = request.data ?? null;
   return (
-    <Overlay placement="fill" closeLabel="Close messages" onClose={onClose}>
+    <Overlay
+      keyboard="dismiss"
+      placement="fill"
+      closeLabel="Close messages"
+      onClose={onClose}
+    >
       <Screen keyboard="pad" background={colors.background}>
         <View style={[styles.header, { borderBottomColor: colors.line }]}>
           <Pressable

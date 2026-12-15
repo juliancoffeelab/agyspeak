@@ -178,5 +178,27 @@ the order they were attached, their ids renumbered from 1, and deletes
 their `media` rows.
 
 `tests/unit/migrations/migrations.test.mjs` runs the step on version 16's
-baseline with logs of each shape, and the undo on them and on logs the app
-wrote, so it stays current with the pending step.
+baseline with logs of each shape.
+
+Version 18 deleted it; `git show 3da6546:reactnative/src/migrations/history/v17.down.sql`
+holds it.
+
+## Version 18: a chat's reasoning level
+
+`reactnative/src/migrations/history/v18.ts` changes no entry shape; `entry`
+is version 17's. It adds one column to `chats`: `reasoning_level`, TEXT,
+NULL. It is the level the person chose for the chat's replies, named as the
+model that offered it names it (an effort such as `high` or `none`, or `on`
+for a model that reasons on or off), or NULL when none was chosen. A reply
+asks for the chosen level where the chat's model offers it, else for the
+model's lowest; nothing in the database ties the level to a model. The
+step adds the column, NULL in every chat; no other table or row changes.
+
+Undo: `reactnative/src/migrations/history/v18.down.sql` takes a version-18
+database back to version 17, for development only, while the version is
+pending. It drops the column, losing the level chosen for each chat; the
+step gives every chat none again.
+
+`tests/unit/migrations/migrations.test.mjs` runs the step on the baseline,
+and the undo on the upgraded baseline with a chosen level, then upgrades it
+again.

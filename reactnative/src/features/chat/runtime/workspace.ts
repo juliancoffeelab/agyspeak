@@ -21,6 +21,7 @@ import type {
 } from "../storage/repository.ts";
 import type { ChatSummary, PhotoReference } from "../storage/contracts.ts";
 import type { StreamReply } from "../../../providers/openrouter/transport.ts";
+import type { Reasoning } from "../../../providers/openrouter/reasoning.ts";
 import { captureAsync } from "../../../utils/result.ts";
 
 // The chats this app session works with: the list, one session for each
@@ -54,6 +55,7 @@ export type ModelInfo = {
   answering: (model: string) => string;
   contextLength: (model: string) => number | null;
   maxOutput: (model: string) => number;
+  reasoning: (model: string) => Reasoning;
   audioIssue: (model: string) => string | null;
   imageIssue: (model: string) => string | null;
 };
@@ -88,6 +90,7 @@ export class ChatWorkspace {
         id: newChat.id,
         log: [],
         selectedModel: newChat.selectedModel,
+        reasoningLevel: newChat.reasoningLevel,
         thumbnails: {},
       },
       newChat.draft,
@@ -117,6 +120,7 @@ export class ChatWorkspace {
       answering: models.answering(model),
       contextLength: models.contextLength(model),
       maxOutput: models.maxOutput(model),
+      reasoning: models.reasoning(model),
       issues: {
         audio: models.audioIssue(model),
         image: models.imageIssue(model),
