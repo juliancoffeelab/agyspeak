@@ -1796,6 +1796,9 @@ class Run {
   // Typed in a new chat, the draft can't be saved as its message is sent:
   // nothing is sent, the text stays, and the failure is told.
   async failsBefore() {
+    // The failure it is about is its own, the draft's save: no commit of
+    // the step fails, which could keep the new chat from opening.
+    this.failAt = null;
     await this.fresh();
     assert.ok(!this.draft.sending);
     await this.step({ t: "clear" });
