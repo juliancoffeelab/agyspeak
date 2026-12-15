@@ -184,21 +184,22 @@ export class RecordingSession {
     }
   }
 
-  // Stops the recording being made: its clip, null when none is.
+  // Stops the recording being made: its clip, null when none is. A stop that
+  // fails is told and doesn't cost the recording: the recorder may have
+  // stopped all the same, and an empty file is refused by what takes it.
   private async endCapture(): Promise<RecordingClip | null> {
     if (this.state.phase !== "recording") return null;
     this.ending = true;
-    const status = this.port.status();
-    const durationMillis = Math.max(
-      this.state.durationMillis,
-      status.durationMillis,
-    );
-    const { levels } = this.state;
-    if (status.isRecording) await this.port.stop();
+    const { durationMillis, levels } = this.state;
+    // Stopping a recorder that stopped by itself does nothing to it.
+    const stopped = await captureAsync([Error], () => this.port.stop());
     const uri = this.port.uri();
     this.publish(empty());
-    if (uri === null || uri === "")
+    if (uri === null || uri === "") {
+      if (!stopped.ok) throw stopped.error;
       throw new Error("No recording was saved. Please try again.");
+    }
+    if (!stopped.ok) this.port.failed(STOP_FAILED, stopped.error);
     return { uri, format: "m4a", durationMillis, levels };
   }
 

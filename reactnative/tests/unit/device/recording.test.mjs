@@ -192,6 +192,7 @@ test("automatic native stop retains the last measured duration when the SDK rese
   assert.equal(kept.length, 1);
   assert.equal(kept[0].durationMillis, 119900);
   assert.equal(native.stoppedAtLimit, 1);
+  assert.equal(native.stops, 1, "stop also gives the audio back");
 });
 
 test("discard during preparation prevents capture and cleans the prepared file", async () => {
@@ -263,4 +264,41 @@ test("a recorder stopped by a send isn't told as stopped at its limit", async ()
   gate.resolve();
   assert.equal(await finishing, true);
   assert.equal(native.stoppedAtLimit, 0);
+});
+
+test("a stop that fails is told, and the recording handed over all the same", async () => {
+  const told = [];
+  const { native, session } = setup({
+    stop: async () => {
+      throw new Error("audio mode failed");
+    },
+    failed: (message, cause) => told.push([message, cause.message]),
+  });
+  const { kept, keep } = taker();
+  await session.start(60, keep);
+  native.duration = 2300;
+  session.sample();
+  assert.equal(await session.finish(), true);
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].durationMillis, 2300);
+  assert.deepEqual(told, [["Couldn’t stop recording.", "audio mode failed"]]);
+  assert.deepEqual(native.removed, [], "the file is the taker's");
+  assert.equal(session.getSnapshot().phase, "idle");
+});
+
+test("a discard whose stop fails is told, and removes the file all the same", async () => {
+  const told = [];
+  const { native, session } = setup({
+    stop: async () => {
+      throw new Error("audio mode failed");
+    },
+    failed: (message) => told.push(message),
+  });
+  const { kept, keep } = taker();
+  await session.start(60, keep);
+  await session.discard();
+  assert.deepEqual(kept, []);
+  assert.deepEqual(native.removed, ["cache/recording.m4a"]);
+  assert.deepEqual(told, ["Couldn’t stop recording."]);
+  assert.equal(session.getSnapshot().phase, "idle");
 });
