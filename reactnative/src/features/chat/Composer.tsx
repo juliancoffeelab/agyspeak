@@ -296,19 +296,10 @@ function DraftComposer({
     : !canSend || hasAudio
       ? sendIssue(
           held?.kind === "saved"
-            ? {
-                kind: "recording",
-                format: held.audio.format,
-                encodedLength: held.audio.encodedLength,
-                durationMillis: held.audio.durationMillis,
-              }
+            ? { kind: "recording", saved: held.audio }
             : {
                 kind: "recording",
-                format: held?.kept.format ?? "m4a",
-                // Not saved yet, its size is unknown: a recording's length
-                // is its duration, and a picked file's size was checked as
-                // it was handed over.
-                encodedLength: 0,
+                saved: null,
                 durationMillis:
                   held !== null
                     ? held.kept.durationMillis
