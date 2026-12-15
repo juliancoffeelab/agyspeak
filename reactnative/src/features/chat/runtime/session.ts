@@ -7,7 +7,7 @@ import {
   type Input,
 } from "./chatRuntime.ts";
 import { photosIssue, validatePhotos } from "./inputLimits.ts";
-import type { ModelFacts, PhotoRef } from "./log.ts";
+import type { AudioRef, ModelFacts, PhotoRef } from "./log.ts";
 import {
   draftHeld,
   openChat,
@@ -71,15 +71,12 @@ export function unsavedTold(failure: DraftFailure, text: string): Told {
 type NotSent =
   { kind: "refused"; reason: string } | { kind: "told" } | { kind: "closing" };
 
-// A message to check: text and photos, or a recording.
+// A message to check: text and photos, or a recording. A recording not
+// saved yet is known by its duration alone, which a picked file may lack.
 export type SendCheck =
   | { kind: "text"; text: string; photos: readonly PhotoAttachment[] }
-  | {
-      kind: "recording";
-      format: string;
-      encodedLength: number;
-      durationMillis: number | null;
-    };
+  | { kind: "recording"; saved: AudioRef }
+  | { kind: "recording"; saved: null; durationMillis: number | null };
 
 export type SessionPorts = {
   store: ChatRepository;
@@ -246,13 +243,19 @@ export class ChatSession {
           }
         : {
             kind: "send-recording",
-            audio: {
-              key: "",
-              format: message.format,
-              encodedLength: message.encodedLength,
-              durationMillis: message.durationMillis,
-              levels: null,
-            },
+            // Not saved yet, it is stepped as a stand-in of its duration.
+            // What isn't known of it counts as none: its length is checked
+            // again once it is saved.
+            audio:
+              message.saved !== null
+                ? message.saved
+                : {
+                    key: "",
+                    format: "",
+                    encodedLength: 0,
+                    durationMillis: message.durationMillis,
+                    levels: null,
+                  },
           };
     const now = this.ports.now();
     // Send pressed, unless it was.
