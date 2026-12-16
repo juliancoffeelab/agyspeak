@@ -45,8 +45,9 @@ export function Popover({
   const insets = useSafeAreaInsets();
   const window = useWindowDimensions();
   const raised = useKeyboardHeight();
-  // The card is placed once its height is known; until then it is unseen.
-  const [height, setHeight] = useState<number | null>(null);
+  // The side of its button the card opens on, chosen once it has been
+  // measured; until then it is unseen. Nothing measured later moves it.
+  const [side, setSide] = useState<"below" | "above" | null>(null);
   // How far the keyboard was up as the card opened. Beside a keyboard it
   // keeps, its button rides that keyboard, so the card moves by as much as
   // the keyboard has since.
@@ -65,20 +66,20 @@ export function Popover({
   const above = anchor.y - GAP;
   const ceiling = insets.top + EDGE;
   const floor = window.height - insets.bottom;
-  const place = useAnimatedStyle(() => {
-    const moved = rides ? opened - raised.get() : 0;
-    const bottom = Math.min(floor, window.height - raised.get()) - EDGE;
-    return {
-      top:
-        height === null || below + moved + height <= bottom
-          ? below + moved
-          : Math.max(ceiling, above + moved - height),
-      maxHeight: bottom - ceiling,
-      // Seen only from the frame it is placed in: set with its place, not
-      // beside it, where it would show a frame early at the wrong one.
-      opacity: height === null ? 0 : 1,
-    };
-  });
+  // Where the card may end once the keyboard has settled: one it dismisses
+  // is gone by then.
+  const settled = Math.min(floor, window.height - (rides ? opened : 0)) - EDGE;
+  // The room the card may take, from the window's edge to its button. The
+  // card lies against the button's end of it, so no place is worked out
+  // from the card's own height: that height changes with the place, by the
+  // rounding to whole pixels, and a place that followed it never settled.
+  // The room, the end and whether the card is seen are one render's, so
+  // they change together; all that moves afterwards is the room, with the
+  // keyboard.
+  const top = side === "below" ? below : ceiling;
+  const ride = useAnimatedStyle(() => ({
+    transform: [{ translateY: rides ? opened - raised.get() : 0 }],
+  }));
   return (
     <Overlay
       placement="popover"
@@ -93,28 +94,42 @@ export function Popover({
         style={StyleSheet.absoluteFill}
       />
       <Animated.View
-        accessibilityViewIsModal
-        onAccessibilityEscape={onClose}
-        onLayout={(event) => setHeight(event.nativeEvent.layout.height)}
+        pointerEvents="box-none"
         style={[
-          styles.card,
+          styles.room,
           {
             left,
             width,
-            backgroundColor: colors.surface,
-            borderColor: colors.line,
+            top,
+            height: (side === "above" ? above : settled) - top,
+            justifyContent: side === "above" ? "flex-end" : "flex-start",
+            opacity: side === null ? 0 : 1,
           },
-          place,
+          ride,
         ]}
       >
-        <ScrollView
-          style={styles.scroll}
-          contentContainerStyle={styles.content}
-          keyboardShouldPersistTaps="handled"
-          alwaysBounceVertical={false}
+        <View
+          accessibilityViewIsModal
+          onAccessibilityEscape={onClose}
+          onLayout={(event) => {
+            if (side !== null) return;
+            const fits = below + event.nativeEvent.layout.height <= settled;
+            setSide(fits ? "below" : "above");
+          }}
+          style={[
+            styles.card,
+            { backgroundColor: colors.surface, borderColor: colors.line },
+          ]}
         >
-          {children}
-        </ScrollView>
+          <ScrollView
+            style={styles.scroll}
+            contentContainerStyle={styles.content}
+            keyboardShouldPersistTaps="handled"
+            alwaysBounceVertical={false}
+          >
+            {children}
+          </ScrollView>
+        </View>
       </Animated.View>
     </Overlay>
   );
@@ -185,8 +200,9 @@ export function PopoverAction({
 }
 
 const styles = StyleSheet.create({
+  room: { position: "absolute" },
   card: {
-    position: "absolute",
+    maxHeight: "100%",
     borderRadius: 14,
     borderWidth: StyleSheet.hairlineWidth,
     overflow: "hidden",
