@@ -104,19 +104,10 @@ export function reasoningRequest(
   reasoning: Reasoning,
   chosen: string | null,
 ): ReasoningRequest {
-  switch (reasoning.kind) {
-    case "none":
-    case "fixed":
-      return null;
-    case "toggle":
-      return { enabled: chosen === ON };
-    case "efforts":
-      return {
-        effort:
-          reasoning.efforts.find((level) => level === chosen) ??
-          lowest(reasoning.efforts),
-      };
-  }
+  const level = reasoningLevel(reasoning, chosen);
+  if (level === null) return null;
+  if (level === ON) return { enabled: true };
+  return reasoning.kind === "toggle" ? { enabled: false } : { effort: level };
 }
 
 const lowest = <T>(levels: T[]): T =>
