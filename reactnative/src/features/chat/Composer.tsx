@@ -144,7 +144,9 @@ function PendingControls() {
       style={styles.row}
     >
       <View style={[styles.iconButton, styles.unavailable]}>
-        <Plus size={22} strokeWidth={2} color={colors.muted} />
+        <View style={[styles.outline, { borderColor: colors.line }]}>
+          <Plus size={22} strokeWidth={2} color={colors.muted} />
+        </View>
       </View>
       <Text style={[styles.input, styles.placeholder, { color: colors.muted }]}>
         Message…
@@ -398,11 +400,13 @@ function DraftComposer({
       }}
       style={[styles.iconButton, { opacity: blocked || pending ? 0.35 : 1 }]}
     >
-      {shownAudio ? (
-        <X size={22} strokeWidth={2} color={colors.muted} />
-      ) : (
-        <Plus size={22} strokeWidth={2} color={colors.muted} />
-      )}
+      <View style={[styles.outline, { borderColor: colors.line }]}>
+        {shownAudio ? (
+          <X size={22} strokeWidth={2} color={colors.muted} />
+        ) : (
+          <Plus size={22} strokeWidth={2} color={colors.muted} />
+        )}
+      </View>
     </Pressable>
   );
   const primaryButton = (
@@ -671,6 +675,15 @@ const styles = StyleSheet.create({
     width: 44,
     height: 48,
     flexShrink: 0,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  // The reasoning pill's outline, as a circle.
+  outline: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 1,
     alignItems: "center",
     justifyContent: "center",
   },
