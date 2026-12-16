@@ -16,6 +16,7 @@ import {
 } from "./MessageActions";
 import { CompactionMarker, type CompactionMark } from "./CompactionMarker";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { ReplyThinking, WritingMark } from "./ReplyThinking";
 import { AudioMessage } from "./AudioWaveform";
 import { useChatScope, useChatState, useOpenChat } from "./chatContext";
 import { COMPACTION_FAILED } from "./runtime/compaction";
@@ -38,6 +39,7 @@ import {
   type Phase,
 } from "./runtime/machine";
 import type { StreamingText } from "./runtime/StreamingText";
+import type { Thinking } from "../../providers/openrouter/transport";
 import type { PhotoReference } from "./storage/contracts";
 import { useDockedList } from "../../ui/Screen";
 import { useColors } from "../../ui/theme";
@@ -353,7 +355,17 @@ export function Conversation({
         // read besides themselves.
         extraData={`${gauge.tokens}:${gauge.limit}:${busy}:${recording}:${stream !== null}`}
         initialScrollAtEnd
-        maintainScrollAtEnd
+        // Follows a row's growth only while a reply is being written: a row
+        // the person opens grows in place.
+        maintainScrollAtEnd={{
+          on: {
+            dataAppend: true,
+            dataChange: true,
+            footerLayout: true,
+            layout: true,
+            itemLayout: stream !== null,
+          },
+        }}
         maintainVisibleContentPosition
         recycleItems
         ItemSeparatorComponent={MessageSeparator}
@@ -514,8 +526,10 @@ export function Conversation({
               )}
               <View>
                 <ReplyText
+                  rowKey={item.key}
                   stream={item.writing ? stream : null}
                   text={entry.text}
+                  thinking={entry.thinking}
                 />
                 {note !== null && (
                   <Text style={[styles.replyError, { color: colors.muted }]}>
@@ -562,30 +576,46 @@ const TITLES = {
 
 const noStream = () => () => undefined;
 
-// A reply part's text, from its stream while it is being written and from
-// its entry afterwards. One component shows both, so that finishing a part
-// changes nothing on screen.
+// A reply part's thinking and text, from its stream while it is being
+// written and from its entry afterwards. One component shows both, so that
+// finishing a part changes nothing on screen. Its thinking is the row's
+// own: a recycled row shows another's afresh.
 function ReplyText({
+  rowKey,
   stream,
   text,
+  thinking,
 }: {
+  rowKey: string;
   stream: StreamingText | null;
   text: string;
+  thinking: Thinking | null;
 }) {
-  const colors = useColors();
-  const streamed = useSyncExternalStore(
-    stream !== null ? stream.subscribe : noStream,
-    () => (stream !== null ? stream.getSnapshot() : null),
+  const subscribe = stream !== null ? stream.subscribe : noStream;
+  const streamed = useSyncExternalStore(subscribe, () =>
+    stream !== null ? stream.getSnapshot() : null,
+  );
+  const streamedThinking = useSyncExternalStore(subscribe, () =>
+    stream !== null ? stream.getThinking() : null,
   );
   const shown = streamed ?? text;
-  if (!shown && stream !== null)
-    return (
-      <Text selectable style={[styles.messageText, { color: colors.text }]}>
-        Thinking…
-      </Text>
-    );
-  if (!shown.trim()) return null;
-  return <MarkdownMessage text={shown} writing={stream !== null} />;
+  const thought = stream !== null ? streamedThinking : thinking;
+  const writing = stream !== null;
+  const begun = shown.trim() !== "";
+  if (writing && !begun && thought === null) return <WritingMark />;
+  return (
+    <View style={styles.reply}>
+      {thought !== null && (
+        <ReplyThinking
+          key={rowKey}
+          thinking={thought}
+          writing={writing}
+          ended={!writing || begun}
+        />
+      )}
+      {begun && <MarkdownMessage text={shown} tone="reply" writing={writing} />}
+    </View>
+  );
 }
 
 function MessageSeparator() {
@@ -600,6 +630,7 @@ const styles = StyleSheet.create({
   failedActions: { flexDirection: "row", gap: 24 },
   retryReply: { minHeight: 48, justifyContent: "center" },
   separator: { height: 24 },
+  reply: { gap: 8 },
   message: { alignSelf: "flex-start", maxWidth: "92%", gap: 7 },
   userMessage: { alignSelf: "flex-end", alignItems: "flex-end" },
   author: { fontSize: 12, fontWeight: "500" },
