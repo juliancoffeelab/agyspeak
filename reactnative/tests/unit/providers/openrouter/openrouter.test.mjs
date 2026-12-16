@@ -46,6 +46,7 @@ test("request is bounded, authenticated, and parsed without a live API call", as
     MOCK_REQUEST_SETTINGS,
     signal(),
     () => {},
+    () => {},
     async (url, options) => {
       assert.equal(url, "https://openrouter.ai/api/v1/chat/completions");
       assert.equal(
@@ -73,6 +74,8 @@ test("request is bounded, authenticated, and parsed without a live API call", as
       cachedPromptTokens: null,
       cacheWritePromptTokens: null,
     },
+    reasoningTokens: null,
+    thinking: null,
     stopped: null,
   });
 });
@@ -85,6 +88,7 @@ test("authentication/rate-limit and malformed responses fail without automatic r
         [MOCK_USER_MESSAGE],
         MOCK_REQUEST_SETTINGS,
         signal(),
+        () => {},
         () => {},
         async () => {
           calls++;
@@ -99,6 +103,7 @@ test("authentication/rate-limit and malformed responses fail without automatic r
       [MOCK_USER_MESSAGE],
       MOCK_REQUEST_SETTINGS,
       signal(),
+      () => {},
       () => {},
       async () => streamResponse(""),
     ),
@@ -125,6 +130,7 @@ const wrote = (text, status = "complete") => ({
   compaction: null,
   postedAt: null,
   elapsedMillis: null,
+  thinking: null,
 });
 const compaction = (kept, instruction) => ({
   kind: "compaction",
@@ -262,6 +268,7 @@ test("aborting propagates to the transport", async () => {
     MOCK_REQUEST_SETTINGS,
     controller.signal,
     () => {},
+    () => {},
     (_url, options) =>
       new Promise((_resolve, reject) => {
         options.signal.addEventListener(
@@ -308,6 +315,7 @@ test("provider errors retain actionable details and redact credentials", async (
       MOCK_REQUEST_SETTINGS,
       signal(),
       () => {},
+      () => {},
       async () =>
         Response.json(
           {
@@ -340,6 +348,7 @@ test("a 429 keeps the provider's own detail apart, when it gives one, and is tol
       [MOCK_USER_MESSAGE],
       MOCK_REQUEST_SETTINGS,
       signal(),
+      () => {},
       () => {},
       async () =>
         body === null
@@ -377,6 +386,7 @@ test("a recording is sent as its audio and reads an ordinary text answer", async
     { ...MOCK_REQUEST_SETTINGS, model: "google/gemini-3.8-flash" },
     signal(),
     () => {},
+    () => {},
     async (_url, options) => {
       const body = JSON.parse(options.body);
       assert.equal(body.model, "google/gemini-3.8-flash");
@@ -406,6 +416,7 @@ test("the reasoning a request asks for is sent as asked", async () => {
       { ...MOCK_REQUEST_SETTINGS, reasoning },
       signal(),
       () => {},
+      () => {},
       async (_url, options) => {
         assert.deepEqual(JSON.parse(options.body).reasoning, reasoning);
         return streamResponse("Hi!", MOCK_REQUEST_SETTINGS.model, 0);
@@ -432,6 +443,7 @@ test("invalid audio never reaches the network", async () => {
       MOCK_REQUEST_SETTINGS,
       signal(),
       () => {},
+      () => {},
       async () => {
         fetches++;
         throw new Error("Offline");
@@ -453,6 +465,7 @@ test("text follow-ups preserve earlier audio context", async () => {
     history,
     MOCK_REQUEST_SETTINGS,
     signal(),
+    () => {},
     () => {},
     async (_url, options) => {
       const body = JSON.parse(options.body);

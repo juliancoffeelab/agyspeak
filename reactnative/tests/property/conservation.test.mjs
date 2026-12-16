@@ -1891,6 +1891,7 @@ class Run {
       compaction: null,
       postedAt: null,
       elapsedMillis: null,
+      thinking: null,
     });
     assert.equal(refusal(reopened, "retry"), null);
     assert.equal(refusal(reopened, "discard"), null);

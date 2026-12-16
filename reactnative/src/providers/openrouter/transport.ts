@@ -35,19 +35,36 @@ export type Usage = {
   cachedPromptTokens: number | null;
   cacheWritePromptTokens: number | null;
 };
+// What a reply's reasoning showed of itself: the model's own text, or the
+// provider's summary of it when that is all it gave, and how long it
+// thought, in milliseconds: from its first fragment to the reply's first
+// text, or so far while none has come.
+export type Thinking = {
+  kind: "text" | "summary";
+  text: string;
+  durationMillis: number;
+};
 // `stopped` is why a reply ended before the model finished it: the output
 // limit was reached, or a time limit below ran out. The text so far is kept.
+// `reasoningTokens` are those of its completion tokens it spent reasoning,
+// null when unreported; they aren't part of what a reply saves. `thinking`
+// is null when no reasoning came that can be read.
 export type Completion = {
   text: string;
   model: string;
   usage: Usage;
+  reasoningTokens: number | null;
+  thinking: Thinking | null;
   stopped: "length" | "timeout" | null;
 };
+// `onText` is given the whole text so far as it grows, and `onThinking` the
+// thinking so far.
 export type StreamReply = (
   messages: ProviderMessage[],
   request: SessionRequest,
   signal: AbortSignal,
   onText: (text: string) => void,
+  onThinking: (thinking: Thinking) => void,
 ) => Promise<Completion>;
 
 // A reply may think or pause this long between stream events, and take this
@@ -171,8 +188,48 @@ const nestedError = z.union([
   z.object({ error: z.object({ message: z.string() }) }),
   z.object({ message: z.string() }),
 ]);
+// A reasoning fragment that can be read: the model's own text, or a part of
+// the provider's summary of it. Encrypted reasoning, a signature alone and
+// any other item are not.
+// Fragments of one section share an `index`; the next section has another.
+// A provider that sends none has its fragments joined as they come.
+const reasoningFragment = z.union([
+  z
+    .object({
+      type: z.literal("reasoning.text"),
+      text: z.string(),
+      index: optional(z.number()),
+    })
+    .transform(({ text, index }) => ({
+      kind: "text" as const,
+      text,
+      index: index ?? null,
+    })),
+  z
+    .object({
+      type: z.literal("reasoning.summary"),
+      summary: z.string(),
+      index: optional(z.number()),
+    })
+    .transform(({ summary, index }) => ({
+      kind: "summary" as const,
+      text: summary,
+      index: index ?? null,
+    })),
+]);
+const reasoningFragments = z.array(z.unknown()).transform((items) =>
+  items.flatMap((item) => {
+    const parsed = reasoningFragment.safeParse(item);
+    return parsed.success ? [parsed.data] : [];
+  }),
+);
 const firstChoice = z.object({
-  delta: optional(z.object({ content: optional(z.string()) })),
+  delta: optional(
+    z.object({
+      content: optional(z.string()),
+      reasoning_details: optional(reasoningFragments),
+    }),
+  ),
   finish_reason: optional(z.string()),
 });
 const streamEvent = z.object({
@@ -192,6 +249,7 @@ const streamEvent = z.object({
       return parsed.success
         ? {
             content: parsed.data.delta?.content,
+            reasoning: parsed.data.delta?.reasoning_details ?? [],
             finish: parsed.data.finish_reason,
           }
         : undefined;
@@ -257,18 +315,20 @@ function fields(value: unknown): Record<string, unknown> {
   return parsed.success ? parsed.data : {};
 }
 
+// A count after a report of `value`: kept when it isn't reported, unknown
+// when what is reported isn't a token count.
+const count = (previous: number | null, value: unknown) =>
+  value === undefined
+    ? previous
+    : typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      ? value
+      : null;
 // `usage` after a stream event reports `raw`: the latest report of each
 // field counts, one it leaves out keeps its value, and one that isn't a
 // token count or a cost in dollars is unknown.
 function reportUsage(usage: Usage, raw: unknown): Usage {
   const reported = fields(raw);
   const details = fields(reported.prompt_tokens_details);
-  const count = (previous: number | null, value: unknown) =>
-    value === undefined
-      ? previous
-      : typeof value === "number" && Number.isSafeInteger(value) && value >= 0
-        ? value
-        : null;
   const cost = reported.cost;
   return {
     costUSD:
@@ -286,12 +346,20 @@ function reportUsage(usage: Usage, raw: unknown): Usage {
     ),
   };
 }
+// The reasoning tokens after a stream event reports usage `raw`, as
+// `reportUsage` reads each count.
+const reportReasoning = (previous: number | null, raw: unknown) =>
+  count(
+    previous,
+    fields(fields(raw).completion_tokens_details).reasoning_tokens,
+  );
 
 export async function completeReply(
   messages: ProviderMessage[],
   settings: SessionRequest,
   signal: AbortSignal,
   onText: (text: string) => void,
+  onThinking: (thinking: Thinking) => void,
   fetcher: typeof fetch,
 ): Promise<Completion> {
   const context = requestMessages(messages);
@@ -315,6 +383,41 @@ export async function completeReply(
     cachedPromptTokens: null,
     cacheWritePromptTokens: null,
   };
+  let reasoningTokens: number | null = null;
+  // The reasoning read so far, by kind, when its first fragment came, and
+  // when the reply's first text did, on the monotonic clock.
+  const reasoned = { text: "", summary: "" };
+  // The section each kind's last fragment belonged to.
+  const sections: { text: number | null; summary: number | null } = {
+    text: null,
+    summary: null,
+  };
+  let thoughtFrom: number | null = null;
+  let answeredAt: number | null = null;
+  // The thinking so far: the model's own text when any came, else the
+  // summary.
+  const thinking = (): Thinking | null => {
+    if (thoughtFrom === null) return null;
+    const kind = reasoned.text !== "" ? "text" : "summary";
+    return {
+      kind,
+      text: reasoned[kind],
+      // Reasoning that first comes after the reply's text took no time
+      // before it.
+      durationMillis: Math.max(
+        0,
+        Math.round((answeredAt ?? performance.now()) - thoughtFrom),
+      ),
+    };
+  };
+  const completion = (stopped: Completion["stopped"]): Completion => ({
+    text,
+    model,
+    usage,
+    reasoningTokens,
+    thinking: thinking(),
+    stopped,
+  });
   // A rejected request or body read is the connection failing, whatever the
   // platform calls it. An abort is our own and passes through.
   const unreachable = (cause: Error): Error =>
@@ -398,9 +501,34 @@ export async function completeReply(
           if (data.model !== undefined) model = data.model;
           if (data.usage !== undefined) {
             usage = reportUsage(usage, data.usage);
+            reasoningTokens = reportReasoning(reasoningTokens, data.usage);
           }
           if (data.choices?.finish === "length") truncated = true;
+          const fragments = (data.choices?.reasoning ?? []).filter(
+            (fragment) => fragment.text !== "",
+          );
+          if (fragments.length > 0) {
+            thoughtFrom ??= performance.now();
+            for (const fragment of fragments) {
+              const section = sections[fragment.kind];
+              // A section ends without a line break of its own.
+              if (
+                section !== null &&
+                fragment.index !== null &&
+                section !== fragment.index
+              )
+                reasoned[fragment.kind] += "\n\n";
+              sections[fragment.kind] = fragment.index;
+              reasoned[fragment.kind] += fragment.text;
+            }
+          }
           const content = data.choices?.content ?? "";
+          // The reply's first text ends the thinking's duration.
+          const answering = content !== "" && answeredAt === null;
+          if (answering) answeredAt = performance.now();
+          const thought = thinking();
+          if (thought !== null && (fragments.length > 0 || answering))
+            onThinking(thought);
           if (content !== "") {
             text += content;
             onText(text);
@@ -420,9 +548,9 @@ export async function completeReply(
           parser.feed(decoder.decode(chunk.value, { stream: true }));
         }
         if (!finished) throw new Error("The response stream ended early.");
-        if (truncated) return { text, model, usage, stopped: "length" };
+        if (truncated) return completion("length");
         if (!text.trim()) throw new Error("The model returned no text.");
-        return { text, model, usage, stopped: null };
+        return completion(null);
       } finally {
         // Cancel unread bytes on Stop, parser errors, or after the terminal frame.
         discard(
@@ -433,8 +561,7 @@ export async function completeReply(
       }
     });
     if (reply.ok) return reply.value;
-    if (timedOut && !signal.aborted)
-      return { text, model, usage, stopped: "timeout" };
+    if (timedOut && !signal.aborted) return completion("timeout");
     throw reply.error;
   } finally {
     clearTimeout(ceiling);

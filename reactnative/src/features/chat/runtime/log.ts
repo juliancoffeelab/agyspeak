@@ -17,7 +17,10 @@ import {
   type Budget,
 } from "./compaction.ts";
 import { MAX_REPLY_TOKENS } from "../../../providers/openrouter/metadata.ts";
-import type { Usage } from "../../../providers/openrouter/transport.ts";
+import type {
+  Thinking,
+  Usage,
+} from "../../../providers/openrouter/transport.ts";
 import type { Reasoning } from "../../../providers/openrouter/reasoning.ts";
 
 // A request carries at most this much media, the newest.
@@ -125,6 +128,9 @@ export type ReplyEntry = {
   // when unknown.
   postedAt: number | null;
   elapsedMillis: number | null;
+  // What its reasoning showed, for the person only: it is never sent or
+  // counted. Null when nothing readable came.
+  thinking: Thinking | null;
 };
 // Characters `from`..`to` of entry `entry`'s text; a user entry's range is
 // always all of it, with its media.
@@ -673,11 +679,12 @@ function entryMedia(entry: Entry): number {
 }
 
 // Why a compaction is looked for: a reply finished, `message`, of
-// `incoming` tokens, is about to be sent, the user asked for one, or a reply
-// is to be continued.
+// `incoming` tokens, is about to be sent, or sent again after its reply's
+// first attempt wrote nothing (due then whatever its size), the user asked
+// for one, or a reply is to be continued.
 export type Occasion =
   | { kind: "reply" }
-  | { kind: "send"; message: UserEntry; incoming: number }
+  | { kind: "send" | "resend"; message: UserEntry; incoming: number }
   | { kind: "asked" }
   | { kind: "continue" };
 
@@ -758,7 +765,9 @@ export function replyParts(log: Log): ReplyPart[] {
 // the media trigger, and it fits beside a summary within the target (and,
 // before a send, with the new message within the reply room). A pass that
 // continues a reply keeps the exchange whole or else the reply's end within
-// the tail share, and the instruction to continue it.
+// the tail share, and the instruction to continue it. A message is sent
+// again only past a compaction that leaves the log smaller, its summary at
+// the size reserved for it: else there is none.
 export function compactionPlan(
   log: Log,
   facts: ModelFacts,
@@ -802,9 +811,13 @@ export function compactionPlan(
     compactionInstruction(maxTokens, earlier),
   );
   let kept: Range[][] = [];
+  // The tokens of the items kept whole, which a message sent again is
+  // weighed with; a continued reply's kept end isn't counted.
+  let keptTokens = 0;
   let instruction: string | null = null;
   if (!final) {
     kept = items.slice(start + count).map((item) => itemRanges(item));
+    keptTokens = sum(sizes.slice(start + count));
   } else {
     const user = items.findLastIndex(
       ({ source }) =>
@@ -813,7 +826,7 @@ export function compactionPlan(
     if (user !== -1) {
       const exchange = items.slice(user);
       const within =
-        occasion.kind === "send"
+        occasion.kind === "send" || occasion.kind === "resend"
           ? Math.min(
               budget.target,
               budget.cut - budget.room - occasion.incoming,
@@ -827,8 +840,10 @@ export function compactionPlan(
       if (
         media <= COMPACT_AT_MEDIA_BYTES &&
         budget.summary + sum(sizes.slice(user)) <= within
-      )
+      ) {
         kept = exchange.map((item) => itemRanges(item));
+        keptTokens = sum(sizes.slice(user));
+      }
     }
     if (occasion.kind === "continue") {
       const parts = replyParts(log);
@@ -845,6 +860,12 @@ export function compactionPlan(
       });
     }
   }
+  if (
+    occasion.kind === "resend" &&
+    FRAMING_TOKENS + budget.summary + keptTokens >=
+      measure(view, facts.answering)
+  )
+    return null;
   return {
     messages: request,
     maxTokens,

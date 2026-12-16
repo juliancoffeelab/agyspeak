@@ -734,44 +734,52 @@ const BAD_COSTS = [-1, "3", null, {}, -0.01];
 test("a reply whose usage the provider misreports is saved with those counts unknown, and the chat opens again", async () => {
   let turn = 0;
   const { store, sqlite, workspace } = await setup({
-    reply: (messages, settings, signal, onText) =>
-      completeReply(messages, settings, signal, onText, async () => {
-        const count = BAD_COUNTS[turn % BAD_COUNTS.length];
-        const cost = BAD_COSTS[turn % BAD_COSTS.length];
-        turn++;
-        // The latest report of each number counts; one left out keeps its
-        // earlier report.
-        const events = [
-          {
-            usage: {
-              cost: 0.002,
-              prompt_tokens: 7,
-              completion_tokens: 3,
-              prompt_tokens_details: {
-                cached_tokens: 1,
-                cache_write_tokens: 2,
+    reply: (messages, settings, signal, onText, onThinking) =>
+      completeReply(
+        messages,
+        settings,
+        signal,
+        onText,
+        onThinking,
+        async () => {
+          const count = BAD_COUNTS[turn % BAD_COUNTS.length];
+          const cost = BAD_COSTS[turn % BAD_COSTS.length];
+          turn++;
+          // The latest report of each number counts; one left out keeps its
+          // earlier report.
+          const events = [
+            {
+              usage: {
+                cost: 0.002,
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                prompt_tokens_details: {
+                  cached_tokens: 1,
+                  cache_write_tokens: 2,
+                },
               },
             },
-          },
-          {
-            model: "m",
-            choices: [{ delta: { content: "Hi!" } }],
-            usage: {
-              cost,
-              completion_tokens: count,
-              prompt_tokens_details: {
-                cached_tokens: count,
-                cache_write_tokens: count,
+            {
+              model: "m",
+              choices: [{ delta: { content: "Hi!" } }],
+              usage: {
+                cost,
+                completion_tokens: count,
+                prompt_tokens_details: {
+                  cached_tokens: count,
+                  cache_write_tokens: count,
+                },
               },
             },
-          },
-        ];
-        return new Response(
-          events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") +
-            "data: [DONE]\n\n",
-          { headers: { "Content-Type": "text/event-stream" } },
-        );
-      }),
+          ];
+          return new Response(
+            events
+              .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+              .join("") + "data: [DONE]\n\n",
+            { headers: { "Content-Type": "text/event-stream" } },
+          );
+        },
+      ),
   });
   try {
     const turns = Math.max(BAD_COUNTS.length, BAD_COSTS.length);
@@ -809,6 +817,8 @@ test("an entry the app couldn't read back is never written: its write fails and 
         cachedPromptTokens: -1,
         cacheWritePromptTokens: null,
       },
+      reasoningTokens: null,
+      thinking: null,
       stopped: null,
     }),
   });

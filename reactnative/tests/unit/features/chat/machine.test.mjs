@@ -9,6 +9,7 @@ import {
 } from "../../../../src/features/chat/runtime/compaction.ts";
 import {
   draftHeld,
+  endingWords,
   ENDINGS,
   openChat,
   refusal,
@@ -189,4 +190,157 @@ test("a message being sent waits in its draft until it is saved", () => {
   world.act({ t: "save", ok: true });
   assert.equal(draftHeld(world.chat), null);
   world.drain();
+});
+
+// A reply's first attempt that spends its room reasoning, writing nothing by
+// the cut line, is sent again once after a compaction, with more room;
+// reasoning it away again, with nothing to compact, or at another limit, the
+// reply fails, worded so.
+test("a reply that reasons its room away is sent again once after a compaction", () => {
+  const exchanged = (model) => {
+    const world = new World(model, 1, []);
+    world.act({ t: "send", tokens: 600, seed: 1, photos: [] });
+    answer(world, "answer");
+    world.drain();
+    world.act({ t: "send", tokens: 50, seed: 2, photos: [] });
+    save(world);
+    return world;
+  };
+  const save = (world) => {
+    while (world.write !== null) world.act({ t: "save", ok: true });
+  };
+  const answer = (world, t) => {
+    world.act({
+      t,
+      fill: 0.3,
+      stopped: null,
+      reported: true,
+      other: false,
+      seed: 1,
+    });
+    save(world);
+  };
+  const failed = (world, ending) => {
+    const { phase, log } = world.chat;
+    assert.equal(phase.kind, "failed");
+    assert.equal(phase.fault.refusal.reason, endingWords(ending, ""));
+    assert.equal(log.at(-1).ending, ending);
+    assert.equal(log.at(-1).text, "");
+    world.drain();
+  };
+  // A first message has nothing before it to compact.
+  const first = new World(MOCK_SMALL_WINDOW, 1, []);
+  first.act({ t: "send", tokens: 50, seed: 1, photos: [] });
+  save(first);
+  answer(first, "reason");
+  failed(first, "length");
+  // After an exchange, the message is sent again past its summary; the
+  // attempt kept nothing, and isn't counted.
+  const world = exchanged(MOCK_SMALL_WINDOW);
+  const attempt = world.chat.phase.reply;
+  assert.equal(attempt.bound, "cut");
+  const before = world.chat.log;
+  answer(world, "reason");
+  assert.equal(world.chat.phase.kind, "making-room");
+  assert.equal(world.chat.log, before);
+  answer(world, "answer");
+  const resent = world.chat.phase;
+  assert.equal(resent.kind, "writing");
+  assert.equal(resent.reply.spent, 0);
+  assert.ok(resent.reply.maxTokens > attempt.maxTokens);
+  answer(world, "reason");
+  failed(world, "length");
+  assert.deepEqual(
+    world.chat.log.slice(-3).map((entry) => entry.kind),
+    ["compaction", "user", "reply"],
+  );
+  assert.equal(world.chat.log.at(-2), before.at(-1));
+  // At the model's limit or the reply's own it isn't sent again, and is
+  // worded as reasoned away too.
+  for (const [model, bound, ending] of [
+    [MOCK_MODELS[3], "model", "length"],
+    [MOCK_MODELS[0], "reply", "reply-limit"],
+  ]) {
+    const limited = exchanged(model);
+    assert.equal(limited.chat.phase.reply.bound, bound);
+    answer(limited, "reason");
+    failed(limited, ending);
+    assert.notEqual(endingWords(ending, ""), endingWords(ending, "text"));
+  }
+});
+
+// Sent again past one short exchange, the message would be sent with less
+// room than before: the summary takes more than the exchange it replaces.
+test("a reply that reasons its room away isn't sent again with less room", () => {
+  const world = new World(MOCK_SMALL_WINDOW, 1, []);
+  const save = () => {
+    while (world.write !== null) world.act({ t: "save", ok: true });
+  };
+  const answer = (t) => {
+    world.act({
+      t,
+      fill: 0.3,
+      stopped: null,
+      reported: true,
+      other: false,
+      seed: 1,
+    });
+    save();
+  };
+  world.act({ t: "send", tokens: 50, seed: 1, photos: [] });
+  save();
+  answer("answer");
+  world.drain();
+  world.act({ t: "send", tokens: 50, seed: 2, photos: [] });
+  save();
+  assert.equal(world.chat.phase.reply.bound, "cut");
+  const requests = world.facts.size;
+  answer("reason");
+  const { phase, log } = world.chat;
+  assert.equal(phase.kind, "failed");
+  assert.equal(phase.fault.refusal.reason, endingWords("length", ""));
+  assert.equal(log.at(-1).ending, "length");
+  assert.equal(world.pending.size, 0);
+  assert.equal(world.facts.size, requests);
+  world.drain();
+});
+
+test("a reply part keeps the thinking shown while it was written", () => {
+  const writing = () => {
+    const world = new World(MOCK_MODELS[0], 1, []);
+    world.act({ t: "send", tokens: 50, seed: 1, photos: [] });
+    while (world.write !== null) world.act({ t: "save", ok: true });
+    return world;
+  };
+  const latest = (world) => {
+    while (world.write !== null) world.act({ t: "save", ok: true });
+    return world.chat.log.at(-1);
+  };
+  const thinking = { kind: "summary", text: "Greet", durationMillis: 1200 };
+  // A stopped part keeps what was shown so far.
+  const stopped = writing();
+  stopped.apply({ kind: "thinking", request: stopped.latest(), thinking });
+  assert.deepEqual(stopped.chat.phase.reply.thinking, thinking);
+  stopped.act({ t: "stop" });
+  assert.deepEqual(latest(stopped).thinking, thinking);
+  // A finished one keeps its completion's.
+  const finished = writing();
+  const id = finished.latest();
+  const request = finished.pending.get(id);
+  finished.pending.delete(id);
+  const done = { ...thinking, kind: "text", text: "Greet them" };
+  const completion = finished.completion(
+    request,
+    { fill: 0.3, stopped: null, reported: true, other: false, seed: 1 },
+    false,
+  );
+  finished.apply({
+    kind: "completed",
+    request: id,
+    completion: { ...completion, thinking: done },
+    elapsedMillis: 700,
+  });
+  const part = latest(finished);
+  assert.equal(part.status, "complete");
+  assert.deepEqual(part.thinking, done);
 });

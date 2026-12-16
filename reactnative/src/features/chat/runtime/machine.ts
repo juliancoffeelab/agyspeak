@@ -34,7 +34,10 @@ import {
   type RequestMessage,
   type UserEntry,
 } from "./log.ts";
-import type { Completion } from "../../../providers/openrouter/transport.ts";
+import type {
+  Completion,
+  Thinking,
+} from "../../../providers/openrouter/transport.ts";
 import {
   reasoningRequest,
   type ReasoningRequest,
@@ -46,17 +49,22 @@ import {
 // timer: `now` is when the event happened, as the runtime read it, and how
 // long a request took comes with the event that ends it.
 
-// A reply's request in flight: what it has written so far, what it was
-// allowed and which limit that was, the compaction it began from, and what
-// the reply's earlier requests wrote and how many continuations it took.
+// A reply's request in flight: what it has written and thought so far,
+// what it was allowed and which limit that was, the compaction it began
+// from, and what the reply's earlier requests wrote and how many
+// continuations it took.
+// `resend` is set for a reply's first attempt, which is sent again once,
+// after a compaction, when it writes nothing by the cut line (see `resend`).
 export type Writing = {
   request: number;
   text: string;
+  thinking: Thinking | null;
   maxTokens: number;
   bound: Bound;
   compaction: number | null;
   spent: number;
   continuations: number;
+  resend: boolean;
 };
 // A compaction's request in flight, and the index its entry takes.
 export type Compacting = { request: number; plan: Plan; at: number };
@@ -81,13 +89,15 @@ export type Phase =
   // after the log's first `base` entries: all of them for a new message, or
   // those before it for one retried, which stays where it is in the log
   // until it is sent again. `passes` are the compactions made for it so
-  // far, written with it. `retry` is set for a retried message.
+  // far, written with it. `retry` is null for a new message, else why it is
+  // sent again: asked, or to `resend` its reply's first attempt, which is
+  // still being written until the message is sent (see `saved`).
   | {
       kind: "making-room";
       message: UserEntry;
       base: number;
       passes: CompactionEntry[];
-      retry: boolean;
+      retry: "asked" | "resend" | null;
       incoming: number;
       compaction: Compacting;
     }
@@ -171,6 +181,8 @@ export type CommandKind = Command["kind"];
 export type Report =
   // The text request `request` has written so far.
   | { kind: "chunk"; request: number; text: string }
+  // What its reasoning has shown so far.
+  | { kind: "thinking"; request: number; thinking: Thinking }
   // How long each request took, as the runtime measured it.
   | {
       kind: "completed";
@@ -235,6 +247,16 @@ export const ENDINGS: Record<Ending, string> = {
   "provider-error": "OpenRouter answered with an error.",
   closed: "The app closed before this reply finished.",
 };
+// A reply that reached a length limit, its room's, its model's or its own,
+// before it wrote anything spent it reasoning.
+const REASONED_OUT =
+  "Try lowering the reasoning level, or switching to a bigger model, and retry.";
+// What the screen says for a reply's part that ended with `ending` and
+// `text`.
+export const endingWords = (ending: Ending, text: string): string =>
+  (ending === "length" || ending === "reply-limit") && text === ""
+    ? REASONED_OUT
+    : ENDINGS[ending];
 const MODEL_IN_USE =
   "The model can’t be changed while this chat is replying or compacting.";
 const REASONING_IN_USE =
@@ -369,7 +391,7 @@ export function draftHeld(chat: Chat): SentPart | null {
   ].find((effect) => effect.kind === "return");
   if (returned !== undefined) return kind(returned.message);
   const message =
-    phase.kind === "making-room" && !phase.retry
+    phase.kind === "making-room" && phase.retry === null
       ? phase.message
       : chat.log.findLast((entry) => entry.kind === "user");
   // A message in the log is the draft's until it is saved.
@@ -479,13 +501,18 @@ const INTERRUPTED: ReplyEntry = {
   compaction: null,
   postedAt: null,
   elapsedMillis: null,
+  thinking: null,
 };
-// The log as it is saved in `phase`: while a reply is written, with the
-// part saying it was interrupted; while one is compacted to go on, as a
-// reply cut off that wasn't continued, which a chat the app closes on opens
-// with, to continue by hand.
+// The log as it is saved in `phase`: while a reply is written, its message
+// sent again for it included, with the part saying it was interrupted;
+// while one is compacted to go on, as a reply cut off that wasn't
+// continued, which a chat the app closes on opens with, to continue by hand.
 function saved(log: Log, phase: Phase): Log {
-  if (phase.kind === "writing") return [...log, INTERRUPTED];
+  if (
+    phase.kind === "writing" ||
+    (phase.kind === "making-room" && phase.retry === "resend")
+  )
+    return [...log, INTERRUPTED];
   if (phase.kind === "continuing")
     return uncontinued(log, phase.cut, "cut-off");
   return log;
@@ -527,11 +554,12 @@ function request(
 }
 
 // A part that failed now; `elapsedMillis` is how long its request ran, null
-// when none was sent.
+// when none was sent, and `text` and `thinking` what it wrote and showed.
 function failedPart(
   chat: Chat,
   elapsedMillis: number | null,
   text: string,
+  thinking: Thinking | null,
   ending: Ending,
   providerMessage: string | null,
 ): ReplyEntry {
@@ -547,6 +575,7 @@ function failedPart(
     compaction: null,
     postedAt: chat.now,
     elapsedMillis,
+    thinking,
   };
 }
 
@@ -556,12 +585,13 @@ function startReply(
   log: Log,
   spent: number,
   continuations: number,
+  resend: boolean,
 ): Outcome {
   const prepared = prepareReply(log, chat.model, spent);
   if ("issue" in prepared)
     return go(
       chat,
-      [...log, failedPart(chat, null, "", prepared.ending, null)],
+      [...log, failedPart(chat, null, "", null, prepared.ending, null)],
       { kind: "failed", fault: { kind: "refused", refusal: prepared.issue } },
       [],
     );
@@ -574,11 +604,13 @@ function startReply(
       reply: {
         request: made.effect.id,
         text: "",
+        thinking: null,
         maxTokens: prepared.maxTokens,
         bound: prepared.bound,
         compaction: prepared.compaction,
         spent,
         continuations,
+        resend,
       },
     },
     [made.effect],
@@ -622,7 +654,7 @@ function endReply(
     part.ending,
     "A failed reply has an ending: the log's check refuses one without.",
   );
-  const refusal = { reason: ENDINGS[ending], facts };
+  const refusal = { reason: endingWords(ending, part.text), facts };
   return go(
     chat,
     next,
@@ -712,6 +744,7 @@ function replyCompleted(
     compaction: writing.compaction,
     postedAt: chat.now,
     elapsedMillis,
+    thinking: completion.thinking,
   };
   const { text } = completion;
   const log = chat.log;
@@ -723,6 +756,7 @@ function replyCompleted(
     maxTokens,
     bound: writing.bound,
     model: completion.model,
+    reasoningTokens: completion.reasoningTokens ?? "unreported",
   };
   if (completion.stopped === null)
     return endReply(chat, log, ended(base, text, null), facts);
@@ -744,7 +778,11 @@ function replyCompleted(
     .join("");
   const joined = prefix + text;
   const kept = joined.slice(prefix.length, cleanBreak(joined, prefix.length));
-  if (kept === "") return endReply(chat, log, ended(base, "", "length"), facts);
+  if (kept === "")
+    return (
+      (writing.resend ? resend(chat) : null) ??
+      endReply(chat, log, ended(base, "", "length"), facts)
+    );
   return beginContinue(
     chat,
     {
@@ -755,6 +793,54 @@ function replyCompleted(
     },
     false,
   );
+}
+
+// Sends the log's last message again for its reply's first attempt, which
+// wrote nothing by the cut line, its room spent reasoning: once the log
+// before it is compacted, whether that is due or not. Nothing of the
+// attempt is kept, its tokens not counted toward the reply's. Null when
+// there's nothing to compact, or compacting it leaves the reply no more
+// room.
+function resend(chat: Chat): Outcome | null {
+  const message = chat.log.at(-1);
+  invariant(
+    message?.kind === "user",
+    "A reply's first attempt answers the message the log ends on.",
+  );
+  const base = chat.log.length - 1;
+  const incoming = incomingOf(message);
+  const plan = compactionPlan(chat.log.slice(0, base), chat.model, {
+    kind: "resend",
+    message,
+    incoming,
+  });
+  if (plan === null || plan.blocked !== null) return null;
+  const made = compaction(chat, plan, base);
+  return go(
+    made.chat,
+    chat.log,
+    {
+      kind: "making-room",
+      message,
+      base,
+      passes: [],
+      retry: "resend",
+      incoming,
+      compaction: made.compacting,
+    },
+    [made.effect],
+  );
+}
+
+// The tokens a completion wrote as text: those it reported, less those it
+// spent reasoning when it reported them, or null.
+function textTokensOf(completion: Completion): number | null {
+  const { completionTokens } = completion.usage;
+  const { reasoningTokens } = completion;
+  if (completionTokens === null) return null;
+  return reasoningTokens === null || reasoningTokens > completionTokens
+    ? completionTokens
+    : completionTokens - reasoningTokens;
 }
 
 // Why a summary can't be used, with what it was written as, or null.
@@ -795,8 +881,9 @@ const roomView = (chat: Chat, phase: MakingRoom): Log => [
 
 // A compaction that failed. A new message is not sent, but given back, and
 // the passes made for it are kept; a retried one keeps its place, its
-// failed reply replaced by this failure, or, when it had a reply, the log as
-// it was. A reply cut at the cut line ends where it was cut.
+// failed reply (or the attempt it is sent again for) replaced by this
+// failure, or, when it had a reply, the log as it was. A reply cut at the
+// cut line ends where it was cut.
 function compactionFailed(
   chat: Chat,
   phase: CompactionPhase,
@@ -805,18 +892,18 @@ function compactionFailed(
 ): Outcome {
   const failure: Phase = { kind: "compaction-failed", fault, blocked };
   if (phase.kind === "making-room") {
-    if (!phase.retry)
+    if (phase.retry === null)
       return go(chat, [...chat.log, ...phase.passes], failure, [
         { kind: "return", message: phase.message },
       ]);
-    if (settledPhase(chat.log).kind !== "failed")
+    if (phase.retry === "asked" && settledPhase(chat.log).kind !== "failed")
       return go(chat, chat.log, failure, []);
     return go(
       chat,
       [
         ...roomView(chat, phase),
         phase.message,
-        failedPart(chat, null, "", "not-compacted", null),
+        failedPart(chat, null, "", null, "not-compacted", null),
       ],
       { kind: "failed", fault },
       [],
@@ -843,7 +930,13 @@ function makeRoom(chat: Chat, phase: MakingRoom): Outcome {
     incoming: phase.incoming,
   } as const;
   if (!compactionDue(view, chat.model, occasion))
-    return startReply(chat, [...view, phase.message], 0, 0);
+    return startReply(
+      chat,
+      [...view, phase.message],
+      0,
+      0,
+      phase.retry !== "resend",
+    );
   const plan =
     phase.passes.at(-1)?.pass === "final"
       ? null
@@ -889,7 +982,7 @@ function summaryCompleted(
     kind: "compaction",
     summary: {
       text: completion.text.trim(),
-      tokens: completion.usage.completionTokens ?? plan.maxTokens,
+      tokens: textTokensOf(completion) ?? plan.maxTokens,
       model: completion.model,
     },
     kept: plan.kept,
@@ -908,6 +1001,7 @@ function summaryCompleted(
       [...chat.log, ...(cut.part !== null ? [cut.part] : []), ...passes],
       cut.spent,
       cut.continuations,
+      false,
     );
   }
   // A compaction runs its passes to the final one.
@@ -943,9 +1037,10 @@ function cancel(chat: Chat, id: number): { chat: Chat; effects: Effect[] } {
   return { chat, effects: [{ kind: "abort", id }] };
 }
 
-// Stops what runs. A reply ends with what it wrote; a compaction stops
-// without an entry, a new message's passes so far kept and the message
-// given back, a retried message's dropped with the log left as it was.
+// Stops what runs. A reply ends with what it wrote, one whose message waits
+// to be sent again with nothing; a compaction stops without an entry, a new
+// message's passes so far kept and the message given back, a retried
+// message's dropped with the log left as it was.
 function stop(chat: Chat, elapsedMillis: number | null): Outcome {
   const { phase } = chat;
   if (phase.kind === "writing") {
@@ -961,6 +1056,7 @@ function stop(chat: Chat, elapsedMillis: number | null): Outcome {
         compaction: reply.compaction,
         postedAt: chat.now,
         elapsedMillis,
+        thinking: reply.thinking,
       },
       reply.text,
       "stopped",
@@ -972,6 +1068,20 @@ function stop(chat: Chat, elapsedMillis: number | null): Outcome {
     });
     return { ...outcome, effects: [...cancelled.effects, ...outcome.effects] };
   }
+  if (phase.kind === "making-room" && phase.retry === "resend") {
+    const cancelled = cancel(chat, phase.compaction.request);
+    const outcome = endReply(
+      cancelled.chat,
+      chat.log,
+      failedPart(chat, elapsedMillis, "", null, "stopped", null),
+      {
+        stoppedBy: "person",
+        elapsedMillis: elapsedMillis ?? "unmeasured",
+        while: "compacting to send the message again",
+      },
+    );
+    return { ...outcome, effects: [...cancelled.effects, ...outcome.effects] };
+  }
   if (
     phase.kind !== "making-room" &&
     phase.kind !== "compacting" &&
@@ -981,7 +1091,7 @@ function stop(chat: Chat, elapsedMillis: number | null): Outcome {
   const cancelled = cancel(chat, phase.compaction.request);
   let log: Log = chat.log;
   const returned: Effect[] = [];
-  if (phase.kind === "making-room" && !phase.retry) {
+  if (phase.kind === "making-room" && phase.retry === null) {
     log = [...chat.log, ...phase.passes];
     returned.push({ kind: "return", message: phase.message });
   }
@@ -991,20 +1101,9 @@ function stop(chat: Chat, elapsedMillis: number | null): Outcome {
   return { ...outcome, effects: [...cancelled.effects, ...outcome.effects] };
 }
 
-// Sends `message` after the log's first `base` entries: checked on the
-// request it makes before anything is written, then sent, after a
-// compaction when it needs room.
-function admit(
-  chat: Chat,
-  base: number,
-  message: UserEntry,
-  retry: boolean,
-): Outcome {
-  const facts = chat.model;
-  const budget = budgetOf(facts);
-  const small = contextRefusal(facts);
-  if (small !== null) return refuse(chat, small.reason);
-  const incoming = messageEstimate({
+// The tokens `message` is estimated to take.
+const incomingOf = (message: UserEntry) =>
+  messageEstimate({
     text: message.text,
     photos: message.photos,
     ...(message.audio !== null
@@ -1018,6 +1117,21 @@ function admit(
         }
       : {}),
   });
+
+// Sends `message` after the log's first `base` entries: checked on the
+// request it makes before anything is written, then sent, after a
+// compaction when it needs room. `retry` is null for a new message.
+function admit(
+  chat: Chat,
+  base: number,
+  message: UserEntry,
+  retry: "asked" | null,
+): Outcome {
+  const facts = chat.model;
+  const budget = budgetOf(facts);
+  const small = contextRefusal(facts);
+  if (small !== null) return refuse(chat, small.reason);
+  const incoming = incomingOf(message);
   if (incoming > budget.message)
     return refuse(
       chat,
@@ -1030,7 +1144,7 @@ function admit(
   if (!compactionDue(log, facts, occasion)) {
     const prepared = prepareReply([...log, message], facts, 0);
     if ("issue" in prepared) return refuse(chat, prepared.issue.reason);
-    return startReply(chat, [...log, message], 0, 0);
+    return startReply(chat, [...log, message], 0, 0, true);
   }
   const plan = compactionPlan(log, facts, occasion);
   if (plan === null) return refuse(chat, NO_ROOM);
@@ -1071,14 +1185,14 @@ function retry(chat: Chat): Outcome {
   if (continuation !== null) {
     const prepared = prepareReply(continuation, chat.model, 0);
     if ("issue" in prepared) return refuse(chat, prepared.issue.reason);
-    return startReply(chat, continuation, 0, 0);
+    return startReply(chat, continuation, 0, 0, false);
   }
   const user = log.findLastIndex((entry) => entry.kind === "user");
   const message = present(
     log.findLast((entry) => entry.kind === "user"),
     "A chat takes a retry only with a reply to retry, and a reply answers a message.",
   );
-  return admit(chat, user, message, true);
+  return admit(chat, user, message, "asked");
 }
 
 // The compaction the chat would make if asked now.
@@ -1139,7 +1253,7 @@ function command(chat: Chat, event: Command): Outcome {
           photos: event.photos,
           postedAt: chat.now,
         },
-        false,
+        null,
       );
     }
     case "send-recording":
@@ -1153,7 +1267,7 @@ function command(chat: Chat, event: Command): Outcome {
           photos: [],
           postedAt: chat.now,
         },
-        false,
+        null,
       );
     case "retry":
       return retry(chat);
@@ -1248,6 +1362,7 @@ function stepAt(chat: Chat, event: Event): Outcome {
     event.kind !== "saved" &&
     event.kind !== "save-failed" &&
     (event.kind === "chunk" ||
+      event.kind === "thinking" ||
       event.kind === "completed" ||
       event.kind === "request-failed" ||
       event.kind === "capabilities" ||
@@ -1261,6 +1376,16 @@ function stepAt(chat: Chat, event: Event): Outcome {
       return unchanged({
         ...chat,
         phase: { ...phase, reply: { ...phase.reply, text: event.text } },
+      });
+    case "thinking":
+      if (phase.kind !== "writing" || phase.reply.request !== event.request)
+        return unchanged(chat);
+      return unchanged({
+        ...chat,
+        phase: {
+          ...phase,
+          reply: { ...phase.reply, thinking: event.thinking },
+        },
       });
     case "completed":
       if (phase.kind === "writing" && phase.reply.request === event.request)
@@ -1283,6 +1408,7 @@ function stepAt(chat: Chat, event: Event): Outcome {
               chat,
               event.elapsedMillis,
               phase.reply.text,
+              phase.reply.thinking,
               event.providerError !== null
                 ? "provider-error"
                 : "request-failed",

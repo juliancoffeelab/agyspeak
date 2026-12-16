@@ -152,8 +152,15 @@ export async function openResources(
     const controller = new ChatWorkspace({
       store,
       newChat: await store.readNewChat(),
-      reply: (messages, request, signal, onText) =>
-        completeReply(messages, request, signal, onText, streamingFetch),
+      reply: (messages, request, signal, onText, onThinking) =>
+        completeReply(
+          messages,
+          request,
+          signal,
+          onText,
+          onThinking,
+          streamingFetch,
+        ),
       apiKey: () => connection.capture()?.apiKey ?? null,
       defaultModel: () => preferences.state.getState().defaultModel,
       models: {

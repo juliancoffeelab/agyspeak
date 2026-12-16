@@ -23,6 +23,16 @@ const tiny = fc.record({
   height: fc.integer({ min: 1, max: 20 }),
   encodedLength: fc.integer({ min: 5_000_000, max: 7_000_000 }),
 });
+// On the smallest window, a reply's first attempt spending its room
+// reasoning, after `exchanges`, and `then` what follows (see `World.act`).
+const reasoned = fc.record({
+  t: fc.constant("reasoned"),
+  exchanges: fc.integer({ min: 0, max: 2 }),
+  tokens: fc.integer({ min: 5, max: 900 }),
+  reported: fc.boolean(),
+  then: fc.constantFrom("again", "answer", "stop", "close"),
+  seed: fc.nat(),
+});
 const action = fc.oneof(
   {
     weight: 6,
@@ -87,6 +97,18 @@ const action = fc.oneof(
       stopped: fc.constant("length"),
       reported: fc.boolean(),
       other: fc.constant(false),
+      seed: fc.nat(),
+    }),
+  },
+  // A reply's attempt that spends its room reasoning.
+  {
+    weight: 2,
+    arbitrary: fc.record({
+      t: fc.constant("reason"),
+      fill: fc.constant(1),
+      stopped: fc.constant("length"),
+      reported: fc.boolean(),
+      other: fc.boolean(),
       seed: fc.nat(),
     }),
   },
@@ -162,6 +184,10 @@ const action = fc.oneof(
     }),
   },
   {
+    weight: 1,
+    arbitrary: reasoned,
+  },
+  {
     weight: 2,
     arbitrary: fc.record({
       t: fc.constant("model"),
@@ -218,8 +244,9 @@ const crowd = fc
     ...answered(0.5),
   ]);
 // From a settled chat (see `settle`), a reply cut and the app closed twice
-// while it goes on; or a photo answered, its compaction failed and the model
-// then refusing photos.
+// while it goes on; a reply's first attempt spent reasoning on the smallest
+// window; or a photo answered, its compaction failed and the model then
+// refusing photos.
 const closeTwice = fc.record({
   t: fc.constant("close-twice"),
   tokens: fc.integer({ min: 5, max: 1_000 }),
@@ -236,6 +263,7 @@ const start = fc.oneof(
   { weight: 4, arbitrary: fc.constant([]) },
   { weight: 3, arbitrary: crowd },
   { weight: 1, arbitrary: closeTwice.map((next) => [next]) },
+  { weight: 2, arbitrary: reasoned.map((next) => [next]) },
   { weight: 1, arbitrary: photoBlocks.map((next) => [next]) },
 );
 

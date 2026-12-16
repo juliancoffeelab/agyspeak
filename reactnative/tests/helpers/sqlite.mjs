@@ -137,6 +137,7 @@ export async function appendTurn(store, id, text, reply, now) {
         compaction: null,
         postedAt: now,
         elapsedMillis: null,
+        thinking: null,
       },
     ],
     null,
@@ -243,7 +244,14 @@ export function replies() {
         signal,
         onText,
         answer: (text, model = settings.model, stopped = null) =>
-          resolve({ text, model, usage: MOCK_NO_USAGE, stopped }),
+          resolve({
+            text,
+            model,
+            usage: MOCK_NO_USAGE,
+            reasoningTokens: null,
+            thinking: null,
+            stopped,
+          }),
         fail: reject,
       });
     });

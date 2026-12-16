@@ -21,6 +21,7 @@ const wrote = (text, model) => ({
   compaction: null,
   postedAt: 1,
   elapsedMillis: null,
+  thinking: null,
 });
 
 test("each chat keeps its own model; a new chat starts without one and keeps its choice across restarts", async () => {

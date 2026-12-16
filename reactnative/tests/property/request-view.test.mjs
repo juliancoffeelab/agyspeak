@@ -195,13 +195,15 @@ async function harness(store, summary) {
     store,
     openAt: null,
     tell: (shown) => told.push(shown),
-    reply: async (messages, request, signal, onText) => {
+    reply: async (messages, request, signal, onText, onThinking) => {
       const last = messages.at(-1);
       if (last.role === "user" && last.text.includes(SUMMARY_ASKED))
         return {
           text: summary,
           model: request.model,
           usage: MOCK_NO_USAGE,
+          reasoningTokens: null,
+          thinking: null,
           stopped: null,
         };
       const next = script.shift();
@@ -211,10 +213,19 @@ async function harness(store, summary) {
           text: next.text,
           model: request.model,
           usage: MOCK_NO_USAGE,
+          reasoningTokens: null,
+          thinking: null,
           stopped: next.stopped,
         };
       sent.push(messages);
-      return completeReply(messages, request, signal, onText, fetcher);
+      return completeReply(
+        messages,
+        request,
+        signal,
+        onText,
+        onThinking,
+        fetcher,
+      );
     },
   });
   return { controller, told, script, sent, bodies };

@@ -143,8 +143,10 @@ export class ChatRuntime {
         : input;
     const outcome = step(this.chat, event, this.ports.now());
     if (outcome.refused !== null) return outcome.refused;
-    // A chunk changes only the text being written, which its stream shows.
-    if (event.kind === "chunk") this.view.getState().chat = outcome.chat;
+    // A chunk or thinking changes only the reply being written, which its
+    // stream shows.
+    if (event.kind === "chunk" || event.kind === "thinking")
+      this.view.getState().chat = outcome.chat;
     else this.view.setState({ chat: outcome.chat });
     for (const effect of outcome.effects) this.carryOut(effect);
     return null;
@@ -229,6 +231,10 @@ export class ChatRuntime {
           (text) => {
             stream?.update(text);
             this.dispatch({ kind: "chunk", request: effect.id, text });
+          },
+          (thinking) => {
+            stream?.updateThinking(thinking);
+            this.dispatch({ kind: "thinking", request: effect.id, thinking });
           },
         );
         console.info(

@@ -1,3 +1,5 @@
+import type { Thinking } from "../../../providers/openrouter/transport.ts";
+
 // A reply's temporary text is a separate external store: token arrivals update
 // only its own views. SQLite and the controller snapshot change when the turn
 // ends.
@@ -5,7 +7,8 @@
 // Arriving text is shown a word at a time, at most once per frame: a word
 // still being written is held back until it is whole. So is a line that only
 // means something whole (see `heldLine`). The end of the reply shows the
-// rest.
+// rest. What the reply's reasoning shows is shown with it, as it is at that
+// frame.
 
 // Text may be cut after whitespace, and after a character of a script that
 // is written without spaces between words: Thai, Lao, Myanmar, Khmer,
@@ -30,11 +33,15 @@ export class StreamingText {
   private text = "";
   // How much of the text is shown.
   private shown = 0;
+  private thinking: Thinking | null = null;
+  private shownThinking: Thinking | null = null;
   private waiting = false;
   private closed = false;
   private readonly listeners = new Set<() => void>();
   // The text shown so far.
   getSnapshot = () => this.text.slice(0, this.shown);
+  // The thinking shown so far, null while none has come.
+  getThinking = () => this.shownThinking;
   get latest() {
     return this.text;
   }
@@ -52,6 +59,12 @@ export class StreamingText {
     if (this.shown > text.length) this.reveal(this.cut());
     this.schedule();
   }
+  // `thinking` is all the reply's reasoning has shown so far.
+  updateThinking(thinking: Thinking) {
+    if (this.closed) return;
+    this.thinking = thinking;
+    this.schedule();
+  }
   private schedule() {
     if (this.waiting) return;
     this.waiting = true;
@@ -61,7 +74,8 @@ export class StreamingText {
     this.waiting = false;
     if (this.closed) return;
     const end = this.cut();
-    if (end > this.shown) this.reveal(end);
+    if (end > this.shown || this.thinking !== this.shownThinking)
+      this.reveal(Math.max(end, this.shown));
   };
   // How much of the text can be shown now.
   private cut() {
@@ -78,11 +92,13 @@ export class StreamingText {
   }
   private reveal(end: number) {
     this.shown = end;
+    this.shownThinking = this.thinking;
     this.listeners.forEach((listener) => listener());
   }
   close() {
     this.closed = true;
-    if (this.shown < this.text.length) this.reveal(this.text.length);
+    if (this.shown < this.text.length || this.thinking !== this.shownThinking)
+      this.reveal(this.text.length);
     this.listeners.clear();
   }
 }

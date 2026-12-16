@@ -28,7 +28,7 @@ import {
   type UserEntry,
 } from "./runtime/log";
 import {
-  ENDINGS,
+  endingWords,
   faultReason,
   NOT_CUT_OFF,
   refusal,
@@ -82,6 +82,7 @@ const WRITING_PART: ReplyEntry = {
   compaction: null,
   postedAt: null,
   elapsedMillis: null,
+  thinking: null,
 };
 
 // A reply's total over its parts: unknown when any part's is, or there are
@@ -154,8 +155,8 @@ function conversationRows(
         entry.ending === null || (entry.status === "failed" && told)
           ? null
           : entry.providerMessage === null
-            ? ENDINGS[entry.ending]
-            : `${ENDINGS[entry.ending]}\n${entry.providerMessage}`,
+            ? endingWords(entry.ending, entry.text)
+            : `${endingWords(entry.ending, entry.text)}\n${entry.providerMessage}`,
       whole: null,
     };
     group.push(row);
@@ -180,7 +181,7 @@ function conversationRows(
     mark: { status: "running" },
   };
   if (phase.kind === "making-room") {
-    if (!phase.retry) {
+    if (phase.retry === null) {
       close(false);
       rows.push(running, {
         kind: "user",

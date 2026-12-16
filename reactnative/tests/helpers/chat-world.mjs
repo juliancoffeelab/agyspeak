@@ -30,6 +30,7 @@ import {
 } from "../../src/features/chat/runtime/log.ts";
 import {
   draftHeld,
+  endingWords,
   ENDINGS,
   openChat,
   refusal,
@@ -355,9 +356,17 @@ const rangesOf = (log, { source }) =>
 function expectedEntry({ effect, model, log, occasion, covered }, completion) {
   const budget = chatBudget(model.contextLength);
   const { at, items, messages } = expand(log);
+  // What it wrote as text, its reasoning left out when that's reported.
+  const { completionTokens } = completion.usage;
+  const { reasoningTokens } = completion;
   const summary = {
     text: completion.text.trim(),
-    tokens: completion.usage.completionTokens ?? effect.maxTokens,
+    tokens:
+      completionTokens === null
+        ? effect.maxTokens
+        : reasoningTokens === null || reasoningTokens > completionTokens
+          ? completionTokens
+          : completionTokens - reasoningTokens,
     model: completion.model,
   };
   // A partial pass keeps what the next pass still has to summarise.
@@ -380,7 +389,7 @@ function expectedEntry({ effect, model, log, occasion, covered }, completion) {
   if (user !== -1) {
     const exchange = items.slice(user);
     const within =
-      occasion.kind === "send"
+      occasion.kind === "send" || occasion.kind === "resend"
         ? Math.min(budget.target, budget.cut - budget.room - occasion.incoming)
         : budget.target;
     const media = sum(
@@ -504,6 +513,7 @@ const SENTENCES = [
     ),
   ),
   ...Object.values(ENDINGS),
+  endingWords("length", ""),
   "Provider down.",
 ];
 // A reply entry's saved strings, but for what the model wrote and is.
@@ -546,6 +556,7 @@ export const MOCK_OVERSIZED = [
     compaction: null,
     postedAt: 0,
     elapsedMillis: null,
+    thinking: null,
   },
 ];
 
@@ -579,6 +590,14 @@ export let reached = {
   "model changed while sending": 0,
   unsent: 0,
   "closed while sending": 0,
+  // A reply's first attempt that wrote nothing by the cut line: sent again
+  // after a compaction, failed again, failed with nothing to compact, or
+  // stopped or closed on while it waits to be sent again.
+  "sent again after reasoning": 0,
+  "failed after reasoning twice": 0,
+  "nothing to compact after reasoning": 0,
+  "stopped while sent again": 0,
+  "closed while sent again": 0,
 };
 
 // Runs effects and answers them, checking the machine after every step.
@@ -598,6 +617,9 @@ export class World {
     this.answered = new Map();
     // Whether the message being answered was retried rather than sent.
     this.retried = false;
+    // The message sent again since it was last sent or retried, as its
+    // reply's first attempt wrote nothing.
+    this.resent = null;
   }
 
   apply(event) {
@@ -608,6 +630,7 @@ export class World {
     this.chat = chat;
     if (refused === null && event.kind === "retry") this.retried = true;
     if (refused === null && event.kind.startsWith("send")) this.retried = false;
+    if (refused === null && event.kind === "retry") this.resent = null;
     // c. A refusal changes nothing; an allowed command is never refused
     // for the phase.
     if (refused !== null) {
@@ -790,6 +813,74 @@ export class World {
             `saved: ${value}`,
           );
       }
+    // j. A reply's first attempt that writes nothing by the cut line is sent
+    // again once, the log as it was, after a compaction made before it;
+    // with nothing to compact, or sent again already, the reply fails,
+    // worded so. Only a first attempt not yet sent again would be.
+    if (now.kind === "writing")
+      assert.equal(
+        now.reply.resend,
+        last?.kind === "user" && last !== this.resent,
+      );
+    if (
+      event.kind === "completed" &&
+      was.kind === "writing" &&
+      event.request === was.reply.request &&
+      was.reply.bound === "cut" &&
+      event.completion.stopped === "length" &&
+      event.completion.text === ""
+    ) {
+      const message = before.log.at(-1);
+      const plan =
+        was.reply.resend &&
+        compactionPlan(before.log.slice(0, -1), before.model, {
+          kind: "resend",
+          message,
+          incoming: estimateOf(message),
+        });
+      if (plan && plan.blocked === null) {
+        reached["sent again after reasoning"]++;
+        assert.equal(now.kind, "making-room");
+        assert.equal(now.retry, "resend");
+        assert.equal(now.message, message);
+        assert.deepEqual(now.passes, []);
+        assert.equal(chat.log, before.log);
+        this.resent = message;
+      } else {
+        if (was.reply.resend) reached["nothing to compact after reasoning"]++;
+        else if (message === this.resent)
+          reached["failed after reasoning twice"]++;
+        assert.equal(shown.kind, "failed");
+        assert.equal(last.status, "failed");
+        assert.equal(last.ending, "length");
+        assert.equal(shown.fault.refusal.reason, endingWords("length", ""));
+      }
+    }
+    // A failed part that reached the length limit is worded by what it
+    // wrote.
+    if (
+      last?.kind === "reply" &&
+      last.status === "failed" &&
+      last.ending === "length" &&
+      !before.log.includes(last)
+    )
+      assert.equal(
+        shown.fault.refusal.reason,
+        endingWords("length", last.text),
+      );
+    // Stopped as it waits to be sent again, the reply fails with nothing.
+    if (
+      was.kind === "making-room" &&
+      was.retry === "resend" &&
+      event.kind === "stop" &&
+      refused === null
+    ) {
+      reached["stopped while sent again"]++;
+      assert.deepEqual(chat.log.slice(0, -1), before.log);
+      assert.equal(last.status, "failed");
+      assert.equal(last.ending, "stopped");
+      assert.equal(last.text, "");
+    }
     for (const effect of effects) this.run(effect);
     const phase = running(chat.phase);
     if (compacts(phase))
@@ -931,7 +1022,9 @@ export class World {
     return ids.length ? Math.max(...ids) : null;
   }
 
-  completion(request, { fill, stopped, reported, other, seed }) {
+  // A reply `reasoned` spends its room reasoning, writing nothing; a
+  // summary reasons some, and other replies none.
+  completion(request, { fill, stopped, reported, other, seed }, reasoned) {
     const { effect, tokens, model } = request;
     // A summary mostly arrives whole; a reply ends any way.
     const summary = effect.purpose === "summary";
@@ -946,7 +1039,23 @@ export class World {
         : Math.floor((summary ? 0.2 + fill * 0.8 : fill) * effect.maxTokens),
       0,
     );
+    if (reasoned && !summary)
+      return {
+        text: "",
+        model: other ? "z" : model.answering,
+        stopped: "length",
+        usage: {
+          costUSD: null,
+          promptTokens: reported ? tokens : null,
+          completionTokens: reported ? effect.maxTokens : null,
+          cachedPromptTokens: null,
+          cacheWritePromptTokens: null,
+        },
+        reasoningTokens: reported ? effect.maxTokens : null,
+        thinking: null,
+      };
     const shown = text(Math.floor(written / this.scale), seed);
+    const reasoning = summary ? seed % 40 : 0;
     return {
       text: shown,
       model: other ? "z" : model.answering,
@@ -955,11 +1064,13 @@ export class World {
         costUSD: null,
         promptTokens: reported ? tokens : null,
         completionTokens: reported
-          ? Math.floor(this.scale * textTokens(shown))
+          ? Math.floor(this.scale * textTokens(shown)) + reasoning
           : null,
         cachedPromptTokens: null,
         cacheWritePromptTokens: null,
       },
+      reasoningTokens: reported ? reasoning : null,
+      thinking: null,
     };
   }
 
@@ -1001,11 +1112,18 @@ export class World {
       // Send pressed, the message still being made ready.
       case "press":
         return this.apply({ kind: "begin-send", message: action.message });
-      case "answer": {
+      // The latest request answered, a reply's by reasoning alone when
+      // `reason`.
+      case "answer":
+      case "reason": {
         if (id === null) return;
         const request = this.pending.get(id);
         this.pending.delete(id);
-        const completion = this.completion(request, action);
+        const completion = this.completion(
+          request,
+          action,
+          action.t === "reason",
+        );
         this.answered.set(id, { request, completion });
         return this.apply({
           kind: "completed",
@@ -1055,6 +1173,8 @@ export class World {
               cachedPromptTokens: null,
               cacheWritePromptTokens: null,
             },
+            reasoningTokens: null,
+            thinking: null,
           },
           elapsedMillis: 900,
         });
@@ -1194,6 +1314,61 @@ export class World {
       // A reply cut on the smallest window and the app closed before any
       // pass: it opens and goes on by hand, and the app closes again while
       // that makes room.
+      // On the smallest window, `exchanges` answered, then a message whose
+      // reply's first attempt spends its room reasoning; then what it is
+      // sent again for is answered and the reply `then` reasons again or is
+      // answered, or the reply is stopped or the app closed on it.
+      case "reasoned": {
+        const saveAll = () => {
+          while (this.write !== null) this.act({ t: "save", ok: true });
+        };
+        const answer = (t) =>
+          this.act({
+            t,
+            fill: 0.3,
+            stopped: null,
+            reported: action.reported,
+            other: false,
+            seed: action.seed,
+          });
+        // Answers what runs until a reply is written, or nothing runs.
+        const settled = () => {
+          saveAll();
+          while (
+            this.latest() !== null &&
+            running(this.chat.phase).kind !== "writing"
+          ) {
+            answer("answer");
+            saveAll();
+          }
+        };
+        this.settle();
+        this.apply({ kind: "change-model", model: MOCK_SMALL_WINDOW });
+        for (let turn = 0; turn <= action.exchanges; turn++) {
+          if (this.chat.phase.kind !== "ready") return;
+          const sent = this.act({
+            t: "send",
+            tokens: action.tokens,
+            seed: action.seed + turn,
+            photos: [],
+          });
+          if (sent.refused !== null) return;
+          settled();
+          if (running(this.chat.phase).kind !== "writing") return;
+          if (turn < action.exchanges) {
+            answer("answer");
+            settled();
+            this.drain();
+          }
+        }
+        answer("reason");
+        saveAll();
+        if (action.then === "stop") return this.act({ t: "stop" });
+        if (action.then === "close") return this.close(true);
+        settled();
+        if (running(this.chat.phase).kind !== "writing") return;
+        return answer(action.then === "again" ? "reason" : "answer");
+      }
       case "close-twice":
         this.settle();
         this.act({
@@ -1264,8 +1439,13 @@ export class World {
       ];
     const { phase } = chat;
     if (running(phase).kind === "sending") reached["closed while sending"]++;
+    const sentAgain =
+      phase.kind === "making-room" &&
+      phase.retry === "resend" &&
+      this.pending.has(phase.compaction.request);
     const interrupted =
-      phase.kind === "writing" && this.pending.has(phase.reply.request);
+      (phase.kind === "writing" && this.pending.has(phase.reply.request)) ||
+      sentAgain;
     const makingRoom = phase.kind === "continuing" && chat.saving === null;
     const reopened = openChat(
       this.stored,
@@ -1291,11 +1471,13 @@ export class World {
     if (interrupted) {
       const asked = chat.log.at(-1);
       reached[
-        asked.kind === "compaction"
-          ? "closed on a continuation"
-          : this.retried
-            ? "closed on a retried reply"
-            : "closed on a first reply"
+        sentAgain
+          ? "closed while sent again"
+          : asked.kind === "compaction"
+            ? "closed on a continuation"
+            : this.retried
+              ? "closed on a retried reply"
+              : "closed on a first reply"
       ]++;
       assert.equal(reopened.phase.kind, "failed");
       const last = reopened.log.at(-1);
@@ -1318,6 +1500,7 @@ export class World {
     this.at = new Map();
     this.answered = new Map();
     this.retried = false;
+    this.resent = null;
     // The reply goes on from what was saved; `drain` sees it through.
     if (makingRoom)
       assert.equal(this.apply({ kind: "continue" }).refused, null);

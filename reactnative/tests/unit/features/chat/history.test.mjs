@@ -27,6 +27,7 @@ const reply = (text) => ({
   compaction: null,
   postedAt: 2,
   elapsedMillis: null,
+  thinking: null,
 });
 const voice = (key, audio) => ({
   kind: "user",

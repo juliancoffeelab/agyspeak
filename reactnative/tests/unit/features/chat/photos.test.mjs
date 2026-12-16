@@ -181,6 +181,7 @@ test("image-only messages are sent and photos share the bounded media budget", a
     compaction: null,
     postedAt: null,
     elapsedMillis: null,
+    thinking: null,
   };
   const needsImages = (log) =>
     requestIssue(replyRequest(log), { audio: null, image: "no images" })
@@ -195,6 +196,15 @@ test("image-only messages are sent and photos share the bounded media budget", a
     );
   const sent = await send([image]);
   assert.equal(sent[0].content.length, 1);
+  // A reply's thinking is never sent.
+  const thought = {
+    ...reply,
+    thinking: { kind: "text", text: "Hm", durationMillis: 900 },
+  };
+  assert.deepEqual(
+    await send([image, thought, image]),
+    await send([image, reply, image]),
+  );
   const bigAudio = said("", {
     audio: {
       key: "2",

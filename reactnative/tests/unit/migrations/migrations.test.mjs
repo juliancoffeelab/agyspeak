@@ -91,9 +91,11 @@ function assertRowTypes(sqlite) {
 // reply with a message after it is dropped; the reply the app closed before
 // finishing ends its chat, and is kept as failed. Version 17 moves the
 // draft's photo into `media`; version 18 gives every chat no reasoning
-// level.
+// level, and every reply no thinking.
 const unchosen = (chats) =>
   chats.map((chat) => ({ ...chat, reasoning_level: null }));
+const unthought = (entry) =>
+  entry.kind === "reply" ? { ...entry, thinking: null } : entry;
 function upgradedCells(before) {
   const kept = { ...before };
   delete kept.messages;
@@ -106,6 +108,7 @@ function upgradedCells(before) {
     maxTokens: null,
     compaction: null,
     postedAt: null,
+    thinking: null,
   };
   const entries = [
     [
@@ -352,8 +355,8 @@ const reply = (status, text, ending) => ({
   postedAt: 2,
   elapsedMillis: 1000,
 });
-// The reply the app saves while one is written, and version 17 gives a
-// chat ending on a message.
+// The reply version 17 gives a chat ending on a message, as the app saved
+// one while a reply was written.
 const INTERRUPTED = {
   kind: "reply",
   status: "failed",
@@ -387,7 +390,7 @@ const V16_LOGS = {
   empty: [],
 };
 
-test("version 16's chats ending on a message upgrade with their reply failed as the app closed on it", async () => {
+test("version 16's chats ending on a message upgrade with their reply failed as the app closed on it, and their replies with no thinking", async () => {
   const { store, sqlite } = atVersion16();
   writeLogs(sqlite, V16_LOGS);
   const before = cells(sqlite);
@@ -396,14 +399,17 @@ test("version 16's chats ending on a message upgrade with their reply failed as 
   const expected = Object.fromEntries(
     Object.entries(V16_LOGS).map(([chat, log]) => [
       chat,
-      log.at(-1)?.kind === "user" ? [...log, INTERRUPTED] : log,
+      (log.at(-1)?.kind === "user" ? [...log, INTERRUPTED] : log).map(
+        unthought,
+      ),
     ]),
   );
   for (const [chat, log] of Object.entries(expected)) {
     assert.deepEqual(logOf(sqlite, chat), log, chat);
     assert.equal(logIssue(log), null, chat);
   }
-  // Nothing else changes: the baseline's chats, and every other table.
+  // Nothing else changes: the baseline's chats, every other table, and
+  // every entry but a reply's thinking.
   const after = cells(sqlite);
   const added = after.entries.filter(
     (row) =>
@@ -419,10 +425,19 @@ test("version 16's chats ending on a message upgrade with their reply failed as 
       ["answered, then asked", 3],
     ],
   );
+  const bodies = (rows, change) =>
+    rows.map((row) => ({ ...row, body: change(JSON.parse(row.body)) }));
   assert.deepEqual(
-    { ...after, entries: after.entries.filter((row) => !added.includes(row)) },
+    {
+      ...after,
+      entries: bodies(
+        after.entries.filter((row) => !added.includes(row)),
+        (body) => body,
+      ),
+    },
     {
       ...before,
+      entries: bodies(before.entries, unthought),
       chats: unchosen(before.chats),
       ...draftPhotosMoved(before.draft_photos, before.media),
       draft_recordings: [],
@@ -447,22 +462,32 @@ const undo = readFileSync(
   "utf8",
 );
 
-test("the undo takes the upgraded baseline back to version 17, losing only the chats' reasoning levels", async () => {
+test("the undo takes the upgraded baseline back to version 17, losing only the chats' reasoning levels and the replies' thinking", async () => {
   const fixture = atVersion17();
   const { store, sqlite } = seeded(baseline);
   await store.initialize();
   await store.setReasoningLevel("chat-a", "high");
-  assert.equal((await store.activate("chat-a")).chat.reasoningLevel, "high");
+  const thinking = { kind: "summary", text: "Greeting", durationMillis: 1500 };
+  sqlite
+    .prepare(
+      "UPDATE entries SET body = json_set(body, '$.thinking', json(?)) WHERE chat_id = 'chat-a' AND position = 1",
+    )
+    .run(JSON.stringify(thinking));
+  const opened = await store.activate("chat-a");
+  assert.equal(opened.chat.reasoningLevel, "high");
+  assert.deepEqual(opened.chat.log[1].thinking, thinking);
   assertRowTypes(sqlite);
   sqlite.exec(undo);
   assert.equal(version(sqlite), 17);
   assert.equal(schema(sqlite), schema(fixture.sqlite));
   assert.deepEqual(sqlite.prepare("PRAGMA foreign_key_check").all(), []);
   assert.deepEqual(cells(sqlite), cells(fixture.sqlite));
-  // It upgrades again, the level lost.
+  // It upgrades again, the level and the thinking lost.
   await store.initialize();
   assert.equal(version(sqlite), 18);
-  assert.equal((await store.activate("chat-a")).chat.reasoningLevel, null);
+  const reopened = await store.activate("chat-a");
+  assert.equal(reopened.chat.reasoningLevel, null);
+  assert.equal(reopened.chat.log[1].thinking, null);
   assertRowTypes(sqlite);
 });
 

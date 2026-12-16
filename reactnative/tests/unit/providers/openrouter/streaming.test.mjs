@@ -54,6 +54,7 @@ test("SSE handles byte boundaries, CRLF, comments, Unicode, reasoning, and termi
         cost: 0.0002,
         prompt_tokens: 1200,
         completion_tokens: 3,
+        completion_tokens_details: { reasoning_tokens: 2 },
         prompt_tokens_details: { cached_tokens: 1024, cache_write_tokens: 0 },
       },
     }) +
@@ -63,6 +64,7 @@ test("SSE handles byte boundaries, CRLF, comments, Unicode, reasoning, and termi
     MOCK_REQUEST_SETTINGS,
     new AbortController().signal,
     (text) => updates.push(text),
+    () => {},
     async () => bytesResponse(sse),
   );
   assert.deepEqual(updates, ["Hej ", "Hej å😀!"]);
@@ -76,8 +78,127 @@ test("SSE handles byte boundaries, CRLF, comments, Unicode, reasoning, and termi
       cachedPromptTokens: 1024,
       cacheWritePromptTokens: 0,
     },
+    reasoningTokens: 2,
+    thinking: null,
     stopped: null,
   });
+});
+
+function reasoning(...details) {
+  return { choices: [{ delta: { reasoning_details: details } }] };
+}
+// Reasoning as providers stream it, the thinking reported as it comes, and
+// the completion's: the model's own text, a summary, or nothing readable.
+const REASONED = {
+  "the model's own text, signed": {
+    frames: [
+      reasoning({ type: "reasoning.text", text: "Let me", index: 0 }),
+      reasoning({ type: "reasoning.text", text: " think.", index: 0 }),
+      reasoning({ type: "reasoning.text", signature: "c2ln", index: 0 }),
+      delta("Hi"),
+      {
+        choices: [
+          { delta: { content: "", role: "assistant", reasoning: null } },
+        ],
+      },
+    ],
+    reported: ["Let me", "Let me think.", "Let me think."],
+    thinking: { kind: "text", text: "Let me think." },
+  },
+  "a summary, then the encrypted reasoning": {
+    frames: [
+      reasoning({ type: "reasoning.summary", summary: "Need", index: 0 }),
+      reasoning(
+        { type: "reasoning.summary", summary: " a greeting", index: 0 },
+        { type: "reasoning.future", text: "Unknown", index: 0 },
+      ),
+      reasoning({ type: "reasoning.encrypted", data: "ZW5j", index: 0 }),
+      delta("Hi"),
+    ],
+    reported: ["Need", "Need a greeting", "Need a greeting"],
+    thinking: { kind: "summary", text: "Need a greeting" },
+  },
+  "a summary in two sections": {
+    frames: [
+      reasoning({ type: "reasoning.summary", summary: "**One**", index: 0 }),
+      reasoning({ type: "reasoning.summary", summary: " ends.", index: 0 }),
+      reasoning({ type: "reasoning.summary", summary: "**Two**", index: 2 }),
+      delta("Hi"),
+    ],
+    reported: [
+      "**One**",
+      "**One** ends.",
+      "**One** ends.\n\n**Two**",
+      "**One** ends.\n\n**Two**",
+    ],
+    thinking: { kind: "summary", text: "**One** ends.\n\n**Two**" },
+  },
+  "fragments that name no section": {
+    frames: [
+      reasoning({ type: "reasoning.text", text: "Let me" }),
+      reasoning({ type: "reasoning.text", text: " think." }),
+      delta("Hi"),
+    ],
+    reported: ["Let me", "Let me think.", "Let me think."],
+    thinking: { kind: "text", text: "Let me think." },
+  },
+  "the model's own text with a summary": {
+    frames: [
+      reasoning({ type: "reasoning.summary", summary: "Sum", index: 0 }),
+      reasoning({ type: "reasoning.text", text: "Own", index: 1 }),
+      delta("Hi"),
+    ],
+    reported: ["Sum", "Own", "Own"],
+    thinking: { kind: "text", text: "Own" },
+  },
+  "readable reasoning, after the text": {
+    frames: [
+      delta("Hi"),
+      reasoning({ type: "reasoning.text", text: "Late", index: 0 }),
+    ],
+    reported: ["Late"],
+    thinking: { kind: "text", text: "Late" },
+  },
+  "only encrypted reasoning, after the text": {
+    frames: [
+      delta("Hi"),
+      reasoning({ type: "reasoning.encrypted", data: "ZW5j", index: 0 }),
+    ],
+    reported: [],
+    thinking: null,
+  },
+};
+
+test("readable reasoning is reported as it comes and returned with how long it took", async () => {
+  for (const [name, { frames, reported, thinking }] of Object.entries(
+    REASONED,
+  )) {
+    const updates = [];
+    const sse = frames.map(frame).join("") + "data: [DONE]\n\n";
+    const result = await completeReply(
+      MOCK_USER_MESSAGES,
+      MOCK_REQUEST_SETTINGS,
+      new AbortController().signal,
+      () => {},
+      (thought) => updates.push(thought),
+      async () => bytesResponse(sse),
+    );
+    assert.deepEqual(
+      updates.map((thought) => thought.text),
+      reported,
+      name,
+    );
+    assert.equal(result.text, "Hi", name);
+    if (thinking === null) {
+      assert.equal(result.thinking, null, name);
+      continue;
+    }
+    const { durationMillis, ...rest } = result.thinking;
+    assert.deepEqual(rest, thinking, name);
+    assert.ok(Number.isInteger(durationMillis) && durationMillis >= 0, name);
+    // The first text ends the duration: the last report is final.
+    assert.deepEqual(updates.at(-1), result.thinking, name);
+  }
 });
 
 test("text arrives before the response finishes; final metadata is consumed before DONE", async () => {
@@ -99,6 +220,7 @@ test("text arrives before the response finishes; final metadata is consumed befo
     MOCK_REQUEST_SETTINGS,
     new AbortController().signal,
     (text) => received(text),
+    () => {},
     async () => response,
   ).then((value) => {
     complete = true;
@@ -125,6 +247,7 @@ test("truncated and malformed streams fail once, retaining already delivered tex
         MOCK_REQUEST_SETTINGS,
         new AbortController().signal,
         (text) => updates.push(text),
+        () => {},
         async () => {
           calls++;
           return bytesResponse(frame(delta("Partial")) + ending);
@@ -152,6 +275,7 @@ test("mid-stream provider errors are actionable and redact credentials", async (
       MOCK_REQUEST_SETTINGS,
       new AbortController().signal,
       () => {},
+      () => {},
       async () => bytesResponse(sse),
     ),
     (error) => {
@@ -174,6 +298,7 @@ test("aborting an in-flight body stops reading and further text callbacks", asyn
       updates.push(text);
       abort.abort();
     },
+    () => {},
     async (_url, options) => {
       return new Response(
         new ReadableStream({
@@ -207,12 +332,15 @@ test("a reply cut off at the output limit keeps its text and says why", async ()
     MOCK_REQUEST_SETTINGS,
     new AbortController().signal,
     () => {},
+    () => {},
     async () => bytesResponse(sse),
   );
   assert.deepEqual(result, {
     text: "Half an ans",
     model: "test/model",
     usage: UNREPORTED_USAGE,
+    reasoningTokens: null,
+    thinking: null,
     stopped: "length",
   });
 });
@@ -242,6 +370,7 @@ test("silence ends a reply as timed out; stream events, not keep-alives, postpon
     MOCK_REQUEST_SETTINGS,
     new AbortController().signal,
     () => {},
+    () => {},
     async (_url, options) =>
       stalled(options, (controller) => {
         stream = controller;
@@ -267,6 +396,8 @@ test("silence ends a reply as timed out; stream events, not keep-alives, postpon
     text: "Thinking done. ",
     model: "test/model",
     usage: UNREPORTED_USAGE,
+    reasoningTokens: null,
+    thinking: null,
     stopped: "timeout",
   });
 });
@@ -278,6 +409,7 @@ test("a reply that keeps streaming still ends at the overall time limit", async 
     MOCK_USER_MESSAGES,
     MOCK_REQUEST_SETTINGS,
     new AbortController().signal,
+    () => {},
     () => {},
     async (_url, options) =>
       stalled(options, (controller) => {
@@ -303,6 +435,7 @@ test("a request or body read the platform rejects is a lost connection, keeping 
       MOCK_REQUEST_SETTINGS,
       new AbortController().signal,
       () => {},
+      () => {},
       async () => {
         throw refused;
       },
@@ -321,6 +454,7 @@ test("a request or body read the platform rejects is a lost connection, keeping 
       MOCK_REQUEST_SETTINGS,
       new AbortController().signal,
       (text) => updates.push(text),
+      () => {},
       async () =>
         new Response(
           new ReadableStream({

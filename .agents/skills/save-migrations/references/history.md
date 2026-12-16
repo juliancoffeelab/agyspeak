@@ -183,22 +183,32 @@ baseline with logs of each shape.
 Version 18 deleted it; `git show 3da6546:reactnative/src/migrations/history/v17.down.sql`
 holds it.
 
-## Version 18: a chat's reasoning level
+## Version 18: a chat's reasoning level, a reply's thinking
 
-`reactnative/src/migrations/history/v18.ts` changes no entry shape; `entry`
-is version 17's. It adds one column to `chats`: `reasoning_level`, TEXT,
-NULL. It is the level the person chose for the chat's replies, named as the
-model that offered it names it (an effort such as `high` or `none`, or `on`
-for a model that reasons on or off), or NULL when none was chosen. A reply
-asks for the chosen level where the chat's model offers it, else for the
-model's lowest; nothing in the database ties the level to a model. The
-step adds the column, NULL in every chat; no other table or row changes.
+`reactnative/src/migrations/history/v18.ts` adds one column to `chats`:
+`reasoning_level`, TEXT, NULL. It is the level the person chose for the
+chat's replies, named as the model that offered it names it (an effort such
+as `high` or `none`, or `on` for a model that reasons on or off), or NULL
+when none was chosen. A reply asks for the chosen level where the chat's
+model offers it, else for the model's lowest; nothing in the database ties
+the level to a model.
+
+A reply entry gains `thinking`: null, or `{kind, text, durationMillis}`,
+what the model's readable reasoning showed while the part was written.
+`kind` is `text` for the model's own reasoning text and `summary` for a
+summary of it; `durationMillis` runs from its first fragment to the part's
+first text, or to the part's end without one. It is for the person only:
+never sent to a model or counted. A compaction's summary request saves none.
+
+The step adds the column, NULL in every chat, and sets `thinking` to null in
+every reply; no other table or row changes.
 
 Undo: `reactnative/src/migrations/history/v18.down.sql` takes a version-18
 database back to version 17, for development only, while the version is
-pending. It drops the column, losing the level chosen for each chat; the
-step gives every chat none again.
+pending. It removes every reply's `thinking`, losing it, and drops the
+column, losing the level chosen for each chat; the step gives every chat
+none and every reply no thinking again.
 
-`tests/unit/migrations/migrations.test.mjs` runs the step on the baseline,
-and the undo on the upgraded baseline with a chosen level, then upgrades it
-again.
+`tests/unit/migrations/migrations.test.mjs` runs the step on the baseline
+and on version 16's logs, and the undo on the upgraded baseline with a
+chosen level and a reply's thinking, then upgrades it again.
