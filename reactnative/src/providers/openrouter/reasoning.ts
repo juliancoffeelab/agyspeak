@@ -16,6 +16,8 @@ type Effort = (typeof GATEWAY_EFFORTS)[number];
 export const OFF = "none";
 // The level that turns a toggled model's reasoning on, at its own default.
 export const ON = "on";
+// A level a model may offer.
+export type Level = Effort | typeof ON;
 
 // How a model reasons: not at all; always, with no choice; on or off; or at
 // one of its own efforts, highest first, "none" among them when it can be
@@ -73,7 +75,7 @@ export function parseReasoning(value: unknown): Reasoning {
 
 // The levels the person may choose from, highest first, "none" last when
 // reasoning can be turned off; none when there is no choice.
-export function reasoningLevels(reasoning: Reasoning): string[] {
+export function reasoningLevels(reasoning: Reasoning): Level[] {
   switch (reasoning.kind) {
     case "none":
     case "fixed":
@@ -90,7 +92,7 @@ export function reasoningLevels(reasoning: Reasoning): string[] {
 export function reasoningLevel(
   reasoning: Reasoning,
   chosen: string | null,
-): string | null {
+): Level | null {
   const levels = reasoningLevels(reasoning);
   if (!levels.length) return null;
   return levels.find((level) => level === chosen) ?? lowest(levels);

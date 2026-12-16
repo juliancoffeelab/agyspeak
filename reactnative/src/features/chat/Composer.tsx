@@ -42,7 +42,7 @@ import { refusal } from "./runtime/machine";
 import type { TurnResult } from "./runtime/draft";
 import type { PersistentDraft } from "./runtime/PersistentDraft";
 import type { SendCheck } from "./runtime/session";
-import type { Reasoning } from "../../providers/openrouter/reasoning";
+import type { Level, Reasoning } from "../../providers/openrouter/reasoning";
 import { LiveAudioWaveform, audioLength } from "./AudioWaveform";
 
 // Text, photo and voice input for the open chat's draft. Each draft gets a
@@ -167,7 +167,7 @@ type Props = {
   imageIssue: string | null;
   reasoning: Reasoning;
   // The level the chat's replies ask for; null when there is no choice.
-  reasoningLevel: string | null;
+  reasoningLevel: Level | null;
   // Why the level can't change now: the machine's answer.
   reasoningIssue: string | null;
   // Resolves false when the change was refused, and told.

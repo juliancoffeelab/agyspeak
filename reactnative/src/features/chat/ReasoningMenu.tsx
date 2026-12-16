@@ -4,26 +4,48 @@ import Check from "lucide-react-native/icons/check";
 import Lightbulb from "lucide-react-native/icons/lightbulb";
 import LightbulbOff from "lucide-react-native/icons/lightbulb-off";
 import { Popover, type Anchor } from "../../ui/Popover";
-import { useColors } from "../../ui/theme";
+import { useColors, type ChatColors } from "../../ui/theme";
 import {
   OFF,
   ON,
   reasoningLevels,
+  type Level,
   type Reasoning,
 } from "../../providers/openrouter/reasoning";
 
-// The off level, "none" as saved and sent, reads "off"; every other level
-// reads as the catalog spells it, a toggled model's "on" among them.
-const OFF_NAME = "off";
-function levelName(level: string): string {
-  return level === OFF ? OFF_NAME : level;
-}
+// Each level's name and its lightbulb's colour, warmer as it reasons more.
+// The off level, "none" as saved and sent, reads "Off".
+const LEVELS: Record<Level, { name: string; glow: keyof ChatColors }> = {
+  max: { name: "Max", glow: "glowMax" },
+  xhigh: { name: "XHigh", glow: "glowXHigh" },
+  high: { name: "High", glow: "glowHigh" },
+  medium: { name: "Medium", glow: "glowMedium" },
+  low: { name: "Low", glow: "muted" },
+  minimal: { name: "Minimal", glow: "muted" },
+  none: { name: "Off", glow: "muted" },
+  on: { name: "On", glow: "glowMedium" },
+};
 
 // The reasoning a chat's replies get: the level in use, or, with no choice,
 // whether the model reasons at all, in the toggle's words.
-function modeName(reasoning: Reasoning, level: string | null): string {
-  if (level !== null) return levelName(level);
-  return levelName(reasoning.kind === "fixed" ? ON : OFF);
+function mode(reasoning: Reasoning, level: Level | null): Level {
+  if (level !== null) return level;
+  return reasoning.kind === "fixed" ? ON : OFF;
+}
+
+// A level's lightbulb: dimmed while it reasons not at all, or crossed out
+// for a model that doesn't reason.
+function Bulb({ level, crossed }: { level: Level; crossed: boolean }) {
+  const colors = useColors();
+  const Icon = crossed ? LightbulbOff : Lightbulb;
+  return (
+    <Icon
+      size={17}
+      strokeWidth={2}
+      color={colors[LEVELS[level].glow]}
+      style={{ opacity: level === OFF && !crossed ? DIMMED : 1 }}
+    />
+  );
 }
 
 // The chat's reasoning: a lightbulb, lit while the model reasons, and its
@@ -38,7 +60,7 @@ export function ReasoningPill({
 }: {
   reasoning: Reasoning;
   // The level the chat's replies ask for; null when there is no choice.
-  level: string | null;
+  level: Level | null;
   blocked: boolean;
   expanded: boolean;
   // Pressed, with where the pill is, for the menu it opens.
@@ -46,9 +68,9 @@ export function ReasoningPill({
 }) {
   const colors = useColors();
   const ref = useRef<HostInstance>(null);
-  const name = modeName(reasoning, level);
+  const shown = mode(reasoning, level);
+  const name = LEVELS[shown].name;
   const disabled = level === null || blocked;
-  const Icon = reasoning.kind === "none" ? LightbulbOff : Lightbulb;
   return (
     <Pressable
       ref={ref}
@@ -70,12 +92,7 @@ export function ReasoningPill({
         },
       ]}
     >
-      <Icon
-        size={17}
-        strokeWidth={2}
-        color={colors.muted}
-        style={{ opacity: level === OFF ? DIMMED : 1 }}
-      />
+      <Bulb level={shown} crossed={reasoning.kind === "none"} />
       <Text numberOfLines={1} style={[styles.name, { color: colors.muted }]}>
         {name}
       </Text>
@@ -94,7 +111,7 @@ export function ReasoningMenu({
 }: {
   anchor: Anchor;
   reasoning: Reasoning;
-  level: string | null;
+  level: Level | null;
   onClose: () => void;
   onChoose: (level: string) => void;
 }) {
@@ -110,7 +127,7 @@ export function ReasoningMenu({
         <Pressable
           key={item}
           accessibilityRole="button"
-          accessibilityLabel={levelName(item)}
+          accessibilityLabel={LEVELS[item].name}
           accessibilityState={{ selected: item === level }}
           style={({ pressed }) => [
             styles.action,
@@ -118,8 +135,9 @@ export function ReasoningMenu({
           ]}
           onPress={() => onChoose(item)}
         >
+          <Bulb level={item} crossed={false} />
           <Text style={[styles.label, { color: colors.text }]}>
-            {levelName(item)}
+            {LEVELS[item].name}
           </Text>
           {item === level && <Check size={18} color={colors.text} />}
         </Pressable>
@@ -144,7 +162,11 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     minWidth: 0,
   },
-  name: { fontSize: 14, lineHeight: 18, includeFontPadding: false },
+  name: {
+    fontSize: 14,
+    lineHeight: 18,
+    includeFontPadding: false,
+  },
   // As a popover's own actions are.
   action: {
     flexDirection: "row",

@@ -12,6 +12,11 @@ export const PALETTES = {
     button: "#252d25",
     buttonText: "#ffffff",
     danger: "#b3261e",
+    // A reasoning level's lightbulb, warmer as the level rises.
+    glowMedium: "#a8862a",
+    glowHigh: "#bb7a1e",
+    glowXHigh: "#c2611f",
+    glowMax: "#bf4528",
   },
   dark: {
     background: "#191b19",
@@ -23,6 +28,10 @@ export const PALETTES = {
     button: "#dfe9d8",
     buttonText: "#1c251b",
     danger: "#f2b8b5",
+    glowMedium: "#d8bd6a",
+    glowHigh: "#e2a75c",
+    glowXHigh: "#e88e5e",
+    glowMax: "#e9775f",
   },
 };
 
